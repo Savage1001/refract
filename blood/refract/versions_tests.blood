@@ -1424,3 +1424,29 @@ test "ports version open-restore-target result data projection" {
     assert open_error.source_path_succeeded && open_error.open_attempted
     assert !open_error.some_returned && !open_error.none_returned && open_error.error_propagated
 }
+
+test "ports version read-anchor-text result data projection" {
+    let plain = version_anchor_text_projection(true, false, true)
+    assert plain.read_attempted && plain.read_succeeded && plain.nul_checked
+    assert !plain.nul_present && plain.decode_attempted && plain.decode_succeeded
+    assert plain.text_returned && !plain.none_returned && !plain.error_propagated
+    let nul = version_anchor_text_projection(true, true, true)
+    assert nul.read_succeeded && nul.nul_present && !nul.decode_attempted
+    assert !nul.text_returned && nul.none_returned && !nul.error_propagated
+    let decode_failure = version_anchor_text_projection(true, false, false)
+    assert decode_failure.decode_attempted && decode_failure.decode_failed
+    assert !decode_failure.text_returned && decode_failure.none_returned && !decode_failure.error_propagated
+    let read_failure = version_anchor_text_projection(false, false, true)
+    assert read_failure.read_attempted && !read_failure.read_succeeded && read_failure.read_failed
+    assert !read_failure.nul_checked && !read_failure.decode_attempted
+    assert !read_failure.text_returned && !read_failure.none_returned && read_failure.error_propagated
+    let read_failure_nul_ignored = version_anchor_text_projection(false, true, true)
+    assert read_failure_nul_ignored.read_failed && !read_failure_nul_ignored.nul_checked
+    assert !read_failure_nul_ignored.none_returned && read_failure_nul_ignored.error_propagated
+    let read_failure_decode_ignored = version_anchor_text_projection(false, false, false)
+    assert read_failure_decode_ignored.read_failed && !read_failure_decode_ignored.decode_attempted
+    assert !read_failure_decode_ignored.none_returned && read_failure_decode_ignored.error_propagated
+    let nul_decode_ignored = version_anchor_text_projection(true, true, false)
+    assert nul_decode_ignored.nul_present && !nul_decode_ignored.decode_attempted
+    assert nul_decode_ignored.none_returned && !nul_decode_ignored.error_propagated
+}

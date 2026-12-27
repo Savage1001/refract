@@ -2740,3 +2740,59 @@ priv fn version_open_restore_target_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs read_anchor_text result.
+// Caller-supplied read/NUL/UTF-8 outcomes keep file.read_to_end, Vec::new,
+// filesystem, reader, UTF-8 decoding, Option/String construction, and App
+// effects out. Existing generic bounded-read/file_preview UTF-8,
+// read_comparison_text, open_restore_target, and compare_lines projections
+// remain separate; no size limit or BOM handling is implied. read_attempted,
+// nul_present, decode_failed, text_returned/none_returned, and
+// error_propagated represent the native read/NUL/Option outcomes as data only.
+// No filesystem, reader, UTF-8 decoding, text mutation, or App effect is
+// performed.
+@derive(Copy, std.Eq)
+priv struct VersionAnchorTextProjection {
+    read_attempted: bool,
+    read_succeeded: bool,
+    read_failed: bool,
+    nul_checked: bool,
+    nul_present: bool,
+    decode_attempted: bool,
+    decode_succeeded: bool,
+    decode_failed: bool,
+    text_returned: bool,
+    none_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn version_anchor_text_projection(
+    read_ok: bool,
+    nul_present_ok: bool,
+    decode_ok: bool
+) -> VersionAnchorTextProjection {
+    let read_attempted = true
+    let read_succeeded = read_attempted && read_ok
+    let read_failed = read_attempted && !read_ok
+    let nul_checked = read_succeeded
+    let nul_present = nul_checked && nul_present_ok
+    let decode_attempted = read_succeeded && !nul_present
+    let decode_succeeded = decode_attempted && decode_ok
+    let decode_failed = decode_attempted && !decode_ok
+    let text_returned = decode_succeeded
+    let none_returned = nul_present || decode_failed
+    let error_propagated = read_failed
+    return VersionAnchorTextProjection {
+        read_attempted: read_attempted,
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        nul_checked: nul_checked,
+        nul_present: nul_present,
+        decode_attempted: decode_attempted,
+        decode_succeeded: decode_succeeded,
+        decode_failed: decode_failed,
+        text_returned: text_returned,
+        none_returned: none_returned,
+        error_propagated: error_propagated,
+    }
+}
