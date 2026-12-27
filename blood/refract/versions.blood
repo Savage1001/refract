@@ -3493,6 +3493,21 @@ priv fn version_restore_journal_finalization_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file final Ok(()) result.
+// The infallible native final result remains unconditional as data only; no caller-supplied outcome gates it.
+// unit_returned represents Ok(()) as data only. Existing journal finalization error gate and generic
+// orphan_live_comment_file/final Ok projections remain separate; no filesystem or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreFinalOkProjection {
+    unit_returned: bool,
+}
+
+priv fn version_restore_final_ok_projection() -> VersionRestoreFinalOkProjection {
+    return VersionRestoreFinalOkProjection {
+        unit_returned: true,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,

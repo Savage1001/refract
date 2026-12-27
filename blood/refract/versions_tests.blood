@@ -1824,6 +1824,11 @@ test "ports version restore-file journal finalization error data projection" {
     assert finish_failed.error_propagated && finish_failed.error_returned
 }
 
+test "ports version restore-file final Ok data projection" {
+    let final_ok = version_restore_final_ok_projection()
+    assert final_ok.unit_returned
+}
+
 test "ports version compare-project file classification data projection" {
     let changed_by_size = version_compare_file_projection(true, true, false, true, true)
     assert changed_by_size.size_checked && !changed_by_size.size_matches
