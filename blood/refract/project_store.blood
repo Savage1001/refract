@@ -1122,3 +1122,44 @@ priv fn project_save_source_initial_comments_read_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/comments.rs read_comments_file
+// metadata error gate, used by native/src/project_store.rs save_source initial
+// comments read. Caller-supplied metadata outcome (0 success, 1 NotFound,
+// 2 another error) and regular-file state keep folder.join, symlink_metadata,
+// metadata.is_file, read_local_file, staging, persisting, filesystem, path
+// evaluation, comments, and App effects out. Existing generic metadata
+// NotFound and bounded-read projections remain separate. metadata_succeeded,
+// not_found_none, metadata_error, invalid_comments_error, and error_propagated
+// represent native branches as data only; valid represents caller-supplied
+// outcome roles 0/1/2. No filesystem, path, comments, staging, persisting, or
+// App effect is performed; the later read_local_file stage is not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceCommentsReadMetadataProjection {
+    metadata_succeeded: bool,
+    not_found_none: bool,
+    metadata_error: bool,
+    invalid_comments_error: bool,
+    error_propagated: bool,
+    valid: bool,
+}
+
+priv fn project_save_source_comments_read_metadata_gate_projection(
+    metadata_outcome: u64,
+    regular_file: bool
+) -> ProjectSaveSourceCommentsReadMetadataProjection {
+    let metadata_succeeded = metadata_outcome == 0
+    let not_found_none = metadata_outcome == 1
+    let metadata_error = metadata_outcome == 2
+    let invalid_comments_error = metadata_succeeded && !regular_file
+    let error_propagated = metadata_error || invalid_comments_error
+    let valid = metadata_outcome <= 2
+    return ProjectSaveSourceCommentsReadMetadataProjection {
+        metadata_succeeded: metadata_succeeded,
+        not_found_none: not_found_none,
+        metadata_error: metadata_error,
+        invalid_comments_error: invalid_comments_error,
+        error_propagated: error_propagated,
+        valid: valid,
+    }
+}

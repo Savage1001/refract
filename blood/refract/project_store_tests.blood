@@ -621,3 +621,25 @@ test "ports save_source initial comments read gate data" {
     assert read_some.read_succeeded && !read_some.read_failed && read_some.comments_present
     assert !read_some.error_propagated
 }
+
+test "ports save_source comments read metadata gate data" {
+    let metadata_success = project_save_source_comments_read_metadata_gate_projection(0, true)
+    assert metadata_success.metadata_succeeded && !metadata_success.not_found_none && !metadata_success.metadata_error
+    assert !metadata_success.invalid_comments_error && !metadata_success.error_propagated && metadata_success.valid
+    let invalid_comments = project_save_source_comments_read_metadata_gate_projection(0, false)
+    assert invalid_comments.metadata_succeeded && !invalid_comments.not_found_none && !invalid_comments.metadata_error
+    assert invalid_comments.invalid_comments_error && invalid_comments.error_propagated && invalid_comments.valid
+    let not_found = project_save_source_comments_read_metadata_gate_projection(1, true)
+    assert !not_found.metadata_succeeded && not_found.not_found_none && !not_found.metadata_error
+    assert !not_found.invalid_comments_error && !not_found.error_propagated && not_found.valid
+    let not_found_ignored_not_regular = project_save_source_comments_read_metadata_gate_projection(1, false)
+    assert !not_found_ignored_not_regular.metadata_succeeded && not_found_ignored_not_regular.not_found_none
+    assert !not_found_ignored_not_regular.metadata_error && !not_found_ignored_not_regular.invalid_comments_error
+    assert !not_found_ignored_not_regular.error_propagated && not_found_ignored_not_regular.valid
+    let metadata_error = project_save_source_comments_read_metadata_gate_projection(2, true)
+    assert !metadata_error.metadata_succeeded && !metadata_error.not_found_none && metadata_error.metadata_error
+    assert !metadata_error.invalid_comments_error && metadata_error.error_propagated && metadata_error.valid
+    let invalid_outcome = project_save_source_comments_read_metadata_gate_projection(3, true)
+    assert !invalid_outcome.metadata_succeeded && !invalid_outcome.not_found_none && !invalid_outcome.metadata_error
+    assert !invalid_outcome.invalid_comments_error && !invalid_outcome.error_propagated && !invalid_outcome.valid
+}
