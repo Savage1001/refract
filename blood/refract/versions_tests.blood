@@ -803,3 +803,12 @@ test "ports version snapshot archive finish error gate data" {
     assert !files_incomplete_ignored.finish_attempted && !files_incomplete_ignored.finish_succeeded
     assert !files_incomplete_ignored.archive_returned && files_incomplete_ignored.error_propagated
 }
+
+test "ports version snapshot archive tempfile creation error gate data" {
+    let tempfile_succeeded = version_snapshot_archive_tempfile_gate_projection(true)
+    assert tempfile_succeeded.tempfile_succeeded && tempfile_succeeded.zip_writer_created
+    assert tempfile_succeeded.per_file_attempted && !tempfile_succeeded.error_propagated
+    let tempfile_failed = version_snapshot_archive_tempfile_gate_projection(false)
+    assert !tempfile_failed.tempfile_succeeded && !tempfile_failed.zip_writer_created
+    assert !tempfile_failed.per_file_attempted && tempfile_failed.error_propagated
+}

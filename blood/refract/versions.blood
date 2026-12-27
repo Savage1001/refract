@@ -1311,3 +1311,31 @@ priv fn version_snapshot_archive_finish_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs write_snapshot_archive
+// archive tempfile creation error gate. Caller-supplied tempfile outcome
+// keeps tempfile creation, ZipWriter::new, per-file work, filesystem, and
+// App effects out. Manifest staging and generic thumbnail atomic-write
+// staging projections remain separate. zip_writer_created, per_file_attempted,
+// and error_propagated are data only; no tempfile or ZIP effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotArchiveTempfileProjection {
+    tempfile_succeeded: bool,
+    zip_writer_created: bool,
+    per_file_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_archive_tempfile_gate_projection(
+    tempfile_ok: bool
+) -> VersionSnapshotArchiveTempfileProjection {
+    let zip_writer_created = tempfile_ok
+    let per_file_attempted = zip_writer_created
+    let error_propagated = !tempfile_ok
+    return VersionSnapshotArchiveTempfileProjection {
+        tempfile_succeeded: tempfile_ok,
+        zip_writer_created: zip_writer_created,
+        per_file_attempted: per_file_attempted,
+        error_propagated: error_propagated,
+    }
+}
