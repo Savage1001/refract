@@ -991,6 +991,25 @@ test "ports version snapshot project value projection" {
     assert projected_zero.id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" && projected_zero.sequence == 0
 }
 
+test "ports version snapshot project with retention pair result projection" {
+    let ordinary = VersionSnapshotInnerResult {
+        version: sample_version("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "2026-12-27T00:00:00.000Z", 7),
+        retention_pruned: 2,
+        removed_orphan_archives: 3,
+    }
+    let projected = version_snapshot_project_with_retention_value_projection(ordinary)
+    assert projected.version.id == "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" && projected.version.sequence == 7
+    assert projected.retention.pruned_versions == 2 && projected.retention.removed_orphan_archives == 3
+    let zero = VersionSnapshotInnerResult {
+        version: sample_version("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "2026-12-26T00:00:00.000Z", 0),
+        retention_pruned: 0,
+        removed_orphan_archives: 0,
+    }
+    let projected_zero = version_snapshot_project_with_retention_value_projection(zero)
+    assert projected_zero.version.id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" && projected_zero.version.sequence == 0
+    assert projected_zero.retention.pruned_versions == 0 && projected_zero.retention.removed_orphan_archives == 0
+}
+
 test "ports version write lock data projection" {
     let acquired = version_lock_writes_projection(true)
     assert acquired.lock_succeeded && !acquired.lock_failed && acquired.guard_returned

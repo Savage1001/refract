@@ -1693,6 +1693,30 @@ priv fn version_snapshot_project_value_projection(inner: VersionSnapshotInnerRes
     inner.version.clone()
 }
 
+// Pure data projection of native/src/versions.rs snapshot_project_with_retention.
+// Caller-supplied inner version/retention outcomes keep lock_version_writes,
+// snapshot_project, snapshot_restore_backup, snapshot_project_inner, snapshot
+// creation, filesystem, path, and App effects out. The returned pair represents
+// Ok((version, outcome)) as data only; existing snapshot_project single-value
+// mapping and snapshot_project_inner projections remain separate. No lock,
+// snapshot, filesystem, path, or App effect is performed.
+priv struct VersionSnapshotPairResult {
+    version: Version,
+    retention: VersionSnapshotRetentionOutcomeProjection,
+}
+
+priv fn version_snapshot_project_with_retention_value_projection(
+    inner: VersionSnapshotInnerResult
+) -> VersionSnapshotPairResult {
+    return VersionSnapshotPairResult {
+        version: inner.version.clone(),
+        retention: VersionSnapshotRetentionOutcomeProjection {
+            pruned_versions: inner.retention_pruned,
+            removed_orphan_archives: inner.removed_orphan_archives,
+        },
+    }
+}
+
 // Pure data projection of native/src/versions.rs read_manifest.
 // Caller-supplied metadata/regular-file/read/decode/id outcomes keep path
 // construction, symlink_metadata, read_local_file, serde_json::from_slice,
