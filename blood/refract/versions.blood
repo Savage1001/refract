@@ -3272,6 +3272,73 @@ priv fn version_restore_journal_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file staged file-persist branch/error gate.
+// Caller-supplied before-presence/persist/persist-noclobber outcomes are data only and keep
+// staged.persist, staged.persist_noclobber, target replacement, result.map_err(|error| error.error),
+// journal.finish, created_folders.keep, filesystem, and App effects out. persist_attempted and
+// noclobber_attempted represent the match before branches as data only; persist_*/noclobber_* represent
+// the selected persist result as data only; result_ok/result_failed represent Ok/Err outcomes as data only;
+// error_propagated represents map_err error.error as data only; error_returned represents the direct
+// Err(error) return as data only; keep_called represents infallible created_folders.keep as data only;
+// later_continue represents later comment-update/snapshot-restore work as data only. Existing journal
+// comment-copies/create-with gate, generic save_source source-persist and snapshot manifest persist-cleanup
+// projections, and later comment-update/snapshot-restore projections remain separate; no filesystem,
+// target replacement, journal finish, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreFilePersistProjection {
+    before_present: bool,
+    persist_ok: bool,
+    noclobber_ok: bool,
+    persist_attempted: bool,
+    noclobber_attempted: bool,
+    persist_succeeded: bool,
+    persist_failed: bool,
+    noclobber_succeeded: bool,
+    noclobber_failed: bool,
+    result_ok: bool,
+    result_failed: bool,
+    error_propagated: bool,
+    error_returned: bool,
+    keep_called: bool,
+    later_continue: bool,
+}
+
+priv fn version_restore_file_persist_projection(
+    before_present: bool,
+    persist_ok: bool,
+    noclobber_ok: bool
+) -> VersionRestoreFilePersistProjection {
+    let persist_attempted = before_present
+    let noclobber_attempted = !before_present
+    let persist_succeeded = persist_attempted && persist_ok
+    let persist_failed = persist_attempted && !persist_ok
+    let noclobber_succeeded = noclobber_attempted && noclobber_ok
+    let noclobber_failed = noclobber_attempted && !noclobber_ok
+    let result_ok = persist_succeeded || noclobber_succeeded
+    let result_failed = persist_failed || noclobber_failed
+    let error_propagated = result_failed
+    let error_returned = error_propagated
+    let keep_called = result_ok
+    let later_continue = result_ok
+    return VersionRestoreFilePersistProjection {
+        before_present: before_present,
+        persist_ok: persist_ok,
+        noclobber_ok: noclobber_ok,
+        persist_attempted: persist_attempted,
+        noclobber_attempted: noclobber_attempted,
+        persist_succeeded: persist_succeeded,
+        persist_failed: persist_failed,
+        noclobber_succeeded: noclobber_succeeded,
+        noclobber_failed: noclobber_failed,
+        result_ok: result_ok,
+        result_failed: result_failed,
+        error_propagated: error_propagated,
+        error_returned: error_returned,
+        keep_called: keep_called,
+        later_continue: later_continue,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,
