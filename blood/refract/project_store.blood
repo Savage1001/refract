@@ -488,3 +488,62 @@ priv fn project_tree_visit_file_directory_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs project_directory
+// validation error gate. Caller-supplied id/canonicalize/metadata/directory
+// outcomes keep is_project_id, canonicalize, join, fs::symlink_metadata,
+// filesystem, path evaluation, and App effects out. Existing local-file open
+// path-validation and version snapshot project-input projections remain separate.
+// invalid_id_error and invalid_folder_error represent the native InvalidInput
+// branches as data only; project_dir_returned represents Ok(project_dir) as data
+// only; error_propagated represents canonicalize/metadata failures plus
+// invalid-input rejection as data only. No filesystem, path, or App effect is
+// performed.
+@derive(Copy, std.Eq)
+priv struct ProjectDirectoryValidationProjection {
+    id_valid: bool,
+    canonicalize_attempted: bool,
+    canonicalized: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    directory_checked: bool,
+    is_directory: bool,
+    invalid_id_error: bool,
+    invalid_folder_error: bool,
+    project_dir_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn project_directory_validation_error_gate_projection(
+    id_valid: bool,
+    canonicalize_ok: bool,
+    metadata_ok: bool,
+    is_dir: bool
+) -> ProjectDirectoryValidationProjection {
+    let valid_id = id_valid
+    let canonicalize_attempted = valid_id
+    let canonicalized = canonicalize_attempted && canonicalize_ok
+    let metadata_attempted = canonicalized
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let directory_checked = metadata_succeeded
+    let directory_gate = directory_checked && is_dir
+    let invalid_id_error = !valid_id
+    let invalid_folder_error = directory_checked && !is_dir
+    let project_dir_returned = directory_gate
+    let canonicalize_failed = canonicalize_attempted && !canonicalize_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let error_propagated = invalid_id_error || canonicalize_failed || metadata_failed || invalid_folder_error
+    return ProjectDirectoryValidationProjection {
+        id_valid: valid_id,
+        canonicalize_attempted: canonicalize_attempted,
+        canonicalized: canonicalized,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        directory_checked: directory_checked,
+        is_directory: directory_gate,
+        invalid_id_error: invalid_id_error,
+        invalid_folder_error: invalid_folder_error,
+        project_dir_returned: project_dir_returned,
+        error_propagated: error_propagated,
+    }
+}

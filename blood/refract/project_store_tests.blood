@@ -305,3 +305,37 @@ test "ports project-tree visit file-directory gate data" {
     assert !neither_ignored_visit_failure.visit_succeeded && neither_ignored_visit_failure.visit_skipped
     assert !neither_ignored_visit_failure.error_propagated
 }
+
+test "ports project-directory validation error gate data" {
+    let all_succeeded = project_directory_validation_error_gate_projection(true, true, true, true)
+    assert all_succeeded.id_valid && all_succeeded.canonicalize_attempted && all_succeeded.canonicalized
+    assert all_succeeded.metadata_attempted && all_succeeded.metadata_succeeded && all_succeeded.directory_checked
+    assert all_succeeded.is_directory && all_succeeded.project_dir_returned
+    assert !all_succeeded.invalid_id_error && !all_succeeded.invalid_folder_error && !all_succeeded.error_propagated
+    let invalid_id = project_directory_validation_error_gate_projection(false, true, true, true)
+    assert !invalid_id.id_valid && !invalid_id.canonicalize_attempted && !invalid_id.canonicalized
+    assert !invalid_id.metadata_attempted && !invalid_id.directory_checked && !invalid_id.project_dir_returned
+    assert invalid_id.invalid_id_error && !invalid_id.invalid_folder_error && invalid_id.error_propagated
+    let invalid_id_ignored_canonicalize_failure = project_directory_validation_error_gate_projection(false, false, false, false)
+    assert !invalid_id_ignored_canonicalize_failure.canonicalize_attempted && !invalid_id_ignored_canonicalize_failure.metadata_attempted
+    assert invalid_id_ignored_canonicalize_failure.invalid_id_error && invalid_id_ignored_canonicalize_failure.error_propagated
+    let canonicalize_failed = project_directory_validation_error_gate_projection(true, false, true, true)
+    assert canonicalize_failed.id_valid && canonicalize_failed.canonicalize_attempted && !canonicalize_failed.canonicalized
+    assert !canonicalize_failed.metadata_attempted && !canonicalize_failed.directory_checked && !canonicalize_failed.project_dir_returned
+    assert !canonicalize_failed.invalid_id_error && !canonicalize_failed.invalid_folder_error && canonicalize_failed.error_propagated
+    let canonicalize_failed_ignored_metadata_failure = project_directory_validation_error_gate_projection(true, false, false, false)
+    assert canonicalize_failed_ignored_metadata_failure.canonicalize_attempted && !canonicalize_failed_ignored_metadata_failure.canonicalized
+    assert !canonicalize_failed_ignored_metadata_failure.metadata_attempted && canonicalize_failed_ignored_metadata_failure.error_propagated
+    let metadata_failed = project_directory_validation_error_gate_projection(true, true, false, true)
+    assert metadata_failed.canonicalized && metadata_failed.metadata_attempted && !metadata_failed.metadata_succeeded
+    assert !metadata_failed.directory_checked && !metadata_failed.project_dir_returned
+    assert !metadata_failed.invalid_id_error && !metadata_failed.invalid_folder_error && metadata_failed.error_propagated
+    let metadata_failed_ignored_directory = project_directory_validation_error_gate_projection(true, true, false, false)
+    assert metadata_failed_ignored_directory.metadata_attempted && !metadata_failed_ignored_directory.metadata_succeeded
+    assert !metadata_failed_ignored_directory.directory_checked && !metadata_failed_ignored_directory.invalid_folder_error
+    assert metadata_failed_ignored_directory.error_propagated
+    let not_directory = project_directory_validation_error_gate_projection(true, true, true, false)
+    assert not_directory.metadata_succeeded && not_directory.directory_checked && !not_directory.is_directory
+    assert not_directory.invalid_folder_error && !not_directory.project_dir_returned && not_directory.error_propagated
+    assert !not_directory.invalid_id_error
+}
