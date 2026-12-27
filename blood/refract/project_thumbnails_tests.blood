@@ -594,6 +594,22 @@ test "ports project thumbnail cache save PNG write error data" {
         && !other_invalid.removals_blocked
 }
 
+test "ports project thumbnail cache save index write error data" {
+    let succeeded = project_thumbnail_cache_index_write_error_projection(0)
+    assert succeeded.valid && succeeded.index_write_succeeded && !succeeded.error_propagated
+        && !succeeded.png_cleanup_blocked && !succeeded.legacy_removal_blocked
+    let failed = project_thumbnail_cache_index_write_error_projection(1)
+    assert failed.valid && !failed.index_write_succeeded && failed.error_propagated
+        && failed.png_cleanup_blocked && failed.legacy_removal_blocked
+    let invalid = project_thumbnail_cache_index_write_error_projection(2)
+    assert !invalid.valid && !invalid.index_write_succeeded && !invalid.error_propagated
+        && !invalid.png_cleanup_blocked && !invalid.legacy_removal_blocked
+    let other_invalid = project_thumbnail_cache_index_write_error_projection(99)
+    assert !other_invalid.valid && !other_invalid.index_write_succeeded
+        && !other_invalid.error_propagated && !other_invalid.png_cleanup_blocked
+        && !other_invalid.legacy_removal_blocked
+}
+
 test "ports project thumbnail cache save stale PNG decision data" {
     let stale = project_thumbnail_stale_png_decision_projection(true, true, true, "old-id", false)
     assert stale.considered && stale.valid_stem && !stale.current_present && stale.remove

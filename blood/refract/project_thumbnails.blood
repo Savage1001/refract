@@ -1009,6 +1009,39 @@ priv fn project_thumbnail_cache_create_dir_error_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs save_cache index atomic-write errors.
+// Role 0 is index-write success and role 1 is an index-write error; other roles are invalid.
+// An index-write error propagates and blocks stale-PNG cleanup and legacy-file removal.
+// Caller-supplied role gates keep JSON encoding, atomic writes, directory iteration, removals,
+// and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailCacheIndexWriteErrorProjection {
+    index_write_succeeded: bool,
+    error_propagated: bool,
+    png_cleanup_blocked: bool,
+    legacy_removal_blocked: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_cache_index_write_error_projection(
+    index_write_role: u64
+) -> ProjectThumbnailCacheIndexWriteErrorProjection {
+    let succeeded = index_write_role == 0
+    let failed = index_write_role == 1
+    let valid = succeeded || failed
+    let index_write_succeeded = valid && succeeded
+    let error_propagated = valid && failed
+    let png_cleanup_blocked = error_propagated
+    let legacy_removal_blocked = error_propagated
+    return ProjectThumbnailCacheIndexWriteErrorProjection {
+        index_write_succeeded: index_write_succeeded,
+        error_propagated: error_propagated,
+        png_cleanup_blocked: png_cleanup_blocked,
+        legacy_removal_blocked: legacy_removal_blocked,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs cache-save read-dir errors.
 // Role 0 is read-dir success and role 1 is a read-dir error that is ignored.
 // A read-dir error skips cleanup without propagating. Caller-supplied role gates
