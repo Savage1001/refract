@@ -2504,3 +2504,69 @@ priv fn version_open_pair_projection(
         archive_returned: archive_returned,
     }
 }
+
+// Pure data projection of native/src/versions.rs compare_project file loop.
+// Caller-supplied previous/now presence and size/hash outcomes keep
+// project_directory, open_version, VersionTree::from_project, set union/sort,
+// version_file, open_local_file/source_path, metadata, copy_and_hash,
+// Difference construction, filesystem, ZIP reading, hashing, and App effects
+// out. changed/deleted/added, unchanged/skipped, and size_error represent the
+// native match/continue/error branches as data only; then/transpose outcomes
+// are represented without performing them. Existing open_version, generic
+// archive verification, copy_and_hash, and align_lines projections remain
+// separate; no filesystem, ZIP reading, hashing, set/sort, or App effect is
+// performed.
+@derive(Copy, std.Eq)
+priv struct VersionCompareFileProjection {
+    previous_present: bool,
+    now_present: bool,
+    size_checked: bool,
+    size_matches: bool,
+    before_checked: bool,
+    before_size_matches: bool,
+    hashes_checked: bool,
+    hashes_equal: bool,
+    changed: bool,
+    deleted: bool,
+    added: bool,
+    unchanged: bool,
+    skipped: bool,
+    size_error: bool,
+}
+
+priv fn version_compare_file_projection(
+    previous_present: bool,
+    now_present: bool,
+    size_matches: bool,
+    before_size_matches: bool,
+    hashes_equal: bool
+) -> VersionCompareFileProjection {
+    let both_present = previous_present && now_present
+    let size_checked = both_present
+    let size_matched = size_checked && size_matches
+    let before_checked = size_matched
+    let before_size_matched = before_checked && before_size_matches
+    let hashes_checked = before_size_matched
+    let size_error = before_checked && !before_size_matches
+    let unchanged = hashes_checked && hashes_equal
+    let changed = both_present && !size_error && !unchanged
+    let deleted = previous_present && !now_present
+    let added = !previous_present && now_present
+    let skipped = unchanged || (!previous_present && !now_present)
+    return VersionCompareFileProjection {
+        previous_present: previous_present,
+        now_present: now_present,
+        size_checked: size_checked,
+        size_matches: size_matches,
+        before_checked: before_checked,
+        before_size_matches: before_size_matches,
+        hashes_checked: hashes_checked,
+        hashes_equal: hashes_equal,
+        changed: changed,
+        deleted: deleted,
+        added: added,
+        unchanged: unchanged,
+        skipped: skipped,
+        size_error: size_error,
+    }
+}

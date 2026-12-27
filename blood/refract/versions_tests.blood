@@ -1336,3 +1336,23 @@ test "ports version open pair-result data projection" {
     let all_failed = version_open_pair_projection(false, false, false)
     assert !all_failed.pair_returned && !all_failed.version_returned && !all_failed.archive_returned
 }
+
+test "ports version compare-project file classification data projection" {
+    let changed_by_size = version_compare_file_projection(true, true, false, true, true)
+    assert changed_by_size.size_checked && !changed_by_size.size_matches
+    assert changed_by_size.changed && !changed_by_size.size_error && !changed_by_size.skipped
+    assert !changed_by_size.deleted && !changed_by_size.added && !changed_by_size.unchanged
+    let changed_by_hash = version_compare_file_projection(true, true, true, true, false)
+    assert changed_by_hash.hashes_checked && !changed_by_hash.hashes_equal
+    assert changed_by_hash.changed && !changed_by_hash.skipped && !changed_by_hash.size_error
+    let unchanged = version_compare_file_projection(true, true, true, true, true)
+    assert unchanged.unchanged && unchanged.skipped && !unchanged.changed && !unchanged.size_error
+    let size_error = version_compare_file_projection(true, true, true, false, true)
+    assert size_error.size_error && !size_error.changed && !size_error.skipped && !size_error.unchanged
+    let deleted = version_compare_file_projection(true, false, false, false, false)
+    assert deleted.deleted && !deleted.size_checked && !deleted.changed && !deleted.added && !deleted.skipped
+    let added = version_compare_file_projection(false, true, false, false, false)
+    assert added.added && !added.size_checked && !added.deleted && !added.changed && !added.skipped
+    let absent = version_compare_file_projection(false, false, false, false, false)
+    assert absent.skipped && !absent.size_checked && !absent.changed && !absent.deleted && !absent.added && !absent.unchanged
+}
