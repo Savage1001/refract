@@ -821,3 +821,22 @@ test "ports version snapshot manifest serialization error gate data" {
     assert !serialization_failed.serialization_succeeded && !serialization_failed.size_limit_attempted
     assert serialization_failed.error_propagated
 }
+
+test "ports version snapshot plain-hashing error gate data" {
+    let both_succeeded = version_snapshot_plain_hash_error_gate_projection(true, true)
+    assert both_succeeded.file_open_succeeded && both_succeeded.hash_attempted
+    assert both_succeeded.hash_succeeded && both_succeeded.result_returned
+    assert !both_succeeded.error_propagated
+    let hash_failed = version_snapshot_plain_hash_error_gate_projection(true, false)
+    assert hash_failed.file_open_succeeded && hash_failed.hash_attempted
+    assert !hash_failed.hash_succeeded && !hash_failed.result_returned
+    assert hash_failed.error_propagated
+    let open_failed = version_snapshot_plain_hash_error_gate_projection(false, true)
+    assert !open_failed.file_open_succeeded && !open_failed.hash_attempted
+    assert !open_failed.hash_succeeded && !open_failed.result_returned
+    assert open_failed.error_propagated
+    let open_failed_ignored = version_snapshot_plain_hash_error_gate_projection(false, false)
+    assert !open_failed_ignored.file_open_succeeded && !open_failed_ignored.hash_attempted
+    assert !open_failed_ignored.hash_succeeded && !open_failed_ignored.result_returned
+    assert open_failed_ignored.error_propagated
+}

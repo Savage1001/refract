@@ -1365,3 +1365,35 @@ priv fn version_snapshot_manifest_serialization_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_fingerprint
+// plain-hashing open/hash error gate. Caller-supplied file-open/hash
+// outcomes keep source-path/memo-eligibility gates, file reading/hashing,
+// filesystem, and App effects out. The existing plain-hash result and memo
+// gates remain separate. result_returned and error_propagated are data only;
+// no file opening, reading, hashing, or error effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotPlainHashErrorProjection {
+    file_open_succeeded: bool,
+    hash_attempted: bool,
+    hash_succeeded: bool,
+    result_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_plain_hash_error_gate_projection(
+    file_open_ok: bool,
+    hash_ok: bool
+) -> VersionSnapshotPlainHashErrorProjection {
+    let hash_attempted = file_open_ok
+    let hash_succeeded = hash_attempted && hash_ok
+    let result_returned = hash_succeeded
+    let error_propagated = !file_open_ok || (hash_attempted && !hash_ok)
+    return VersionSnapshotPlainHashErrorProjection {
+        file_open_succeeded: file_open_ok,
+        hash_attempted: hash_attempted,
+        hash_succeeded: hash_succeeded,
+        result_returned: result_returned,
+        error_propagated: error_propagated,
+    }
+}
