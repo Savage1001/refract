@@ -1709,6 +1709,57 @@ priv fn version_copy_and_hash_bytes_chunk_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs copy_and_hash_bytes
+// fingerprint finalization/copy. Caller-supplied digest/fingerprint outcomes are
+// data only and keep hashing, fingerprint allocation, copy_from_slice, input
+// reading, output writing, filesystem, ZIP, and App effects out.
+// finalize_called/fingerprint_allocated/fingerprint_zeroed/copy_from_slice_called/
+// finalization_ready represent digest.finalize, [0u8; 32] allocation, and
+// copy_from_slice as data only and remain unconditional; digest_supplied/
+// fingerprint_supplied are caller-supplied data and do not gate those native
+// results. finalized_len/fingerprint_len represent the 32-byte finalized digest and
+// fingerprint allocation as data only. The copy_and_hash_bytes success value,
+// digest/chunk initialization, chunk-loop, copy_and_hash wrapper, snapshot/verify
+// digest-finalization, and generic digest projections remain separate; no hashing,
+// fingerprint allocation, copy_from_slice, input reading, output writing,
+// filesystem, ZIP, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionCopyHashFinalizeProjection {
+    digest_supplied: bool,
+    fingerprint_supplied: bool,
+    finalize_called: bool,
+    fingerprint_allocated: bool,
+    fingerprint_zeroed: bool,
+    finalized_len: u64,
+    fingerprint_len: u64,
+    copy_from_slice_called: bool,
+    finalization_ready: bool,
+}
+
+priv fn version_copy_and_hash_bytes_finalize_projection(
+    digest_supplied: bool,
+    fingerprint_supplied: bool
+) -> VersionCopyHashFinalizeProjection {
+    let finalize_called = true
+    let fingerprint_allocated = finalize_called
+    let fingerprint_zeroed = fingerprint_allocated
+    let finalized_len: u64 = 32
+    let fingerprint_len: u64 = 32
+    let copy_from_slice_called = fingerprint_zeroed && finalized_len == fingerprint_len
+    let finalization_ready = copy_from_slice_called
+    return VersionCopyHashFinalizeProjection {
+        digest_supplied: digest_supplied,
+        fingerprint_supplied: fingerprint_supplied,
+        finalize_called: finalize_called,
+        fingerprint_allocated: fingerprint_allocated,
+        fingerprint_zeroed: fingerprint_zeroed,
+        finalized_len: finalized_len,
+        fingerprint_len: fingerprint_len,
+        copy_from_slice_called: copy_from_slice_called,
+        finalization_ready: finalization_ready,
+    }
+}
+
 // Pure data projection of native/src/versions.rs copy_and_hash wrapper.
 // Caller-supplied copy-ok/size/fingerprint-hex outcomes are data only and keep
 // copy_and_hash_bytes, input.read, output.write_all, Sha256, sha256_hex,

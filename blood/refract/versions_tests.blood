@@ -896,6 +896,29 @@ test "ports version copy-and-hash-bytes chunk-loop data projection" {
     assert !both_missing.error_propagated
 }
 
+test "ports version copy-and-hash-bytes fingerprint finalization/copy data projection" {
+    let ready = version_copy_and_hash_bytes_finalize_projection(true, true)
+    assert ready.digest_supplied && ready.fingerprint_supplied
+    assert ready.finalize_called && ready.fingerprint_allocated && ready.fingerprint_zeroed
+    assert ready.finalized_len == 32 && ready.fingerprint_len == 32
+    assert ready.copy_from_slice_called && ready.finalization_ready
+    let digest_missing = version_copy_and_hash_bytes_finalize_projection(false, true)
+    assert !digest_missing.digest_supplied && digest_missing.fingerprint_supplied
+    assert digest_missing.finalize_called && digest_missing.fingerprint_allocated && digest_missing.fingerprint_zeroed
+    assert digest_missing.finalized_len == 32 && digest_missing.fingerprint_len == 32
+    assert digest_missing.copy_from_slice_called && digest_missing.finalization_ready
+    let fingerprint_missing = version_copy_and_hash_bytes_finalize_projection(true, false)
+    assert fingerprint_missing.digest_supplied && !fingerprint_missing.fingerprint_supplied
+    assert fingerprint_missing.finalize_called && fingerprint_missing.fingerprint_allocated && fingerprint_missing.fingerprint_zeroed
+    assert fingerprint_missing.finalized_len == 32 && fingerprint_missing.fingerprint_len == 32
+    assert fingerprint_missing.copy_from_slice_called && fingerprint_missing.finalization_ready
+    let both_missing = version_copy_and_hash_bytes_finalize_projection(false, false)
+    assert !both_missing.digest_supplied && !both_missing.fingerprint_supplied
+    assert both_missing.finalize_called && both_missing.fingerprint_allocated && both_missing.fingerprint_zeroed
+    assert both_missing.finalized_len == 32 && both_missing.fingerprint_len == 32
+    assert both_missing.copy_from_slice_called && both_missing.finalization_ready
+}
+
 test "ports version copy-and-hash wrapper data projection" {
     let failed = version_copy_and_hash_wrapper_projection(false, 7, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     assert failed.copy_attempted && !failed.copy_succeeded && failed.copy_failed
