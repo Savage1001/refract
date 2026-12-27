@@ -425,3 +425,16 @@ test "ports version orphan-archive age-guard data" {
     assert version_orphan_archive_age_guard_projection(true, 2000, true, 1000, true, 1500) is .Skip
     assert version_orphan_archive_age_guard_projection(true, 2000, true, 1000, true, 1000) is .Collect
 }
+
+test "ports version orphan-archive collection-gate data" {
+    assert version_orphan_archive_collection_gate_projection(true, false, false, true, true, true, true, true, false) is .Pass
+    assert version_orphan_archive_collection_gate_projection(false, false, false, true, true, true, true, true, false) is .Skip
+    assert version_orphan_archive_collection_gate_projection(true, true, false, true, true, true, true, true, false) is .Skip
+    assert version_orphan_archive_collection_gate_projection(true, false, true, true, true, true, true, true, false) is .Skip
+    assert version_orphan_archive_collection_gate_projection(true, false, false, false, true, true, true, true, false) is .Skip
+    assert version_orphan_archive_collection_gate_projection(true, false, false, true, false, true, true, true, false) is .Skip
+    assert version_orphan_archive_collection_gate_projection(true, false, false, true, true, false, true, true, false) is .Skip
+    assert version_orphan_archive_collection_gate_projection(true, false, false, true, true, true, false, true, false) is .Skip
+    assert version_orphan_archive_collection_gate_projection(true, false, false, true, true, true, true, false, false) is .Skip
+    assert version_orphan_archive_collection_gate_projection(true, false, false, true, true, true, true, true, true) is .Skip
+}

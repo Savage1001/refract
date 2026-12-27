@@ -690,3 +690,30 @@ priv fn version_orphan_archive_age_guard_projection(
     if modified >= newest_manifest || modified > grace_cutoff { return .Skip }
     .Collect
 }
+
+// Pure data projection of native/src/versions.rs collect_orphan_archives
+// non-age collection gates. Caller-supplied id/reference/manifest/file/recheck
+// state keeps the age guard, filesystem removal, and App effects out. Pass does
+// not imply that a file was removed.
+@derive(Copy, std.Eq)
+priv enum VersionOrphanArchiveCollectionGate {
+    Skip,
+    Pass,
+}
+
+priv fn version_orphan_archive_collection_gate_projection(
+    valid_id: bool,
+    referenced: bool,
+    manifest_present: bool,
+    first_info_present: bool,
+    regular_file: bool,
+    modified_present: bool,
+    second_info_present: bool,
+    same_entry: bool,
+    manifest_present_after_recheck: bool
+) -> VersionOrphanArchiveCollectionGate {
+    if !valid_id || referenced || manifest_present { return .Skip }
+    if !first_info_present || !regular_file || !modified_present { return .Skip }
+    if !second_info_present || !same_entry || manifest_present_after_recheck { return .Skip }
+    .Pass
+}
