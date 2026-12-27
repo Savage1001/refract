@@ -632,6 +632,35 @@ priv fn project_thumbnail_cache_save_order_projection(
     return ordered
 }
 
+// Pure projection of native/src/project_thumbnails.rs stale-PNG removal decision data.
+// Caller-supplied read-dir, extension, stem-presence, and current-membership gates keep
+// directory iteration, path decoding, filesystem removal, window, painting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailStalePngDecisionProjection {
+    considered: bool,
+    valid_stem: bool,
+    current_present: bool,
+    remove: bool,
+}
+
+priv fn project_thumbnail_stale_png_decision_projection(
+    read_dir_gate: bool,
+    extension_png: bool,
+    stem_present: bool,
+    stem: str,
+    current_present: bool
+) -> ProjectThumbnailStalePngDecisionProjection {
+    let considered = read_dir_gate && extension_png && stem_present
+    let valid_stem = considered && project_thumbnail_cache_id_valid(stem)
+    let remove = valid_stem && !current_present
+    return ProjectThumbnailStalePngDecisionProjection {
+        considered: considered,
+        valid_stem: valid_stem,
+        current_present: current_present,
+        remove: remove,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs raster request and decode-limit
 // numeric data. Rasterization, decoding, cache I/O, window, painting, and App effects are
 // not implied.

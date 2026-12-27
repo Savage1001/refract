@@ -342,6 +342,23 @@ test "ports project thumbnail cache save ordering data" {
     assert capped.len() == PROJECT_THUMBNAIL_MAX_ENTRIES
 }
 
+test "ports project thumbnail cache save stale PNG decision data" {
+    let stale = project_thumbnail_stale_png_decision_projection(true, true, true, "old-id", false)
+    assert stale.considered && stale.valid_stem && !stale.current_present && stale.remove
+    let current = project_thumbnail_stale_png_decision_projection(true, true, true, "current-id", true)
+    assert current.considered && current.valid_stem && current.current_present && !current.remove
+    let non_png = project_thumbnail_stale_png_decision_projection(true, false, true, "old-id", false)
+    assert !non_png.considered && !non_png.valid_stem && !non_png.remove
+    let missing_stem = project_thumbnail_stale_png_decision_projection(true, true, false, "old-id", false)
+    assert !missing_stem.considered && !missing_stem.valid_stem && !missing_stem.remove
+    let invalid_stem = project_thumbnail_stale_png_decision_projection(true, true, true, "bad/id", false)
+    assert invalid_stem.considered && !invalid_stem.valid_stem && !invalid_stem.remove
+    let empty_stem = project_thumbnail_stale_png_decision_projection(true, true, true, "", false)
+    assert empty_stem.considered && !empty_stem.valid_stem && !empty_stem.remove
+    let no_read_dir = project_thumbnail_stale_png_decision_projection(false, true, true, "old-id", false)
+    assert !no_read_dir.considered && !no_read_dir.valid_stem && !no_read_dir.remove
+}
+
 test "ports project thumbnail raster and decode limit data" {
     assert PROJECT_THUMBNAIL_RASTER_LIMIT == 320
     assert PROJECT_THUMBNAIL_CACHE_BYTES == 2_000_000
