@@ -1883,3 +1883,36 @@ test "ports version archive-legacy-digest error-gate data projection" {
     assert !mismatch.digest_match && mismatch.digest_mismatch_error
     assert !mismatch.ok_returned && mismatch.error_returned
 }
+
+test "ports version archive-v2-copy error-gate data projection" {
+    let ready = version_archive_v2_copy_projection(true, true, 5, 5)
+    assert ready.version_file_attempted && ready.version_file_succeeded && !ready.version_file_failed
+    assert ready.size_checked && ready.take_attempted && ready.copy_hash_attempted
+    assert ready.copy_hash_succeeded && !ready.copy_hash_failed
+    assert ready.actual_size_checked && ready.sizes_equal && !ready.size_mismatch_error
+    assert ready.record_serialization_ready && !ready.error_propagated && !ready.error_returned
+    let ready_zero = version_archive_v2_copy_projection(true, true, 0, 0)
+    assert ready_zero.sizes_equal && ready_zero.record_serialization_ready && !ready_zero.error_returned
+    let version_file_error = version_archive_v2_copy_projection(false, true, 5, 5)
+    assert version_file_error.version_file_attempted && !version_file_error.version_file_succeeded && version_file_error.version_file_failed
+    assert !version_file_error.size_checked && !version_file_error.take_attempted && !version_file_error.copy_hash_attempted
+    assert !version_file_error.actual_size_checked && !version_file_error.record_serialization_ready
+    assert version_file_error.error_propagated && version_file_error.error_returned
+    let version_file_error_ignored = version_archive_v2_copy_projection(false, false, 5, 4)
+    assert version_file_error_ignored.version_file_failed && !version_file_error_ignored.copy_hash_attempted
+    assert !version_file_error_ignored.actual_size_checked && !version_file_error_ignored.size_mismatch_error
+    assert version_file_error_ignored.error_propagated && version_file_error_ignored.error_returned
+    let copy_hash_error = version_archive_v2_copy_projection(true, false, 5, 5)
+    assert copy_hash_error.version_file_succeeded && copy_hash_error.size_checked && copy_hash_error.take_attempted
+    assert copy_hash_error.copy_hash_attempted && !copy_hash_error.copy_hash_succeeded && copy_hash_error.copy_hash_failed
+    assert !copy_hash_error.actual_size_checked && !copy_hash_error.record_serialization_ready
+    assert copy_hash_error.error_propagated && copy_hash_error.error_returned
+    let copy_hash_error_ignored_size = version_archive_v2_copy_projection(true, false, 5, 4)
+    assert copy_hash_error_ignored_size.copy_hash_failed && !copy_hash_error_ignored_size.actual_size_checked
+    assert !copy_hash_error_ignored_size.size_mismatch_error && !copy_hash_error_ignored_size.record_serialization_ready
+    assert copy_hash_error_ignored_size.error_propagated && copy_hash_error_ignored_size.error_returned
+    let size_mismatch = version_archive_v2_copy_projection(true, true, 5, 4)
+    assert size_mismatch.copy_hash_succeeded && size_mismatch.actual_size_checked
+    assert !size_mismatch.sizes_equal && size_mismatch.size_mismatch_error
+    assert !size_mismatch.record_serialization_ready && !size_mismatch.error_propagated && size_mismatch.error_returned
+}

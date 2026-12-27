@@ -3583,3 +3583,74 @@ priv fn version_archive_legacy_digest_projection(
         error_returned: error_returned,
     }
 }
+
+// Pure data projection of native/src/versions.rs matches_v2_digest per-file
+// version_file/copy-and-hash/size error gates. Caller-supplied version-file,
+// copy-and-hash, declared-size, and actual-size outcomes keep version_file,
+// entry.size, entry.take(size.saturating_add(1)), io::sink, copy_and_hash,
+// hashing, filesystem, ZIP reading, record serialization, final digest
+// comparison, and App effects out. Existing layout gates, legacy entry-reading/
+// digest finalization, v2 record serialization/final digest comparison, and
+// generic snapshot fingerprint projections remain separate. size/take operations
+// are infallible and represented as data only; version_file_failed/copy_hash_failed
+// and error_propagated represent map_err/? outcomes; size_mismatch_error represents
+// the direct actual_size!=size Err branch; record_serialization_ready represents
+// continuation without serialization/hashing. No filesystem, ZIP reading,
+// version_file, entry.take/read, hashing, error construction, or App effect is
+// performed.
+@derive(Copy)
+priv struct VersionArchiveV2CopyProjection {
+    version_file_attempted: bool,
+    version_file_succeeded: bool,
+    version_file_failed: bool,
+    size_checked: bool,
+    take_attempted: bool,
+    copy_hash_attempted: bool,
+    copy_hash_succeeded: bool,
+    copy_hash_failed: bool,
+    actual_size_checked: bool,
+    sizes_equal: bool,
+    size_mismatch_error: bool,
+    record_serialization_ready: bool,
+    error_propagated: bool,
+    error_returned: bool,
+}
+
+priv fn version_archive_v2_copy_projection(
+    version_file_ok: bool,
+    copy_hash_ok: bool,
+    declared_size: u64,
+    actual_size: u64
+) -> VersionArchiveV2CopyProjection {
+    let version_file_attempted = true
+    let version_file_succeeded = version_file_attempted && version_file_ok
+    let version_file_failed = version_file_attempted && !version_file_ok
+    let size_checked = version_file_succeeded
+    let take_attempted = size_checked
+    let copy_hash_attempted = take_attempted
+    let copy_hash_succeeded = copy_hash_attempted && copy_hash_ok
+    let copy_hash_failed = copy_hash_attempted && !copy_hash_ok
+    let actual_size_checked = copy_hash_succeeded
+    let sizes_equal_value = declared_size == actual_size
+    let sizes_equal = actual_size_checked && sizes_equal_value
+    let size_mismatch_error = actual_size_checked && !sizes_equal_value
+    let record_serialization_ready = sizes_equal
+    let error_propagated = version_file_failed || copy_hash_failed
+    let error_returned = error_propagated || size_mismatch_error
+    return VersionArchiveV2CopyProjection {
+        version_file_attempted: version_file_attempted,
+        version_file_succeeded: version_file_succeeded,
+        version_file_failed: version_file_failed,
+        size_checked: size_checked,
+        take_attempted: take_attempted,
+        copy_hash_attempted: copy_hash_attempted,
+        copy_hash_succeeded: copy_hash_succeeded,
+        copy_hash_failed: copy_hash_failed,
+        actual_size_checked: actual_size_checked,
+        sizes_equal: sizes_equal,
+        size_mismatch_error: size_mismatch_error,
+        record_serialization_ready: record_serialization_ready,
+        error_propagated: error_propagated,
+        error_returned: error_returned,
+    }
+}
