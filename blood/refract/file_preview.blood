@@ -144,3 +144,76 @@ priv fn file_preview_inspect_projection(name: str, bytes: [u8], too_large: bool)
         .Binary => .Unsupported(file_preview_not_text_message()),
     }
 }
+
+// Pure data projection of native/src/file_preview.rs thumbnail_stamp.
+// Caller-supplied extension/metadata/link/modified outcomes keep Path::new,
+// extension/to_str/to_ascii_lowercase, fs::symlink_metadata, file_type.is_symlink,
+// project_management::is_link, metadata.len/modified, thumbnail generation,
+// filesystem, and App effects out. Existing file_preview extension/kind and
+// thumbnail-stamp value projections remain separate. extension_supported and
+// extension_rejected represent extension extraction/acceptance as data only;
+// metadata_* represents symlink_metadata.ok()?; symlink_rejected and
+// project_link_checked/project_link_rejected represent the native || rhs
+// short-circuit as data only; modified_* represents metadata.modified().ok()?;
+// stamp_returned/none_returned represent Some/None as data only. No filesystem,
+// thumbnail generation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct FilePreviewThumbnailStampProjection {
+    extension_supported: bool,
+    extension_rejected: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_failed: bool,
+    symlink_checked: bool,
+    symlink_rejected: bool,
+    project_link_checked: bool,
+    project_link_rejected: bool,
+    link_rejected: bool,
+    modified_attempted: bool,
+    modified_succeeded: bool,
+    modified_failed: bool,
+    stamp_returned: bool,
+    none_returned: bool,
+}
+
+priv fn file_preview_thumbnail_stamp_gate_projection(
+    extension_present: bool,
+    extension_supported: bool,
+    metadata_ok: bool,
+    symlink: bool,
+    project_link: bool,
+    modified_ok: bool
+) -> FilePreviewThumbnailStampProjection {
+    let extension_supported_gate = extension_present && extension_supported
+    let extension_rejected = !extension_supported_gate
+    let metadata_attempted = extension_supported_gate
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let symlink_checked = metadata_succeeded
+    let symlink_rejected = symlink_checked && symlink
+    let project_link_checked = symlink_checked && !symlink
+    let project_link_rejected = project_link_checked && project_link
+    let link_rejected = symlink_rejected || project_link_rejected
+    let modified_attempted = metadata_succeeded && !link_rejected
+    let modified_succeeded = modified_attempted && modified_ok
+    let modified_failed = modified_attempted && !modified_ok
+    let stamp_returned = modified_succeeded
+    let none_returned = extension_rejected || metadata_failed || link_rejected || modified_failed
+    return FilePreviewThumbnailStampProjection {
+        extension_supported: extension_supported_gate,
+        extension_rejected: extension_rejected,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_failed: metadata_failed,
+        symlink_checked: symlink_checked,
+        symlink_rejected: symlink_rejected,
+        project_link_checked: project_link_checked,
+        project_link_rejected: project_link_rejected,
+        link_rejected: link_rejected,
+        modified_attempted: modified_attempted,
+        modified_succeeded: modified_succeeded,
+        modified_failed: modified_failed,
+        stamp_returned: stamp_returned,
+        none_returned: none_returned,
+    }
+}

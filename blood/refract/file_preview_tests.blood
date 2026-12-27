@@ -71,3 +71,48 @@ test "file preview inspect projection maps the supplied too-large result" {
     assert file_preview_inspect_projection("large.txt", [], true) is .Unsupported(message) && message == "This file is too large to preview."
     assert file_preview_inspect_projection("large.pdf", [], true) is .Unsupported(message) && message == "This file is too large to preview."
 }
+
+test "file preview thumbnail stamp gate data" {
+    let stamp_success = file_preview_thumbnail_stamp_gate_projection(true, true, true, false, false, true)
+    assert stamp_success.extension_supported && !stamp_success.extension_rejected && stamp_success.metadata_attempted
+    assert stamp_success.metadata_succeeded && !stamp_success.metadata_failed && stamp_success.symlink_checked
+    assert !stamp_success.symlink_rejected && stamp_success.project_link_checked && !stamp_success.project_link_rejected
+    assert !stamp_success.link_rejected && stamp_success.modified_attempted && stamp_success.modified_succeeded
+    assert !stamp_success.modified_failed && stamp_success.stamp_returned && !stamp_success.none_returned
+    let unsupported_extension = file_preview_thumbnail_stamp_gate_projection(true, false, true, false, false, true)
+    assert !unsupported_extension.extension_supported && unsupported_extension.extension_rejected && !unsupported_extension.metadata_attempted
+    assert !unsupported_extension.metadata_succeeded && !unsupported_extension.metadata_failed && !unsupported_extension.symlink_checked
+    assert !unsupported_extension.symlink_rejected && !unsupported_extension.project_link_checked && !unsupported_extension.project_link_rejected
+    assert !unsupported_extension.link_rejected && !unsupported_extension.modified_attempted && !unsupported_extension.modified_succeeded
+    assert !unsupported_extension.modified_failed && !unsupported_extension.stamp_returned && unsupported_extension.none_returned
+    let missing_extension = file_preview_thumbnail_stamp_gate_projection(false, true, true, false, false, true)
+    assert !missing_extension.extension_supported && missing_extension.extension_rejected && !missing_extension.metadata_attempted
+    assert !missing_extension.metadata_succeeded && !missing_extension.metadata_failed && !missing_extension.symlink_checked
+    assert !missing_extension.symlink_rejected && !missing_extension.project_link_checked && !missing_extension.project_link_rejected
+    assert !missing_extension.link_rejected && !missing_extension.modified_attempted && !missing_extension.modified_succeeded
+    assert !missing_extension.modified_failed && !missing_extension.stamp_returned && missing_extension.none_returned
+    let metadata_failure = file_preview_thumbnail_stamp_gate_projection(true, true, false, true, true, true)
+    assert metadata_failure.extension_supported && !metadata_failure.extension_rejected && metadata_failure.metadata_attempted
+    assert !metadata_failure.metadata_succeeded && metadata_failure.metadata_failed && !metadata_failure.symlink_checked
+    assert !metadata_failure.symlink_rejected && !metadata_failure.project_link_checked && !metadata_failure.project_link_rejected
+    assert !metadata_failure.link_rejected && !metadata_failure.modified_attempted && !metadata_failure.modified_succeeded
+    assert !metadata_failure.modified_failed && !metadata_failure.stamp_returned && metadata_failure.none_returned
+    let symlink_rejection = file_preview_thumbnail_stamp_gate_projection(true, true, true, true, true, true)
+    assert symlink_rejection.extension_supported && !symlink_rejection.extension_rejected && symlink_rejection.metadata_succeeded
+    assert symlink_rejection.symlink_checked && symlink_rejection.symlink_rejected && !symlink_rejection.project_link_checked
+    assert !symlink_rejection.project_link_rejected && symlink_rejection.link_rejected && !symlink_rejection.modified_attempted
+    assert !symlink_rejection.modified_succeeded && !symlink_rejection.modified_failed && !symlink_rejection.stamp_returned
+    assert symlink_rejection.none_returned
+    let project_link_rejection = file_preview_thumbnail_stamp_gate_projection(true, true, true, false, true, true)
+    assert project_link_rejection.extension_supported && !project_link_rejection.extension_rejected && project_link_rejection.metadata_succeeded
+    assert project_link_rejection.symlink_checked && !project_link_rejection.symlink_rejected && project_link_rejection.project_link_checked
+    assert project_link_rejection.project_link_rejected && project_link_rejection.link_rejected && !project_link_rejection.modified_attempted
+    assert !project_link_rejection.modified_succeeded && !project_link_rejection.modified_failed && !project_link_rejection.stamp_returned
+    assert project_link_rejection.none_returned
+    let modified_failure = file_preview_thumbnail_stamp_gate_projection(true, true, true, false, false, false)
+    assert modified_failure.extension_supported && !modified_failure.extension_rejected && modified_failure.metadata_succeeded
+    assert modified_failure.symlink_checked && !modified_failure.symlink_rejected && modified_failure.project_link_checked
+    assert !modified_failure.project_link_rejected && !modified_failure.link_rejected && modified_failure.modified_attempted
+    assert !modified_failure.modified_succeeded && modified_failure.modified_failed && !modified_failure.stamp_returned
+    assert modified_failure.none_returned
+}
