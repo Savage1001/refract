@@ -1129,3 +1129,26 @@ test "ports version starter-record acceptance data projection" {
     assert accepted.sequence_checked && accepted.files_checked && accepted.directories_checked && accepted.root_checked
     assert accepted.continue_reached && !accepted.false_returned && !accepted.error_propagated
 }
+
+test "ports version starter-archive data projection" {
+    let archive_error = version_starter_archive_projection(false, 1, true)
+    assert archive_error.archive_failed && archive_error.error_propagated
+    assert !archive_error.archive_succeeded && !archive_error.length_checked && !archive_error.duplicates_checked
+    assert !archive_error.length_valid && !archive_error.length_rejected && !archive_error.duplicates_present && !archive_error.duplicates_rejected
+    assert !archive_error.false_returned && !archive_error.continue_reached
+    let zero_length = version_starter_archive_projection(true, 0, true)
+    assert zero_length.archive_succeeded && zero_length.length_checked && !zero_length.length_valid && zero_length.length_rejected
+    assert !zero_length.duplicates_checked && !zero_length.duplicates_present && !zero_length.duplicates_rejected
+    assert zero_length.false_returned && !zero_length.continue_reached && !zero_length.error_propagated
+    let two_length = version_starter_archive_projection(true, 2, true)
+    assert two_length.length_checked && !two_length.length_valid && two_length.length_rejected
+    assert !two_length.duplicates_checked && two_length.false_returned && !two_length.continue_reached && !two_length.error_propagated
+    let duplicates = version_starter_archive_projection(true, 1, true)
+    assert duplicates.length_checked && duplicates.length_valid && !duplicates.length_rejected
+    assert duplicates.duplicates_checked && duplicates.duplicates_present && duplicates.duplicates_rejected
+    assert duplicates.false_returned && !duplicates.continue_reached && !duplicates.error_propagated
+    let accepted = version_starter_archive_projection(true, 1, false)
+    assert accepted.length_checked && accepted.length_valid && accepted.duplicates_checked
+    assert !accepted.duplicates_present && !accepted.duplicates_rejected
+    assert !accepted.false_returned && accepted.continue_reached && !accepted.error_propagated
+}

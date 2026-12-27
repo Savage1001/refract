@@ -2031,3 +2031,59 @@ priv fn version_starter_record_acceptance_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs has_only_starter_history
+// archive-count gate. Caller-supplied archive-open/length/duplicate-name outcomes
+// keep open_version_archive, filesystem, ZIP reading, version_file, source reading,
+// and App effects out. Existing record-acceptance and later entry/source projections
+// remain separate. length_valid/length_rejected represent archive.len() != 1 as data
+// only; duplicates_checked/duplicates_present/duplicates_rejected represent
+// archive.has_duplicate_names() and the native || short-circuit as data only;
+// false_returned/continue_reached represent Ok(false) and later continuation as data
+// only; error_propagated represents open_version_archive(...)? as data only.
+// No filesystem, ZIP reading, version_file, source reading, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionStarterArchiveProjection {
+    archive_succeeded: bool,
+    archive_failed: bool,
+    length_checked: bool,
+    length_valid: bool,
+    length_rejected: bool,
+    duplicates_checked: bool,
+    duplicates_present: bool,
+    duplicates_rejected: bool,
+    false_returned: bool,
+    continue_reached: bool,
+    error_propagated: bool,
+}
+
+priv fn version_starter_archive_projection(
+    archive_ok: bool,
+    archive_len: u64,
+    duplicates_present_ok: bool
+) -> VersionStarterArchiveProjection {
+    let archive_succeeded = archive_ok
+    let archive_failed = !archive_ok
+    let length_checked = archive_succeeded
+    let length_valid = length_checked && archive_len == 1
+    let length_rejected = length_checked && !length_valid
+    let duplicates_checked = length_valid
+    let duplicates_present = duplicates_checked && duplicates_present_ok
+    let duplicates_rejected = duplicates_checked && duplicates_present
+    let false_returned = length_rejected || duplicates_rejected
+    let continue_reached = length_valid && !duplicates_present
+    let error_propagated = archive_failed
+    return VersionStarterArchiveProjection {
+        archive_succeeded: archive_succeeded,
+        archive_failed: archive_failed,
+        length_checked: length_checked,
+        length_valid: length_valid,
+        length_rejected: length_rejected,
+        duplicates_checked: duplicates_checked,
+        duplicates_present: duplicates_present,
+        duplicates_rejected: duplicates_rejected,
+        false_returned: false_returned,
+        continue_reached: continue_reached,
+        error_propagated: error_propagated,
+    }
+}
