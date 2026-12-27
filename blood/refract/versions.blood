@@ -1786,6 +1786,50 @@ priv fn version_snapshot_archive_finish_gate_projection(
 }
 
 // Pure data projection of native/src/versions.rs write_snapshot_archive
+// archive-tempfile path data. Caller-supplied versions-dir/prefix/tempfile
+// outcomes are data only and do not gate the infallible Builder/prefix/path result;
+// they keep tempfile construction, path joining, filesystem, ZIP writing, and App
+// effects out. path_attempted/path_succeeded represent the native builder/prefix/path
+// data unconditionally; tempfile_attempted/tempfile_succeeded/error_propagated represent
+// tempfile_in outcomes as data only. Existing archive tempfile gate, manifest tempfile
+// path, manifest staging, and generic thumbnail atomic-write projections remain separate;
+// no tempfile construction, path joining, filesystem, ZIP writing, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotArchiveTempfilePathProjection {
+    versions_dir_supplied: bool,
+    prefix_supplied: bool,
+    prefix_matched: bool,
+    path_attempted: bool,
+    path_succeeded: bool,
+    tempfile_attempted: bool,
+    tempfile_succeeded: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_archive_tempfile_path_projection(
+    versions_dir_supplied: bool,
+    prefix_supplied: bool,
+    prefix_matched: bool,
+    tempfile_ok: bool
+) -> VersionSnapshotArchiveTempfilePathProjection {
+    let path_attempted = true
+    let path_succeeded = path_attempted
+    let tempfile_attempted = path_succeeded
+    let tempfile_succeeded = tempfile_attempted && tempfile_ok
+    let error_propagated = tempfile_attempted && !tempfile_ok
+    return VersionSnapshotArchiveTempfilePathProjection {
+        versions_dir_supplied: versions_dir_supplied,
+        prefix_supplied: prefix_supplied,
+        prefix_matched: prefix_matched,
+        path_attempted: path_attempted,
+        path_succeeded: path_succeeded,
+        tempfile_attempted: tempfile_attempted,
+        tempfile_succeeded: tempfile_succeeded,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/versions.rs write_snapshot_archive
 // archive tempfile creation error gate. Caller-supplied tempfile outcome
 // keeps tempfile creation, ZipWriter::new, per-file work, filesystem, and
 // App effects out. Manifest staging and generic thumbnail atomic-write

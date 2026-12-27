@@ -994,6 +994,34 @@ test "ports version snapshot archive finish error gate data" {
     assert !files_incomplete_ignored.archive_returned && files_incomplete_ignored.error_propagated
 }
 
+test "ports version write_snapshot_archive archive-tempfile path data projection" {
+    let ready = version_snapshot_archive_tempfile_path_projection(true, true, true, true)
+    assert ready.versions_dir_supplied && ready.prefix_supplied && ready.prefix_matched
+    assert ready.path_attempted && ready.path_succeeded
+    assert ready.tempfile_attempted && ready.tempfile_succeeded && !ready.error_propagated
+    let no_dir = version_snapshot_archive_tempfile_path_projection(false, true, true, true)
+    assert !no_dir.versions_dir_supplied && no_dir.prefix_supplied && no_dir.prefix_matched
+    assert no_dir.path_attempted && no_dir.path_succeeded
+    assert no_dir.tempfile_attempted && no_dir.tempfile_succeeded && !no_dir.error_propagated
+    let no_prefix = version_snapshot_archive_tempfile_path_projection(true, false, false, true)
+    assert no_prefix.versions_dir_supplied && !no_prefix.prefix_supplied && !no_prefix.prefix_matched
+    assert no_prefix.path_attempted && no_prefix.path_succeeded
+    assert no_prefix.tempfile_attempted && no_prefix.tempfile_succeeded && !no_prefix.error_propagated
+    let wrong_prefix = version_snapshot_archive_tempfile_path_projection(true, true, false, true)
+    assert wrong_prefix.versions_dir_supplied && wrong_prefix.prefix_supplied && !wrong_prefix.prefix_matched
+    assert wrong_prefix.path_attempted && wrong_prefix.path_succeeded
+    assert wrong_prefix.tempfile_attempted && wrong_prefix.tempfile_succeeded && !wrong_prefix.error_propagated
+    let tempfile_error = version_snapshot_archive_tempfile_path_projection(true, true, true, false)
+    assert tempfile_error.versions_dir_supplied && tempfile_error.prefix_supplied && tempfile_error.prefix_matched
+    assert tempfile_error.path_attempted && tempfile_error.path_succeeded
+    assert tempfile_error.tempfile_attempted && !tempfile_error.tempfile_succeeded && tempfile_error.error_propagated
+    let tempfile_error_no_dir = version_snapshot_archive_tempfile_path_projection(false, true, true, false)
+    assert !tempfile_error_no_dir.versions_dir_supplied && tempfile_error_no_dir.prefix_supplied
+    assert tempfile_error_no_dir.path_attempted && tempfile_error_no_dir.path_succeeded
+    assert tempfile_error_no_dir.tempfile_attempted && !tempfile_error_no_dir.tempfile_succeeded
+    assert tempfile_error_no_dir.error_propagated
+}
+
 test "ports version snapshot archive tempfile creation error gate data" {
     let tempfile_succeeded = version_snapshot_archive_tempfile_gate_projection(true)
     assert tempfile_succeeded.tempfile_succeeded && tempfile_succeeded.zip_writer_created
