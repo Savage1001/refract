@@ -2945,6 +2945,103 @@ priv fn version_restore_comments_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file recovery fingerprint gate.
+// Caller-supplied recovery/before-presence/open-version/version-file/take/copy-and-hash/
+// fingerprint-equality outcomes are data only and keep snapshot_restore_backup, open_version,
+// version_file, entry.take(size.saturating_add(1)), copy_and_hash, io::sink, filesystem, ZIP
+// reading, archive access, hashing, and App effects out. recovery_* represent the snapshot backup
+// ? gate as data only; verification_attempted represents before presence after recovery as data
+// only; open_*/entry_* represent open_version/version_file ? gates as data only; take_called and
+// take_limit represent the infallible take/saturating_add steps as data only; copy_hash_* represent
+// copy_and_hash ? and its result as data only; fingerprint_returned represents the copied fingerprint
+// as data only; fingerprint_mismatch_returned represents direct InvalidData Err as data only;
+// error_propagated combines ? errors, error_returned combines propagated and direct errors, and
+// later_continue represents later restore persistence as data only. Existing comment-stage planning,
+// current-permissions/sync gate, staged-size gate, snapshot_restore_backup, copy_and_hash, and generic
+// snapshot fingerprint projections remain separate; no snapshot backup, filesystem, ZIP reading,
+// archive access, hashing, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreRecoveryProjection {
+    expected_size: u64,
+    recovery_attempted: bool,
+    recovery_succeeded: bool,
+    recovery_failed: bool,
+    verification_attempted: bool,
+    open_attempted: bool,
+    open_succeeded: bool,
+    open_failed: bool,
+    entry_attempted: bool,
+    entry_succeeded: bool,
+    entry_failed: bool,
+    take_called: bool,
+    take_limit: u64,
+    copy_hash_attempted: bool,
+    copy_hash_succeeded: bool,
+    copy_hash_failed: bool,
+    fingerprint_returned: bool,
+    fingerprint_mismatch_returned: bool,
+    fingerprint_matched: bool,
+    error_propagated: bool,
+    error_returned: bool,
+    later_continue: bool,
+}
+
+priv fn version_restore_recovery_projection(
+    recovery_ok: bool,
+    before_present: bool,
+    open_version_ok: bool,
+    version_file_ok: bool,
+    expected_size: u64,
+    copy_hash_ok: bool,
+    fingerprint_equal: bool
+) -> VersionRestoreRecoveryProjection {
+    let recovery_attempted = true
+    let recovery_succeeded = recovery_attempted && recovery_ok
+    let recovery_failed = recovery_attempted && !recovery_ok
+    let verification_attempted = before_present && recovery_succeeded
+    let open_attempted = verification_attempted
+    let open_succeeded = open_attempted && open_version_ok
+    let open_failed = open_attempted && !open_version_ok
+    let entry_attempted = open_succeeded
+    let entry_succeeded = entry_attempted && version_file_ok
+    let entry_failed = entry_attempted && !version_file_ok
+    let take_called = entry_succeeded
+    let take_limit = if take_called { std.u64.saturating_add(expected_size, 1) } else { 0 }
+    let copy_hash_attempted = take_called
+    let copy_hash_succeeded = copy_hash_attempted && copy_hash_ok
+    let copy_hash_failed = copy_hash_attempted && !copy_hash_ok
+    let fingerprint_returned = copy_hash_succeeded
+    let fingerprint_mismatch_returned = fingerprint_returned && !fingerprint_equal
+    let fingerprint_matched = fingerprint_returned && fingerprint_equal
+    let error_propagated = recovery_failed || open_failed || entry_failed || copy_hash_failed
+    let error_returned = error_propagated || fingerprint_mismatch_returned
+    let later_continue = !error_returned
+    return VersionRestoreRecoveryProjection {
+        expected_size: expected_size,
+        recovery_attempted: recovery_attempted,
+        recovery_succeeded: recovery_succeeded,
+        recovery_failed: recovery_failed,
+        verification_attempted: verification_attempted,
+        open_attempted: open_attempted,
+        open_succeeded: open_succeeded,
+        open_failed: open_failed,
+        entry_attempted: entry_attempted,
+        entry_succeeded: entry_succeeded,
+        entry_failed: entry_failed,
+        take_called: take_called,
+        take_limit: take_limit,
+        copy_hash_attempted: copy_hash_attempted,
+        copy_hash_succeeded: copy_hash_succeeded,
+        copy_hash_failed: copy_hash_failed,
+        fingerprint_returned: fingerprint_returned,
+        fingerprint_mismatch_returned: fingerprint_mismatch_returned,
+        fingerprint_matched: fingerprint_matched,
+        error_propagated: error_propagated,
+        error_returned: error_returned,
+        later_continue: later_continue,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,

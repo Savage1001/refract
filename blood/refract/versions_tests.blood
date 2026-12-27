@@ -1588,6 +1588,57 @@ test "ports version restore-file comment-stage planning data projection" {
     assert !new_text_none.error_propagated && new_text_none.later_continue
 }
 
+test "ports version restore-file recovery fingerprint verification data projection" {
+    let no_before = version_restore_recovery_projection(true, false, true, true, 4, true, true)
+    assert no_before.recovery_attempted && no_before.recovery_succeeded && !no_before.recovery_failed
+    assert !no_before.verification_attempted && !no_before.open_attempted && !no_before.entry_attempted
+    assert !no_before.take_called && no_before.take_limit == 0 && !no_before.copy_hash_attempted
+    assert !no_before.fingerprint_returned && !no_before.fingerprint_mismatch_returned
+    assert !no_before.error_propagated && !no_before.error_returned && no_before.later_continue
+    let recovery_failed = version_restore_recovery_projection(false, true, true, true, 4, true, true)
+    assert recovery_failed.recovery_attempted && !recovery_failed.recovery_succeeded && recovery_failed.recovery_failed
+    assert !recovery_failed.verification_attempted && !recovery_failed.open_attempted && !recovery_failed.entry_attempted
+    assert !recovery_failed.take_called && recovery_failed.take_limit == 0 && !recovery_failed.copy_hash_attempted
+    assert recovery_failed.error_propagated && recovery_failed.error_returned && !recovery_failed.later_continue
+    let ready = version_restore_recovery_projection(true, true, true, true, 4, true, true)
+    assert ready.recovery_succeeded && ready.verification_attempted
+    assert ready.open_attempted && ready.open_succeeded && !ready.open_failed
+    assert ready.entry_attempted && ready.entry_succeeded && !ready.entry_failed
+    assert ready.take_called && ready.take_limit == 5 && ready.copy_hash_attempted && ready.copy_hash_succeeded
+    assert ready.fingerprint_returned && ready.fingerprint_matched && !ready.fingerprint_mismatch_returned
+    assert !ready.error_propagated && !ready.error_returned && ready.later_continue
+    let open_failed = version_restore_recovery_projection(true, true, false, true, 4, true, true)
+    assert open_failed.recovery_succeeded && open_failed.verification_attempted
+    assert open_failed.open_attempted && !open_failed.open_succeeded && open_failed.open_failed
+    assert !open_failed.entry_attempted && !open_failed.entry_succeeded && !open_failed.entry_failed
+    assert !open_failed.take_called && open_failed.take_limit == 0 && !open_failed.copy_hash_attempted
+    assert open_failed.error_propagated && open_failed.error_returned && !open_failed.later_continue
+    let entry_failed = version_restore_recovery_projection(true, true, true, false, 4, true, true)
+    assert entry_failed.recovery_succeeded && entry_failed.verification_attempted
+    assert entry_failed.open_attempted && entry_failed.open_succeeded && !entry_failed.open_failed
+    assert entry_failed.entry_attempted && !entry_failed.entry_succeeded && entry_failed.entry_failed
+    assert !entry_failed.take_called && entry_failed.take_limit == 0 && !entry_failed.copy_hash_attempted
+    assert entry_failed.error_propagated && entry_failed.error_returned && !entry_failed.later_continue
+    let copy_hash_failed = version_restore_recovery_projection(true, true, true, true, 4, false, true)
+    assert copy_hash_failed.recovery_succeeded && copy_hash_failed.verification_attempted
+    assert copy_hash_failed.open_succeeded && copy_hash_failed.entry_succeeded
+    assert copy_hash_failed.take_called && copy_hash_failed.take_limit == 5 && copy_hash_failed.copy_hash_attempted
+    assert !copy_hash_failed.copy_hash_succeeded && copy_hash_failed.copy_hash_failed
+    assert !copy_hash_failed.fingerprint_returned && !copy_hash_failed.fingerprint_mismatch_returned
+    assert copy_hash_failed.error_propagated && copy_hash_failed.error_returned && !copy_hash_failed.later_continue
+    let mismatch = version_restore_recovery_projection(true, true, true, true, 4, true, false)
+    assert mismatch.recovery_succeeded && mismatch.verification_attempted
+    assert mismatch.open_succeeded && mismatch.entry_succeeded && mismatch.take_called && mismatch.take_limit == 5
+    assert mismatch.copy_hash_succeeded && mismatch.fingerprint_returned
+    assert !mismatch.fingerprint_matched && mismatch.fingerprint_mismatch_returned
+    assert !mismatch.error_propagated && mismatch.error_returned && !mismatch.later_continue
+    let saturated = version_restore_recovery_projection(true, true, true, true, std.u64.MAX, true, true)
+    assert saturated.take_called && saturated.take_limit == std.u64.MAX
+    assert saturated.fingerprint_matched && !saturated.error_returned && saturated.later_continue
+    let zero = version_restore_recovery_projection(true, true, true, true, 0, true, true)
+    assert zero.take_called && zero.take_limit == 1 && zero.fingerprint_matched && !zero.error_returned
+}
+
 test "ports version compare-project file classification data projection" {
     let changed_by_size = version_compare_file_projection(true, true, false, true, true)
     assert changed_by_size.size_checked && !changed_by_size.size_matches
