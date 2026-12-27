@@ -875,3 +875,24 @@ priv fn version_snapshot_memo_eligibility_gate_projection(
     if use_memo && eligible { return .Memo }
     .PlainHash
 }
+
+// Pure data projection of native/src/versions.rs snapshot_memo_eligible.
+// Caller-supplied metadata/regular-file/symlink/Windows-reparse/canonical
+// state keeps symlink_metadata, file-attribute reads, canonicalize,
+// filesystem, and App effects out. True represents eligibility as data only.
+// windows is platform state for the native cfg(windows) reparse gate only.
+priv fn version_snapshot_memo_eligibility_metadata_gate_projection(
+    metadata_ok: bool,
+    regular_file: bool,
+    symlink: bool,
+    windows: bool,
+    reparse_point: bool,
+    canonical_ok: bool,
+    canonical_matches: bool
+) -> bool {
+    if !metadata_ok { return false }
+    if !regular_file || symlink { return false }
+    if windows && reparse_point { return false }
+    if !canonical_ok { return false }
+    canonical_matches
+}

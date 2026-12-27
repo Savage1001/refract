@@ -533,3 +533,15 @@ test "ports version snapshot memo-eligibility gate data" {
     assert version_snapshot_memo_eligibility_gate_projection(true, false) is .PlainHash
     assert version_snapshot_memo_eligibility_gate_projection(false, false) is .PlainHash
 }
+
+test "ports version snapshot memo-eligibility metadata/canonical data" {
+    assert version_snapshot_memo_eligibility_metadata_gate_projection(true, true, false, true, false, true, true)
+    assert !version_snapshot_memo_eligibility_metadata_gate_projection(false, true, false, true, false, true, true)
+    assert !version_snapshot_memo_eligibility_metadata_gate_projection(true, false, false, true, false, true, true)
+    assert !version_snapshot_memo_eligibility_metadata_gate_projection(true, true, true, true, false, true, true)
+    assert !version_snapshot_memo_eligibility_metadata_gate_projection(true, true, false, true, true, true, true)
+    assert version_snapshot_memo_eligibility_metadata_gate_projection(true, true, false, false, true, true, true)
+    assert !version_snapshot_memo_eligibility_metadata_gate_projection(true, true, false, true, false, false, true)
+    assert !version_snapshot_memo_eligibility_metadata_gate_projection(true, true, false, true, false, true, false)
+    assert !version_snapshot_memo_eligibility_metadata_gate_projection(false, false, true, true, true, false, false)
+}
