@@ -929,3 +929,12 @@ test "ports version snapshot version-record construction data" {
     assert projected.directories is .Some(dirs) && dirs.len() == 1 && dirs[0] == "sections"
     assert projected.root_file is .Some(root) && root == "main.tex"
 }
+
+test "ports version snapshot new-version directory error gate data" {
+    let directory_succeeded = version_snapshot_new_version_directory_gate_projection(true)
+    assert directory_succeeded.versions_dir_succeeded && directory_succeeded.archive_write_attempted
+    assert !directory_succeeded.error_propagated
+    let directory_failed = version_snapshot_new_version_directory_gate_projection(false)
+    assert !directory_failed.versions_dir_succeeded && !directory_failed.archive_write_attempted
+    assert directory_failed.error_propagated
+}

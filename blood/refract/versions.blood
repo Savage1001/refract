@@ -1586,3 +1586,30 @@ priv fn version_snapshot_version_record_projection(
         root_file: .Some(root_file.clone()),
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// new-version version_folder(create=true) error gate. Caller-supplied
+// versions-dir outcome keeps fs::create_dir, symlink_metadata, directory
+// validation, archive writing, filesystem, and App effects out. Existing
+// dedup-branch version_folder(false) and post-archive tree-change gates remain
+// separate. archive_write_attempted and error_propagated represent native data
+// only; no directory creation, metadata check, archive write, or error effect is
+// performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotNewVersionDirectoryProjection {
+    versions_dir_succeeded: bool,
+    archive_write_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_new_version_directory_gate_projection(
+    versions_dir_ok: bool
+) -> VersionSnapshotNewVersionDirectoryProjection {
+    let archive_write_attempted = versions_dir_ok
+    let error_propagated = !versions_dir_ok
+    return VersionSnapshotNewVersionDirectoryProjection {
+        versions_dir_succeeded: versions_dir_ok,
+        archive_write_attempted: archive_write_attempted,
+        error_propagated: error_propagated,
+    }
+}
