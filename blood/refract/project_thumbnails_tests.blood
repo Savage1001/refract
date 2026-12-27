@@ -737,6 +737,19 @@ test "ports project thumbnail PNG deflate length and distance value ranges" {
     assert !distance_32.valid && distance_32.minimum == 0 && distance_32.maximum == 0
 }
 
+test "ports project thumbnail PNG dynamic direct code-length alphabet data" {
+    let zero = project_thumbnail_png_deflate_direct_code_length_projection(0)
+    assert zero.valid && zero.symbol == 0 && zero.code_length == 0
+    let one = project_thumbnail_png_deflate_direct_code_length_projection(1)
+    assert one.valid && one.symbol == 1 && one.code_length == 1
+    let fifteen = project_thumbnail_png_deflate_direct_code_length_projection(15)
+    assert fifteen.valid && fifteen.symbol == 15 && fifteen.code_length == 15
+    let repeat_16 = project_thumbnail_png_deflate_direct_code_length_projection(16)
+    assert !repeat_16.valid && repeat_16.symbol == 0 && repeat_16.code_length == 0
+    let reserved = project_thumbnail_png_deflate_direct_code_length_projection(19)
+    assert !reserved.valid && reserved.symbol == 0 && reserved.code_length == 0
+}
+
 test "ports project thumbnail PNG dynamic code-length repeat data" {
     let repeat_16 = project_thumbnail_png_deflate_code_length_repeat_projection(16)
     assert repeat_16.valid && repeat_16.minimum == 3 && repeat_16.maximum == 6 && repeat_16.extra_bits == 2

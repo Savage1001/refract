@@ -1434,6 +1434,34 @@ priv fn project_thumbnail_png_deflate_distance_value_range_projection(
     }
 }
 
+// Pure RFC 1951 dynamic direct code-length alphabet data. Only symbols 0-15
+// are projected; repeat symbols 16-18 stay in the separate repeat projection.
+// Bitstream reading, repeat expansion, dynamic Huffman generation, and App
+// effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateDirectCodeLengthProjection {
+    symbol: u64,
+    code_length: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_direct_code_length_projection(
+    symbol: u64
+) -> ProjectThumbnailPngDeflateDirectCodeLengthProjection {
+    if symbol <= 15 {
+        return ProjectThumbnailPngDeflateDirectCodeLengthProjection {
+            symbol: symbol,
+            code_length: symbol,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateDirectCodeLengthProjection {
+        symbol: 0,
+        code_length: 0,
+        valid: false,
+    }
+}
+
 // Pure RFC 1951 dynamic code-length repeat data. Bitstream reading/writing,
 // dynamic Huffman generation, LZ77, compression, and App effects are not implied.
 @derive(Copy, std.Eq)
