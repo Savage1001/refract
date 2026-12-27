@@ -123,3 +123,35 @@ test "ports local-file bounded-read size-limit rejection error gate data" {
     assert zero_limit.read_within_limit && zero_limit.bytes_returned
     assert !zero_limit.too_large_error && !zero_limit.error_propagated
 }
+
+test "ports local-file open path-validation error gate data" {
+    let all_succeeded = local_file_open_path_validation_error_gate_projection(true, true, true, true, true, true)
+    assert all_succeeded.folder_canonicalized && all_succeeded.path_canonicalize_attempted && all_succeeded.path_canonicalized
+    assert all_succeeded.containment_checked && all_succeeded.contained && all_succeeded.metadata_attempted && all_succeeded.metadata_succeeded
+    assert all_succeeded.regular_file && all_succeeded.open_attempted && all_succeeded.open_succeeded && all_succeeded.file_returned
+    assert !all_succeeded.invalid_input_error && !all_succeeded.error_propagated
+    let folder_failed = local_file_open_path_validation_error_gate_projection(false, true, true, true, true, true)
+    assert !folder_failed.folder_canonicalized && !folder_failed.path_canonicalize_attempted && !folder_failed.path_canonicalized
+    assert !folder_failed.containment_checked && !folder_failed.metadata_attempted && !folder_failed.file_returned
+    assert !folder_failed.invalid_input_error && folder_failed.error_propagated
+    let path_failed = local_file_open_path_validation_error_gate_projection(true, false, true, true, true, true)
+    assert path_failed.folder_canonicalized && path_failed.path_canonicalize_attempted && !path_failed.path_canonicalized
+    assert !path_failed.containment_checked && !path_failed.metadata_attempted && !path_failed.file_returned
+    assert !path_failed.invalid_input_error && path_failed.error_propagated
+    let outside = local_file_open_path_validation_error_gate_projection(true, true, false, true, true, true)
+    assert outside.containment_checked && !outside.contained && !outside.metadata_attempted && !outside.open_attempted
+    assert outside.invalid_input_error && outside.error_propagated && !outside.file_returned
+    let outside_ignored_metadata_failure = local_file_open_path_validation_error_gate_projection(true, true, false, false, true, true)
+    assert outside_ignored_metadata_failure.containment_checked && !outside_ignored_metadata_failure.contained
+    assert !outside_ignored_metadata_failure.metadata_attempted && !outside_ignored_metadata_failure.open_attempted
+    assert outside_ignored_metadata_failure.invalid_input_error && outside_ignored_metadata_failure.error_propagated
+    let metadata_failed = local_file_open_path_validation_error_gate_projection(true, true, true, false, true, true)
+    assert metadata_failed.metadata_attempted && !metadata_failed.metadata_succeeded && !metadata_failed.open_attempted
+    assert !metadata_failed.invalid_input_error && metadata_failed.error_propagated && !metadata_failed.file_returned
+    let not_regular = local_file_open_path_validation_error_gate_projection(true, true, true, true, false, true)
+    assert not_regular.metadata_succeeded && !not_regular.regular_file && !not_regular.open_attempted
+    assert not_regular.invalid_input_error && not_regular.error_propagated && !not_regular.file_returned
+    let open_failed = local_file_open_path_validation_error_gate_projection(true, true, true, true, true, false)
+    assert open_failed.open_attempted && !open_failed.open_succeeded && !open_failed.file_returned
+    assert !open_failed.invalid_input_error && open_failed.error_propagated
+}

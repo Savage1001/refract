@@ -141,3 +141,74 @@ priv fn local_file_bounded_read_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs open_local_file
+// path-validation error gate. Caller-supplied folder/path-canonicalize,
+// containment/regular-file/metadata/open outcomes keep canonicalize,
+// starts_with, fs::metadata, File::open, filesystem, JSON decoding, and App
+// effects out. Existing bounded-read and thumbnail-specific path/open gates
+// remain separate. file_returned represents Ok(File) as data only;
+// invalid_input_error represents the native InvalidInput branch as data only;
+// error_propagated represents canonicalize/metadata/open failures plus
+// invalid-input rejection as data only; no filesystem or App effect is performed.
+// An outside path short-circuits metadata, matching native || evaluation.
+@derive(Copy, std.Eq)
+priv struct LocalFileOpenProjection {
+    folder_canonicalized: bool,
+    path_canonicalize_attempted: bool,
+    path_canonicalized: bool,
+    containment_checked: bool,
+    contained: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    regular_file: bool,
+    open_attempted: bool,
+    open_succeeded: bool,
+    file_returned: bool,
+    invalid_input_error: bool,
+    error_propagated: bool,
+}
+
+priv fn local_file_open_path_validation_error_gate_projection(
+    folder_canonicalize_ok: bool,
+    path_canonicalize_ok: bool,
+    contained: bool,
+    metadata_ok: bool,
+    regular_file: bool,
+    open_ok: bool
+) -> LocalFileOpenProjection {
+    let folder_canonicalized = folder_canonicalize_ok
+    let path_canonicalize_attempted = folder_canonicalized
+    let path_canonicalized = path_canonicalize_attempted && path_canonicalize_ok
+    let containment_checked = path_canonicalized
+    let path_contained = containment_checked && contained
+    let metadata_attempted = path_contained
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let regular_file_gate = metadata_succeeded && regular_file
+    let open_attempted = regular_file_gate
+    let open_succeeded = open_attempted && open_ok
+    let file_returned = open_succeeded
+    let folder_canonicalize_failed = !folder_canonicalize_ok
+    let path_canonicalize_failed = path_canonicalize_attempted && !path_canonicalize_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let outside = containment_checked && !contained
+    let not_regular = metadata_succeeded && !regular_file
+    let invalid_input_error = outside || not_regular
+    let open_failed = open_attempted && !open_ok
+    let error_propagated = folder_canonicalize_failed || path_canonicalize_failed || metadata_failed || invalid_input_error || open_failed
+    return LocalFileOpenProjection {
+        folder_canonicalized: folder_canonicalized,
+        path_canonicalize_attempted: path_canonicalize_attempted,
+        path_canonicalized: path_canonicalized,
+        containment_checked: containment_checked,
+        contained: path_contained,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        regular_file: regular_file_gate,
+        open_attempted: open_attempted,
+        open_succeeded: open_succeeded,
+        file_returned: file_returned,
+        invalid_input_error: invalid_input_error,
+        error_propagated: error_propagated,
+    }
+}
