@@ -763,3 +763,23 @@ priv fn version_snapshot_pass2_fingerprint_gate_projection(
 priv fn version_snapshot_large_file_gate_projection(expected_size: u64) -> bool {
     expected_size >= 4_294_967_295
 }
+
+// Pure data projection of native/src/versions.rs snapshot_file_options.
+// Caller-supplied extension state represents Path::extension().and_then(to_str);
+// ZIP options, filesystem, and App effects remain out.
+@derive(Copy, std.Eq)
+priv enum VersionSnapshotCompressionOption {
+    Stored,
+    DeflatedLevel1,
+}
+
+priv fn version_snapshot_compression_option_projection(
+    extension: Option<str>
+) -> VersionSnapshotCompressionOption {
+    if extension is .Some(ext) {
+        for candidate in ["png", "jpg", "jpeg", "webp", "gif", "pdf", "zip", "gz", "bz2", "xz", "zst", "woff2"] {
+            if profile_ascii_equal(ext, candidate) { return .Stored }
+        }
+    }
+    .DeflatedLevel1
+}

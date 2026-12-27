@@ -460,3 +460,24 @@ test "ports version snapshot large-file option gate data" {
     assert version_snapshot_large_file_gate_projection(4_294_967_295)
     assert version_snapshot_large_file_gate_projection(4_294_967_296)
 }
+
+test "ports version snapshot compression-option data" {
+    assert version_snapshot_compression_option_projection(.Some("png")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("jpg")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("jpeg")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("webp")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("gif")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("pdf")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("zip")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("gz")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("bz2")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("xz")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("zst")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("woff2")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("PNG")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("JpG")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("WOFF2")) is .Stored
+    assert version_snapshot_compression_option_projection(.Some("tex")) is .DeflatedLevel1
+    assert version_snapshot_compression_option_projection(.Some("png2")) is .DeflatedLevel1
+    assert version_snapshot_compression_option_projection(.None) is .DeflatedLevel1
+}
