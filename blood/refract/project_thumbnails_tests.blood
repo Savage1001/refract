@@ -681,6 +681,16 @@ test "ports project thumbnail PNG dynamic code-length repeat data" {
     assert !reserved.valid && reserved.minimum == 0 && reserved.maximum == 0 && reserved.extra_bits == 0
 }
 
+test "ports project thumbnail PNG dynamic header field data" {
+    let header = project_thumbnail_png_deflate_dynamic_header_projection()
+    assert header.hlit_bits == 5 && header.hlit_base == 257 && header.hlit_maximum == 286
+    assert header.hdist_bits == 5 && header.hdist_base == 1 && header.hdist_maximum == 32
+    assert header.hclen_bits == 4 && header.hclen_base == 4 && header.hclen_maximum == 19
+    assert header.code_length_bits == 3
+    let expected: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    assert header.code_length_order == expected
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()

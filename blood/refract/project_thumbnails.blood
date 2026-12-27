@@ -1298,6 +1298,39 @@ priv fn project_thumbnail_png_deflate_code_length_repeat_projection(
     }
 }
 
+// Pure RFC 1951 dynamic header field data. Bitstream reading/writing, dynamic
+// Huffman generation, LZ77, compression, and App effects are not implied.
+@derive(std.Eq)
+priv struct ProjectThumbnailPngDeflateDynamicHeaderProjection {
+    hlit_bits: u64,
+    hlit_base: u64,
+    hlit_maximum: u64,
+    hdist_bits: u64,
+    hdist_base: u64,
+    hdist_maximum: u64,
+    hclen_bits: u64,
+    hclen_base: u64,
+    hclen_maximum: u64,
+    code_length_bits: u64,
+    code_length_order: [u64; 19],
+}
+
+priv fn project_thumbnail_png_deflate_dynamic_header_projection() -> ProjectThumbnailPngDeflateDynamicHeaderProjection {
+    return ProjectThumbnailPngDeflateDynamicHeaderProjection {
+        hlit_bits: 5,
+        hlit_base: 257,
+        hlit_maximum: 286,
+        hdist_bits: 5,
+        hdist_base: 1,
+        hdist_maximum: 32,
+        hclen_bits: 4,
+        hclen_base: 4,
+        hclen_maximum: 19,
+        code_length_bits: 3,
+        code_length_order: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15],
+    }
+}
+
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailPngDeflateBitsProjection {
     byte: u64,
