@@ -46,3 +46,24 @@ priv fn asset_image_check_dimensions_projection(
         accepted: !rejected,
     }
 }
+
+// Pure projection of native/src/asset_image.rs thumbnail_buffer decisions.
+// Caller-supplied dimensions and side keep decoding, resizing, rasterization, GPUI images,
+// and App effects out. Images that fit are kept; all others are gated for resize.
+@derive(Copy, std.Eq)
+priv struct AssetImageThumbnailDecisionProjection {
+    keep_original: bool,
+    resize_gate: bool,
+}
+
+priv fn asset_image_thumbnail_decision_projection(
+    width: u32,
+    height: u32,
+    side: u32
+) -> AssetImageThumbnailDecisionProjection {
+    let fits = width <= side && height <= side
+    return AssetImageThumbnailDecisionProjection {
+        keep_original: fits,
+        resize_gate: !fits,
+    }
+}

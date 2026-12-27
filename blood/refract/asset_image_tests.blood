@@ -20,3 +20,16 @@ test "asset image decode limits and dimension data match native" {
     let exact = asset_image_check_dimensions_projection(4096, 4096)
     assert exact.byte_len == 67_108_864 && exact.accepted && !exact.rejected
 }
+
+test "asset image thumbnail no-upscale decisions match native" {
+    let fits = asset_image_thumbnail_decision_projection(64, 32, 64)
+    assert fits.keep_original && !fits.resize_gate
+    let exact = asset_image_thumbnail_decision_projection(64, 64, 64)
+    assert exact.keep_original && !exact.resize_gate
+    let width_over = asset_image_thumbnail_decision_projection(65, 32, 64)
+    assert !width_over.keep_original && width_over.resize_gate
+    let height_over = asset_image_thumbnail_decision_projection(64, 65, 64)
+    assert !height_over.keep_original && height_over.resize_gate
+    let both_over = asset_image_thumbnail_decision_projection(128, 128, 64)
+    assert !both_over.keep_original && both_over.resize_gate
+}
