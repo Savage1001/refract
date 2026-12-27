@@ -565,6 +565,35 @@ test "ports project thumbnail cache save directory-create error data" {
         && !other_invalid.index_write_blocked && !other_invalid.removals_blocked
 }
 
+test "ports project thumbnail cache save PNG write error data" {
+    let skipped = project_thumbnail_cache_png_write_error_projection(false, true, false, true, 99)
+    assert !skipped.attempted && !skipped.png_write_succeeded && !skipped.error_propagated
+        && skipped.valid && !skipped.later_png_writes_blocked && !skipped.index_write_blocked
+        && !skipped.removals_blocked
+    let changed = project_thumbnail_cache_png_write_error_projection(false, true, true, true, 0)
+    assert changed.attempted && changed.png_write_succeeded && changed.valid
+        && !changed.error_propagated && !changed.later_png_writes_blocked
+        && !changed.index_write_blocked && !changed.removals_blocked
+    let rewrite_failed = project_thumbnail_cache_png_write_error_projection(true, true, false, true, 1)
+    assert rewrite_failed.attempted && !rewrite_failed.png_write_succeeded
+        && rewrite_failed.error_propagated && rewrite_failed.valid
+        && rewrite_failed.later_png_writes_blocked && rewrite_failed.index_write_blocked
+        && rewrite_failed.removals_blocked
+    let missing_failed = project_thumbnail_cache_png_write_error_projection(false, true, false, false, 1)
+    assert missing_failed.attempted && missing_failed.error_propagated && missing_failed.valid
+        && missing_failed.later_png_writes_blocked && missing_failed.index_write_blocked
+        && missing_failed.removals_blocked
+    let invalid = project_thumbnail_cache_png_write_error_projection(true, true, false, true, 2)
+    assert invalid.attempted && !invalid.valid && !invalid.png_write_succeeded
+        && !invalid.error_propagated && !invalid.later_png_writes_blocked
+        && !invalid.index_write_blocked && !invalid.removals_blocked
+    let other_invalid = project_thumbnail_cache_png_write_error_projection(true, true, false, true, 99)
+    assert other_invalid.attempted && !other_invalid.valid
+        && !other_invalid.png_write_succeeded && !other_invalid.error_propagated
+        && !other_invalid.later_png_writes_blocked && !other_invalid.index_write_blocked
+        && !other_invalid.removals_blocked
+}
+
 test "ports project thumbnail cache save stale PNG decision data" {
     let stale = project_thumbnail_stale_png_decision_projection(true, true, true, "old-id", false)
     assert stale.considered && stale.valid_stem && !stale.current_present && stale.remove

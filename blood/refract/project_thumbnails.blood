@@ -566,6 +566,52 @@ priv fn project_thumbnail_png_write_projection(
     return rewrite_pngs || changed || !path_present
 }
 
+// Pure projection of native/src/project_thumbnails.rs save_cache PNG atomic-write errors.
+// Builds on the existing PNG-write decision projection. Role 0 is write success and role 1
+// is a write error; the outcome is ignored when no write is attempted, and other roles are
+// invalid when an attempt is gated. A write error propagates and blocks later PNG writes,
+// the index write, and removals. Caller-supplied role gates keep filesystem writes and App
+// effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailCachePngWriteErrorProjection {
+    attempted: bool,
+    png_write_succeeded: bool,
+    error_propagated: bool,
+    later_png_writes_blocked: bool,
+    index_write_blocked: bool,
+    removals_blocked: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_cache_png_write_error_projection(
+    rewrite_pngs: bool,
+    previous_present: bool,
+    digest_changed: bool,
+    path_present: bool,
+    write_role: u64
+) -> ProjectThumbnailCachePngWriteErrorProjection {
+    let attempted = project_thumbnail_png_write_projection(
+        rewrite_pngs, previous_present, digest_changed, path_present
+    )
+    let succeeded = write_role == 0
+    let failed = write_role == 1
+    let valid = !attempted || succeeded || failed
+    let png_write_succeeded = attempted && valid && succeeded
+    let error_propagated = attempted && valid && failed
+    let later_png_writes_blocked = error_propagated
+    let index_write_blocked = error_propagated
+    let removals_blocked = error_propagated
+    return ProjectThumbnailCachePngWriteErrorProjection {
+        attempted: attempted,
+        png_write_succeeded: png_write_succeeded,
+        error_propagated: error_propagated,
+        later_png_writes_blocked: later_png_writes_blocked,
+        index_write_blocked: index_write_blocked,
+        removals_blocked: removals_blocked,
+        valid: valid,
+    }
+}
+
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailLoadCacheProjection {
     split_reused: bool,
