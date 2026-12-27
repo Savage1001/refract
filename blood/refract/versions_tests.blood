@@ -1916,3 +1916,14 @@ test "ports version archive-v2-copy error-gate data projection" {
     assert !size_mismatch.sizes_equal && size_mismatch.size_mismatch_error
     assert !size_mismatch.record_serialization_ready && !size_mismatch.error_propagated && size_mismatch.error_returned
 }
+
+test "ports version archive-v2-record error-gate data projection" {
+    let serialized = version_archive_v2_record_projection(true)
+    assert serialized.record_serialization_attempted && serialized.record_serialization_succeeded && !serialized.record_serialization_failed
+    assert serialized.digest_update_attempted && serialized.next_entry_ready
+    assert !serialized.error_propagated && !serialized.error_returned
+    let serialization_error = version_archive_v2_record_projection(false)
+    assert serialization_error.record_serialization_attempted && !serialization_error.record_serialization_succeeded && serialization_error.record_serialization_failed
+    assert !serialization_error.digest_update_attempted && !serialization_error.next_entry_ready
+    assert serialization_error.error_propagated && serialization_error.error_returned
+}

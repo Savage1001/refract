@@ -3654,3 +3654,46 @@ priv fn version_archive_v2_copy_projection(
         error_returned: error_returned,
     }
 }
+
+// Pure data projection of native/src/versions.rs matches_v2_digest per-file
+// record-serialization error gate. Caller-supplied record-serialization outcome
+// keeps serde_json::to_vec(&(name, size, fingerprint)), digest.update, hashing,
+// filesystem, ZIP reading, v2 copy/hash gates, final digest comparison, and App
+// effects out. Existing v2 copy/hash gates, legacy digest finalization, v2 final
+// digest comparison, and generic snapshot fingerprint-record serialization
+// projections remain separate. record_serialization_failed/error_propagated
+// represent map_err/? outcomes; digest_update_attempted/next_entry_ready represent
+// native data/continuation only, not hashing or final comparison. No filesystem,
+// ZIP reading, JSON serialization, hashing, error construction, or App effect is
+// performed.
+@derive(Copy)
+priv struct VersionArchiveV2RecordProjection {
+    record_serialization_attempted: bool,
+    record_serialization_succeeded: bool,
+    record_serialization_failed: bool,
+    digest_update_attempted: bool,
+    next_entry_ready: bool,
+    error_propagated: bool,
+    error_returned: bool,
+}
+
+priv fn version_archive_v2_record_projection(
+    record_serialization_ok: bool
+) -> VersionArchiveV2RecordProjection {
+    let record_serialization_attempted = true
+    let record_serialization_succeeded = record_serialization_attempted && record_serialization_ok
+    let record_serialization_failed = record_serialization_attempted && !record_serialization_ok
+    let digest_update_attempted = record_serialization_succeeded
+    let next_entry_ready = digest_update_attempted
+    let error_propagated = record_serialization_failed
+    let error_returned = error_propagated
+    return VersionArchiveV2RecordProjection {
+        record_serialization_attempted: record_serialization_attempted,
+        record_serialization_succeeded: record_serialization_succeeded,
+        record_serialization_failed: record_serialization_failed,
+        digest_update_attempted: digest_update_attempted,
+        next_entry_ready: next_entry_ready,
+        error_propagated: error_propagated,
+        error_returned: error_returned,
+    }
+}
