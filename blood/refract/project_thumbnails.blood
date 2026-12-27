@@ -863,6 +863,67 @@ priv fn project_thumbnail_png_capacity_projection(
     }
 }
 
+// Pure projection of native PNG scanline row construction, chunks_exact counts,
+// and compression-gate data. Row/Vec allocation, compressor.write_all/finish,
+// PNG output, rasterization, window, painting, and App effects are not implied.
+priv struct ProjectThumbnailPngScanlineProjection {
+    row: Vec<u8>,
+    scanline_len: u64,
+    compression_gate: bool,
+}
+
+priv fn project_thumbnail_png_scanline_projection(
+    scanline: Vec<u8>,
+    swap_red_blue: bool
+) -> ProjectThumbnailPngScanlineProjection {
+    let scanline_len = scanline.len()
+    let row: Vec<u8> = [PROJECT_THUMBNAIL_PNG_SCANLINE_FILTER]
+    if swap_red_blue {
+        let index: u64 = 0
+        while index + 4 <= scanline.len() {
+            let pixel = project_thumbnail_png_pixel_projection(
+                scanline[index], scanline[index + 1], scanline[index + 2], scanline[index + 3], true
+            )
+            row.push(pixel[0])
+            row.push(pixel[1])
+            row.push(pixel[2])
+            row.push(pixel[3])
+            index += 4
+        }
+    } else {
+        let index: u64 = 0
+        while index < scanline.len() {
+            row.push(scanline[index])
+            index += 1
+        }
+    }
+    return ProjectThumbnailPngScanlineProjection {
+        row: row,
+        scanline_len: scanline_len,
+        compression_gate: true,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngScanlineCountProjection {
+    complete: u64,
+    remainder: u64,
+}
+
+priv fn project_thumbnail_png_scanline_count_projection(
+    byte_len: u64,
+    row_len: u64,
+    row_len_nonzero: bool
+) -> ProjectThumbnailPngScanlineCountProjection {
+    if !row_len_nonzero || row_len == 0 {
+        return ProjectThumbnailPngScanlineCountProjection { complete: 0, remainder: byte_len }
+    }
+    return ProjectThumbnailPngScanlineCountProjection {
+        complete: byte_len / row_len,
+        remainder: byte_len % row_len,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs set_entries, merge_entries,
 // and finish_scan data. Caller-supplied same-image gates keep GPUI image release,
 // windows, painting, filesystem writes, and App effects out of this projection.

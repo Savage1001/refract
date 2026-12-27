@@ -438,6 +438,29 @@ test "ports project thumbnail PNG chunk CRC and capacity data" {
     assert zero.png_capacity == 64 && zero.ihdr_capacity == 13 && zero.row_capacity == 1
 }
 
+test "ports project thumbnail PNG scanline row and compression-gate data" {
+    let direct_bytes: Vec<u8> = [1, 2, 3, 4]
+    let direct = project_thumbnail_png_scanline_projection(direct_bytes, false)
+    assert direct.row.len() == 5 && direct.scanline_len == 4 && direct.compression_gate
+    assert direct.row[0] == 0 && direct.row[1] == 1 && direct.row[2] == 2
+        && direct.row[3] == 3 && direct.row[4] == 4
+    let swapped_bytes: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let swapped = project_thumbnail_png_scanline_projection(swapped_bytes, true)
+    assert swapped.row.len() == 9 && swapped.scanline_len == 10 && swapped.compression_gate
+    assert swapped.row[0] == 0 && swapped.row[1] == 3 && swapped.row[2] == 2
+        && swapped.row[3] == 1 && swapped.row[4] == 4
+    assert swapped.row[5] == 7 && swapped.row[6] == 6
+        && swapped.row[7] == 5 && swapped.row[8] == 8
+    let complete = project_thumbnail_png_scanline_count_projection(24, 8, true)
+    assert complete.complete == 3 && complete.remainder == 0
+    let remainder = project_thumbnail_png_scanline_count_projection(25, 8, true)
+    assert remainder.complete == 3 && remainder.remainder == 1
+    let short = project_thumbnail_png_scanline_count_projection(7, 8, true)
+    assert short.complete == 0 && short.remainder == 7
+    let invalid = project_thumbnail_png_scanline_count_projection(7, 0, false)
+    assert invalid.complete == 0 && invalid.remainder == 7
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
