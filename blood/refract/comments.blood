@@ -385,6 +385,66 @@ priv fn comments_has_attached_anchors_projection(
     }
 }
 
+// Pure data projection of native/src/comments.rs commented_files aggregation step.
+// Caller-supplied decoded-comment/decode/file/attached outcomes keep metadata,
+// serde_json::from_slice, filesystem, path, map entry/mutation, comments
+// codec/planning/update, has_attached_anchors lookup, read_comments, and App
+// effects out. Existing has_attached_anchors lookup, comments codec/planning/update,
+// and read_comments projections remain separate. decode_succeeded/decode_failed
+// represent serde_json::from_slice(metadata)? as data only; attached represents
+// anchor.is_some_and(|anchor| anchor.status != "orphaned") as data only;
+// file_matched/prior_matched/accumulated represent files.entry(comment.file)
+// .or_default() |= attached as data only; entry_updated does not imply actual
+// map mutation; success_returned/error_propagated represent Ok(map) versus Err
+// as data only. No filesystem, path, JSON decoding, map mutation, or App effect
+// is performed.
+@derive(Copy, std.Eq)
+priv struct CommentsCommentedFilesProjection {
+    decode_succeeded: bool,
+    decode_failed: bool,
+    iteration_attempted: bool,
+    file_matched: bool,
+    attached: bool,
+    entry_updated: bool,
+    accumulated: bool,
+    success_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn comments_commented_files_aggregation_projection(
+    comment: Comment,
+    decode_ok: bool,
+    same_file: bool,
+    prior_attached: bool
+) -> CommentsCommentedFilesProjection {
+    let decode_succeeded = decode_ok
+    let decode_failed = !decode_ok
+    let iteration_attempted = decode_succeeded
+    let attached = false
+    if iteration_attempted {
+        if comment.anchor is .Some(anchor) {
+            attached = anchor.status != "orphaned"
+        }
+    }
+    let file_matched = iteration_attempted && same_file
+    let prior_matched = file_matched && prior_attached
+    let entry_updated = iteration_attempted
+    let accumulated = iteration_attempted && (prior_matched || attached)
+    let success_returned = decode_succeeded
+    let error_propagated = decode_failed
+    return CommentsCommentedFilesProjection {
+        decode_succeeded: decode_succeeded,
+        decode_failed: decode_failed,
+        iteration_attempted: iteration_attempted,
+        file_matched: file_matched,
+        attached: attached,
+        entry_updated: entry_updated,
+        accumulated: accumulated,
+        success_returned: success_returned,
+        error_propagated: error_propagated,
+    }
+}
+
 priv fn comments_filter(comments: Vec<Comment>, query: str) -> Vec<Comment> {
     let folded = comments_search_query(query)
     let matches: Vec<Comment> = []

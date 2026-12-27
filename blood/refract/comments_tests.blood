@@ -232,3 +232,42 @@ test "ports has_attached_anchors data projection" {
     assert !files_failure.file_checked && !files_failure.file_present && !files_failure.attached
     assert !files_failure.value_returned && !files_failure.result && files_failure.error_propagated
 }
+
+test "ports commented_files aggregation data projection" {
+    let attached_anchor = CommentAnchor {
+        start: 0,
+        end: 1,
+        prefix: [],
+        suffix: [],
+        source_hash: "",
+        status: "attached",
+    }
+    let attached_comment = test_comment("item", .Some(attached_anchor))
+    let new_file = comments_commented_files_aggregation_projection(attached_comment, true, false, true)
+    assert new_file.decode_succeeded && !new_file.decode_failed && new_file.iteration_attempted
+    assert !new_file.file_matched && new_file.attached && new_file.entry_updated
+    assert new_file.accumulated && new_file.success_returned && !new_file.error_propagated
+    let orphaned_anchor = CommentAnchor {
+        start: 0,
+        end: 1,
+        prefix: [],
+        suffix: [],
+        source_hash: "",
+        status: "orphaned",
+    }
+    let orphaned_comment = test_comment("item", .Some(orphaned_anchor))
+    let preserved = comments_commented_files_aggregation_projection(orphaned_comment, true, true, true)
+    assert preserved.decode_succeeded && !preserved.decode_failed && preserved.iteration_attempted
+    assert preserved.file_matched && !preserved.attached && preserved.entry_updated
+    assert preserved.accumulated && preserved.success_returned && !preserved.error_propagated
+    let no_anchor_comment = test_comment("item", .None)
+    let empty = comments_commented_files_aggregation_projection(no_anchor_comment, true, true, false)
+    assert empty.decode_succeeded && !empty.decode_failed && empty.iteration_attempted
+    assert empty.file_matched && !empty.attached && empty.entry_updated
+    assert !empty.accumulated && empty.success_returned && !empty.error_propagated
+    let decode_failure = comments_commented_files_aggregation_projection(attached_comment, false, true, true)
+    assert !decode_failure.decode_succeeded && decode_failure.decode_failed
+    assert !decode_failure.iteration_attempted && !decode_failure.file_matched && !decode_failure.attached
+    assert !decode_failure.entry_updated && !decode_failure.accumulated && !decode_failure.success_returned
+    assert decode_failure.error_propagated
+}
