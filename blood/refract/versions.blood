@@ -718,6 +718,112 @@ priv fn version_orphan_archive_collection_gate_projection(
     .Pass
 }
 
+// Pure data projection of native/src/versions.rs collect_orphan_archives outcome.
+// Caller-supplied version-folder/read-dir/entry/newest-manifest/grace-cutoff/collection/removal
+// outcomes and prior removed count are data only and keep version_folder, fs::read_dir,
+// entry iteration, symlink_metadata, checked_info, SystemTime, age checks, fs::remove_file,
+// filesystem, and App effects out.
+// read_dir_attempted/succeeded/failed represent the version_folder/read_dir gates as data only;
+// newest_manifest_missing_returned/grace_cutoff_missing_returned represent early zero returns;
+// entry_gate_passed represents continuation to the entry loop; entry_skipped represents caller-supplied
+// per-entry continue outcomes; collection_attempted/passed represent the combined age/collection gate
+// as data only; remove_attempted/succeeded/failed represent fs::remove_file(...).is_ok() as data only;
+// removed_increment/removed represent the single-entry count contribution and final removed count;
+// outcome_returned is unconditional and infallible.
+// Existing generic collect_orphan_archives age/collection gates, remove_verified_file, retention_pass,
+// and prune_excess_versions projections remain separate; no filesystem, metadata, listing, age checks,
+// or removal/App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionCollectOrphanArchivesOutcomeProjection {
+    version_folder_ok: bool,
+    read_dir_ok: bool,
+    newest_manifest_present: bool,
+    grace_cutoff_present: bool,
+    skip_requested: bool,
+    collection_ok: bool,
+    remove_ok: bool,
+    removed_before: u64,
+    read_dir_attempted: bool,
+    read_dir_succeeded: bool,
+    read_dir_failed: bool,
+    newest_manifest_attempted: bool,
+    newest_manifest_missing_returned: bool,
+    grace_cutoff_attempted: bool,
+    grace_cutoff_missing_returned: bool,
+    entry_gate_passed: bool,
+    early_zero_returned: bool,
+    entry_skipped: bool,
+    collection_attempted: bool,
+    collection_passed: bool,
+    remove_attempted: bool,
+    remove_succeeded: bool,
+    remove_failed: bool,
+    removed_incremented: bool,
+    removed_increment: u64,
+    removed: u64,
+    outcome_returned: bool,
+}
+
+priv fn version_collect_orphan_archives_outcome_projection(
+    version_folder_ok: bool,
+    read_dir_ok: bool,
+    newest_manifest_present: bool,
+    grace_cutoff_present: bool,
+    skip_requested: bool,
+    collection_ok: bool,
+    remove_ok: bool,
+    removed_before: u64
+) -> VersionCollectOrphanArchivesOutcomeProjection {
+    let read_dir_attempted = version_folder_ok
+    let read_dir_succeeded = read_dir_attempted && read_dir_ok
+    let read_dir_failed = read_dir_attempted && !read_dir_ok
+    let newest_manifest_attempted = read_dir_succeeded
+    let newest_manifest_missing_returned = newest_manifest_attempted && !newest_manifest_present
+    let grace_cutoff_attempted = newest_manifest_attempted && newest_manifest_present
+    let grace_cutoff_missing_returned = grace_cutoff_attempted && !grace_cutoff_present
+    let entry_gate_passed = grace_cutoff_attempted && grace_cutoff_present
+    let early_zero_returned = !version_folder_ok || read_dir_failed || newest_manifest_missing_returned || grace_cutoff_missing_returned
+    let entry_skipped = entry_gate_passed && skip_requested
+    let collection_attempted = entry_gate_passed && !entry_skipped
+    let collection_passed = collection_attempted && collection_ok
+    let remove_attempted = collection_passed
+    let remove_succeeded = remove_attempted && remove_ok
+    let remove_failed = remove_attempted && !remove_ok
+    let removed_incremented = remove_succeeded
+    let removed_increment = if removed_incremented { 1 } else { 0 }
+    let removed = if early_zero_returned { 0 } else { removed_before + removed_increment }
+    let outcome_returned = true
+    return VersionCollectOrphanArchivesOutcomeProjection {
+        version_folder_ok: version_folder_ok,
+        read_dir_ok: read_dir_ok,
+        newest_manifest_present: newest_manifest_present,
+        grace_cutoff_present: grace_cutoff_present,
+        skip_requested: skip_requested,
+        collection_ok: collection_ok,
+        remove_ok: remove_ok,
+        removed_before: removed_before,
+        read_dir_attempted: read_dir_attempted,
+        read_dir_succeeded: read_dir_succeeded,
+        read_dir_failed: read_dir_failed,
+        newest_manifest_attempted: newest_manifest_attempted,
+        newest_manifest_missing_returned: newest_manifest_missing_returned,
+        grace_cutoff_attempted: grace_cutoff_attempted,
+        grace_cutoff_missing_returned: grace_cutoff_missing_returned,
+        entry_gate_passed: entry_gate_passed,
+        early_zero_returned: early_zero_returned,
+        entry_skipped: entry_skipped,
+        collection_attempted: collection_attempted,
+        collection_passed: collection_passed,
+        remove_attempted: remove_attempted,
+        remove_succeeded: remove_succeeded,
+        remove_failed: remove_failed,
+        removed_incremented: removed_incremented,
+        removed_increment: removed_increment,
+        removed: removed,
+        outcome_returned: outcome_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs retention_pass entry gates.
 // Caller-supplied journal/reference-read/version-list state keeps downstream
 // prune/collect work, filesystem removal, and App effects separate. Pass does

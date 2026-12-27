@@ -439,6 +439,38 @@ test "ports version orphan-archive collection-gate data" {
     assert version_orphan_archive_collection_gate_projection(true, false, false, true, true, true, true, true, true) is .Skip
 }
 
+test "ports version collect-orphan-archives outcome data projection" {
+    let folder_error = version_collect_orphan_archives_outcome_projection(false, false, false, false, false, false, false, 9)
+    assert folder_error.early_zero_returned && !folder_error.read_dir_attempted
+    assert !folder_error.entry_gate_passed && !folder_error.collection_attempted
+    assert !folder_error.remove_attempted && folder_error.removed_increment == 0 && folder_error.removed == 0
+    assert folder_error.outcome_returned
+    let read_dir_error = version_collect_orphan_archives_outcome_projection(true, false, true, true, false, true, true, 9)
+    assert read_dir_error.read_dir_attempted && !read_dir_error.read_dir_succeeded && read_dir_error.read_dir_failed
+    assert !read_dir_error.newest_manifest_attempted && read_dir_error.early_zero_returned
+    assert !read_dir_error.entry_gate_passed && read_dir_error.removed == 0
+    let no_manifest = version_collect_orphan_archives_outcome_projection(true, true, false, true, false, true, true, 9)
+    assert no_manifest.newest_manifest_attempted && no_manifest.newest_manifest_missing_returned
+    assert !no_manifest.grace_cutoff_attempted && no_manifest.early_zero_returned
+    assert !no_manifest.entry_gate_passed && no_manifest.removed == 0
+    let no_grace = version_collect_orphan_archives_outcome_projection(true, true, true, false, false, true, true, 9)
+    assert no_grace.grace_cutoff_attempted && no_grace.grace_cutoff_missing_returned
+    assert no_grace.early_zero_returned && !no_grace.entry_gate_passed && no_grace.removed == 0
+    let entry_skip = version_collect_orphan_archives_outcome_projection(true, true, true, true, true, false, false, 4)
+    assert !entry_skip.early_zero_returned && entry_skip.entry_gate_passed && entry_skip.entry_skipped
+    assert !entry_skip.collection_attempted && !entry_skip.remove_attempted
+    assert entry_skip.removed_increment == 0 && entry_skip.removed == 4
+    let removed = version_collect_orphan_archives_outcome_projection(true, true, true, true, false, true, true, 4)
+    assert !removed.early_zero_returned && removed.entry_gate_passed && !removed.entry_skipped
+    assert removed.collection_attempted && removed.collection_passed
+    assert removed.remove_attempted && removed.remove_succeeded && !removed.remove_failed
+    assert removed.removed_incremented && removed.removed_increment == 1 && removed.removed == 5
+    let remove_failed = version_collect_orphan_archives_outcome_projection(true, true, true, true, false, true, false, 4)
+    assert remove_failed.collection_attempted && remove_failed.collection_passed
+    assert remove_failed.remove_attempted && !remove_failed.remove_succeeded && remove_failed.remove_failed
+    assert !remove_failed.removed_incremented && remove_failed.removed_increment == 0 && remove_failed.removed == 4
+}
+
 test "ports version retention-pass gate data" {
     assert version_retention_pass_gate_projection(false, true, true) is .Pass
     assert version_retention_pass_gate_projection(true, true, true) is .Skip
