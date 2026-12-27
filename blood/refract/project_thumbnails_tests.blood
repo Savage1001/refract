@@ -347,6 +347,17 @@ test "ports project thumbnail live-entry merge and finish-scan data" {
         && replaced.released[0] == "old" && replaced.released[1] == "a"
 }
 
+test "ports project thumbnail finish-scan update and current-scan gates" {
+    let applied = project_thumbnail_finish_update_projection(false, true, false)
+    assert applied.update_attempted && applied.finish_applied && applied.clear_scan
+    let cancelled = project_thumbnail_finish_update_projection(true, true, false)
+    assert !cancelled.update_attempted && !cancelled.finish_applied && !cancelled.clear_scan
+    let stale = project_thumbnail_finish_update_projection(false, false, false)
+    assert stale.update_attempted && !stale.finish_applied && !stale.clear_scan
+    let failed = project_thumbnail_finish_update_projection(false, true, true)
+    assert failed.update_attempted && !failed.finish_applied && !failed.clear_scan
+}
+
 priv fn project_thumbnail_test_disk_record(
     id: str,
     stamp: ProjectThumbnailStamp,

@@ -685,6 +685,29 @@ priv fn project_thumbnail_finish_scan_projection(
     }
 }
 
+// Pure projection of the native finish-scan update and current-scan gates.
+// Caller-supplied guard, identity, and update-error gates keep UI and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailFinishUpdateProjection {
+    update_attempted: bool,
+    finish_applied: bool,
+    clear_scan: bool,
+}
+
+priv fn project_thumbnail_finish_update_projection(
+    guard_cancelled: bool,
+    current_scan: bool,
+    update_error: bool
+) -> ProjectThumbnailFinishUpdateProjection {
+    let update_attempted = !guard_cancelled
+    let finish_applied = update_attempted && current_scan && !update_error
+    return ProjectThumbnailFinishUpdateProjection {
+        update_attempted: update_attempted,
+        finish_applied: finish_applied,
+        clear_scan: finish_applied,
+    }
+}
+
 // Filesystem persistence uses disk records with JSON arrays for the two 32-byte
 // digests. Image decoding remains a caller-supplied gate; no GPUI image is implied.
 @derive(std.Json, std.Eq)
