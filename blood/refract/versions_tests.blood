@@ -1422,6 +1422,35 @@ test "ports version restore-file initial error-gate data projection" {
     assert !path_invalid.error_propagated && path_invalid.error_returned && !path_invalid.target_ready
 }
 
+test "ports version restore-file staged-size error-gate data projection" {
+    let ready = version_restore_size_projection(true, true, 4, 4)
+    assert ready.version_file_ok && ready.copy_hash_ok && ready.expected_size == 4 && ready.actual_size == 4
+    assert ready.size_checked && ready.take_called && ready.copy_hash_attempted && ready.copy_hash_succeeded
+    assert ready.take_limit == 5 && ready.hash_returned && ready.size_matched
+    assert !ready.size_mismatch_returned && !ready.error_propagated && !ready.error_returned
+    let mismatch = version_restore_size_projection(true, true, 4, 5)
+    assert mismatch.version_file_ok && mismatch.copy_hash_ok && mismatch.expected_size == 4 && mismatch.actual_size == 5
+    assert mismatch.size_checked && mismatch.take_called && mismatch.copy_hash_attempted && mismatch.copy_hash_succeeded
+    assert mismatch.take_limit == 5 && mismatch.hash_returned && !mismatch.size_matched && mismatch.size_mismatch_returned
+    assert !mismatch.error_propagated && mismatch.error_returned
+    let version_file_failed = version_restore_size_projection(false, true, 4, 4)
+    assert !version_file_failed.version_file_ok && version_file_failed.copy_hash_ok
+    assert !version_file_failed.size_checked && !version_file_failed.take_called && !version_file_failed.copy_hash_attempted
+    assert !version_file_failed.copy_hash_succeeded && version_file_failed.take_limit == 0
+    assert !version_file_failed.hash_returned && !version_file_failed.size_matched && !version_file_failed.size_mismatch_returned
+    assert version_file_failed.error_propagated && version_file_failed.error_returned
+    let copy_hash_failed = version_restore_size_projection(true, false, 4, 4)
+    assert copy_hash_failed.version_file_ok && !copy_hash_failed.copy_hash_ok
+    assert copy_hash_failed.size_checked && copy_hash_failed.take_called && copy_hash_failed.copy_hash_attempted
+    assert !copy_hash_failed.copy_hash_succeeded && copy_hash_failed.take_limit == 5
+    assert !copy_hash_failed.hash_returned && !copy_hash_failed.size_matched && !copy_hash_failed.size_mismatch_returned
+    assert copy_hash_failed.error_propagated && copy_hash_failed.error_returned
+    let saturated = version_restore_size_projection(true, true, std.u64.MAX, std.u64.MAX)
+    assert saturated.take_limit == std.u64.MAX && saturated.size_matched && !saturated.error_returned
+    let zero = version_restore_size_projection(true, true, 0, 0)
+    assert zero.take_limit == 1 && zero.size_matched && !zero.error_returned
+}
+
 test "ports version compare-project file classification data projection" {
     let changed_by_size = version_compare_file_projection(true, true, false, true, true)
     assert changed_by_size.size_checked && !changed_by_size.size_matches

@@ -2645,6 +2645,70 @@ priv fn version_restore_file_initial_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file staged-size error gate.
+// Caller-supplied version-file/copy-and-hash outcomes and expected/actual sizes are data only
+// and keep version_file, entry.size, entry.take(size.saturating_add(1)), copy_and_hash,
+// io::sink/staged tempfile, open_restore_target, snapshot_restore_backup, filesystem, ZIP
+// reading, archive access, hashing, and App effects out. size_checked/take_called represent
+// infallible size/take steps as data only; take_limit represents saturating_add as data only;
+// copy_hash_attempted/succeeded/hash_returned represent copy_and_hash ? and its result as data
+// only; size_mismatch_returned represents direct InvalidData Err as data only; error_propagated
+// represents version_file/copy_and_hash ? errors as data only; error_returned combines outcomes.
+// Existing initial gates, version_file/copy_and_hash, open_restore_target, snapshot_restore_backup,
+// and later restore persistence projections remain separate; no filesystem, ZIP reading, archive
+// access, tempfile creation, hashing, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreSizeProjection {
+    version_file_ok: bool,
+    copy_hash_ok: bool,
+    expected_size: u64,
+    actual_size: u64,
+    size_checked: bool,
+    take_called: bool,
+    take_limit: u64,
+    copy_hash_attempted: bool,
+    copy_hash_succeeded: bool,
+    hash_returned: bool,
+    size_mismatch_returned: bool,
+    size_matched: bool,
+    error_propagated: bool,
+    error_returned: bool,
+}
+
+priv fn version_restore_size_projection(
+    version_file_ok: bool,
+    copy_hash_ok: bool,
+    expected_size: u64,
+    actual_size: u64
+) -> VersionRestoreSizeProjection {
+    let size_checked = version_file_ok
+    let take_called = size_checked
+    let take_limit = if take_called { std.u64.saturating_add(expected_size, 1) } else { 0 }
+    let copy_hash_attempted = take_called
+    let copy_hash_succeeded = copy_hash_attempted && copy_hash_ok
+    let hash_returned = copy_hash_succeeded
+    let size_mismatch_returned = hash_returned && actual_size != expected_size
+    let size_matched = hash_returned && actual_size == expected_size
+    let error_propagated = !version_file_ok || (copy_hash_attempted && !copy_hash_ok)
+    let error_returned = error_propagated || size_mismatch_returned
+    return VersionRestoreSizeProjection {
+        version_file_ok: version_file_ok,
+        copy_hash_ok: copy_hash_ok,
+        expected_size: expected_size,
+        actual_size: actual_size,
+        size_checked: size_checked,
+        take_called: take_called,
+        take_limit: take_limit,
+        copy_hash_attempted: copy_hash_attempted,
+        copy_hash_succeeded: copy_hash_succeeded,
+        hash_returned: hash_returned,
+        size_mismatch_returned: size_mismatch_returned,
+        size_matched: size_matched,
+        error_propagated: error_propagated,
+        error_returned: error_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,
