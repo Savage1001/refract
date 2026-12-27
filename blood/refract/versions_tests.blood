@@ -757,6 +757,39 @@ test "ports version snapshot manifest size-limit gate data" {
     assert !version_snapshot_manifest_size_limit_gate_projection(18446744073709551615)
 }
 
+test "ports version snapshot inner persist-target path data projection" {
+    let ready = version_snapshot_persist_target_projection(
+        .Some("project/.refract-versions"),
+        .Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+        .Some("project/.refract-versions/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.zip"),
+        .Some("project/.refract-versions/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.json")
+    )
+    assert ready.versions_dir_supplied && ready.version_id_supplied
+    assert ready.archive_target_supplied && ready.manifest_target_supplied
+    assert ready.zip_suffix_matched && ready.json_suffix_matched && ready.targets_returned
+    assert ready.versions_dir == "project/.refract-versions"
+    assert ready.version_id == "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    assert ready.archive_target == "project/.refract-versions/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.zip"
+    assert ready.manifest_target == "project/.refract-versions/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.json"
+    let no_dir = version_snapshot_persist_target_projection(.None, .Some("id"), .Some("id.zip"), .Some("id.json"))
+    assert !no_dir.versions_dir_supplied && no_dir.version_id_supplied
+    assert no_dir.zip_suffix_matched && no_dir.json_suffix_matched && !no_dir.targets_returned
+    let no_id = version_snapshot_persist_target_projection(.Some("dir"), .None, .Some("id.zip"), .Some("id.json"))
+    assert no_id.versions_dir_supplied && !no_id.version_id_supplied
+    assert no_id.zip_suffix_matched && no_id.json_suffix_matched && !no_id.targets_returned
+    let no_archive = version_snapshot_persist_target_projection(.Some("dir"), .Some("id"), .None, .Some("id.json"))
+    assert !no_archive.archive_target_supplied && !no_archive.zip_suffix_matched
+    assert no_archive.manifest_target_supplied && no_archive.json_suffix_matched && !no_archive.targets_returned
+    assert no_archive.archive_target == ""
+    let no_manifest = version_snapshot_persist_target_projection(.Some("dir"), .Some("id"), .Some("id.zip"), .None)
+    assert no_manifest.archive_target_supplied && no_manifest.zip_suffix_matched
+    assert !no_manifest.manifest_target_supplied && !no_manifest.json_suffix_matched && !no_manifest.targets_returned
+    assert no_manifest.manifest_target == ""
+    let wrong_suffix = version_snapshot_persist_target_projection(.Some("dir"), .Some("id"), .Some("id.zip.tmp"), .Some("id.json"))
+    assert wrong_suffix.archive_target_supplied && !wrong_suffix.zip_suffix_matched
+    assert wrong_suffix.manifest_target_supplied && wrong_suffix.json_suffix_matched && !wrong_suffix.targets_returned
+}
+
 test "ports version snapshot manifest persist-failure cleanup gate data" {
     let both_succeeded = version_snapshot_manifest_persist_cleanup_gate_projection(true, true)
     assert both_succeeded.archive_persisted && both_succeeded.manifest_attempted

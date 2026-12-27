@@ -1354,6 +1354,63 @@ priv fn version_snapshot_manifest_size_limit_gate_projection(records_size: u64) 
 }
 
 // Pure data projection of native/src/versions.rs snapshot_project_inner
+// persist-target path data. Caller-supplied versions-dir/version-id/target
+// outcomes are data only and keep versions_dir.join/format!, persist_noclobber,
+// filesystem, snapshot writing, and App effects out. archive_target/manifest_target
+// represent the caller-supplied .zip/.json paths as data only;
+// zip_suffix_matched/json_suffix_matched represent suffix checks as data only;
+// targets_returned represents complete target data as data only. Existing manifest
+// persist-cleanup, archive/manifest staging, and generic open_version_archive/
+// read_manifest path projections remain separate; no path construction,
+// persistence, filesystem, snapshot writing, or App effect is performed.
+@derive(std.Eq)
+priv struct VersionSnapshotPersistTargetProjection {
+    versions_dir: str,
+    version_id: str,
+    archive_target: str,
+    manifest_target: str,
+    versions_dir_supplied: bool,
+    version_id_supplied: bool,
+    archive_target_supplied: bool,
+    manifest_target_supplied: bool,
+    zip_suffix_matched: bool,
+    json_suffix_matched: bool,
+    targets_returned: bool,
+}
+
+priv fn version_snapshot_persist_target_projection(
+    versions_dir: Option<str>,
+    version_id: Option<str>,
+    archive_target: Option<str>,
+    manifest_target: Option<str>
+) -> VersionSnapshotPersistTargetProjection {
+    let versions_dir_supplied = versions_dir.is_some()
+    let version_id_supplied = version_id.is_some()
+    let archive_target_supplied = archive_target.is_some()
+    let manifest_target_supplied = manifest_target.is_some()
+    let versions_dir_value = if versions_dir is .Some(value) { value.clone() } else { "" }
+    let version_id_value = if version_id is .Some(value) { value.clone() } else { "" }
+    let archive_target_value = if archive_target is .Some(value) { value.clone() } else { "" }
+    let manifest_target_value = if manifest_target is .Some(value) { value.clone() } else { "" }
+    let zip_suffix_matched = archive_target_supplied && archive_target_value.ends_with(".zip")
+    let json_suffix_matched = manifest_target_supplied && manifest_target_value.ends_with(".json")
+    let targets_returned = versions_dir_supplied && version_id_supplied && archive_target_supplied && manifest_target_supplied && zip_suffix_matched && json_suffix_matched
+    return VersionSnapshotPersistTargetProjection {
+        versions_dir: versions_dir_value,
+        version_id: version_id_value,
+        archive_target: archive_target_value,
+        manifest_target: manifest_target_value,
+        versions_dir_supplied: versions_dir_supplied,
+        version_id_supplied: version_id_supplied,
+        archive_target_supplied: archive_target_supplied,
+        manifest_target_supplied: manifest_target_supplied,
+        zip_suffix_matched: zip_suffix_matched,
+        json_suffix_matched: json_suffix_matched,
+        targets_returned: targets_returned,
+    }
+}
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
 // archive/manifest persist-failure cleanup gate. Caller-supplied persist
 // outcomes keep persistence, target removal, filesystem, and App effects out.
 // Generic thumbnail atomic-write projections remain separate. cleanup_attempted
