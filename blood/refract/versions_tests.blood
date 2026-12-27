@@ -613,6 +613,20 @@ test "ports version copy-and-hash-bytes value projection" {
     assert projected_reversed.0 == 5 && projected_reversed.1 == reversed
 }
 
+test "ports version copy-and-hash wrapper data projection" {
+    let failed = version_copy_and_hash_wrapper_projection(false, 7, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert failed.copy_attempted && !failed.copy_succeeded && failed.copy_failed
+    assert failed.error_returned && !failed.hex_encoded && !failed.result_returned
+    assert failed.result_size == 0 && failed.result_hex == ""
+    let succeeded = version_copy_and_hash_wrapper_projection(true, 7, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert succeeded.copy_attempted && succeeded.copy_succeeded && !succeeded.copy_failed
+    assert !succeeded.error_returned && succeeded.hex_encoded && succeeded.result_returned
+    assert succeeded.result_size == 7 && succeeded.result_hex == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let zero = version_copy_and_hash_wrapper_projection(true, 0, "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+    assert zero.copy_succeeded && zero.result_returned && !zero.error_returned
+    assert zero.result_size == 0 && zero.result_hex == "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+}
+
 test "ports version snapshot plain-hashing fallback data" {
     let fingerprint = b"0123456789abcdef0123456789abcdef"
     let projected = version_snapshot_plain_hash_projection(3, fingerprint)

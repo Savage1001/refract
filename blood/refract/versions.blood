@@ -1059,6 +1059,59 @@ priv fn version_copy_and_hash_bytes_value_projection(
     (size, fingerprint)
 }
 
+// Pure data projection of native/src/versions.rs copy_and_hash wrapper.
+// Caller-supplied copy-ok/size/fingerprint-hex outcomes are data only and keep
+// copy_and_hash_bytes, input.read, output.write_all, Sha256, sha256_hex,
+// filesystem, ZIP, and App effects out.
+// copy_attempted represents the infallible copy_and_hash_bytes call as data only;
+// copy_succeeded/copy_failed represent its Ok/Err outcomes; error_returned represents the ?
+// failure return as data only; hex_encoded represents caller-supplied sha256_hex encoding as data only;
+// result_returned/result_size/result_hex represent Ok((size, hex)) as data only.
+// Existing copy_and_hash_bytes, snapshot plain/memo hashing, and restore staged-size projections
+// remain separate; no reading, writing, hashing, filesystem, ZIP, or App effect is performed.
+@derive(std.Eq)
+priv struct VersionCopyAndHashWrapperProjection {
+    copy_ok: bool,
+    size: u64,
+    fingerprint_hex: str,
+    copy_attempted: bool,
+    copy_succeeded: bool,
+    copy_failed: bool,
+    error_returned: bool,
+    hex_encoded: bool,
+    result_returned: bool,
+    result_size: u64,
+    result_hex: str,
+}
+
+priv fn version_copy_and_hash_wrapper_projection(
+    copy_ok: bool,
+    size: u64,
+    fingerprint_hex: str
+) -> VersionCopyAndHashWrapperProjection {
+    let copy_attempted = true
+    let copy_succeeded = copy_attempted && copy_ok
+    let copy_failed = copy_attempted && !copy_ok
+    let error_returned = copy_failed
+    let hex_encoded = copy_succeeded
+    let result_returned = copy_succeeded
+    let result_size = if result_returned { size } else { 0 }
+    let result_hex = if result_returned { fingerprint_hex.clone() } else { "" }
+    return VersionCopyAndHashWrapperProjection {
+        copy_ok: copy_ok,
+        size: size,
+        fingerprint_hex: fingerprint_hex.clone(),
+        copy_attempted: copy_attempted,
+        copy_succeeded: copy_succeeded,
+        copy_failed: copy_failed,
+        error_returned: error_returned,
+        hex_encoded: hex_encoded,
+        result_returned: result_returned,
+        result_size: result_size,
+        result_hex: result_hex,
+    }
+}
+
 // Pure data projection of native/src/versions.rs snapshot_fingerprint plain
 // hashing fallback result. Caller-supplied size/fingerprint state keeps file
 // opening, hashing, filesystem, and App effects out. hex_digest represents
