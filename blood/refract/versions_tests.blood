@@ -141,6 +141,24 @@ test "ports version VersionTree from_project visit/tree-collection data projecti
     assert exhausted_file.nodes_exhausted
 }
 
+test "ports version VersionTree from_project UTF-16 sorting data projection" {
+    let ready = version_tree_from_project_sort_projection(true, true)
+    assert ready.files_sorted && ready.directories_sorted
+    assert ready.file_sort_attempted && ready.directory_sort_attempted && ready.sorting_completed
+    let files_missing = version_tree_from_project_sort_projection(false, true)
+    assert !files_missing.files_sorted && files_missing.directories_sorted
+    assert files_missing.file_sort_attempted && files_missing.directory_sort_attempted
+    assert files_missing.sorting_completed
+    let directories_missing = version_tree_from_project_sort_projection(true, false)
+    assert directories_missing.file_sort_attempted && directories_missing.directory_sort_attempted
+    assert directories_missing.files_sorted && !directories_missing.directories_sorted
+    assert directories_missing.sorting_completed
+    let both_missing = version_tree_from_project_sort_projection(false, false)
+    assert !both_missing.files_sorted && !both_missing.directories_sorted
+    assert both_missing.file_sort_attempted && both_missing.directory_sort_attempted
+    assert both_missing.sorting_completed
+}
+
 test "checks the next snapshot sequence" {
     assert (next_version_sequence(.None)?? 0) == 1
     assert (next_version_sequence(.Some(7))?? 0) == 8

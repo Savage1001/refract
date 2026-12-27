@@ -215,6 +215,42 @@ priv fn version_tree_from_project_visit_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs VersionTree::from_project
+// UTF-16 sorting. Caller-supplied file/directory sorted outcomes are data only
+// and keep set construction, vector sorting, encode_utf16, read_project_entries,
+// filesystem, and App effects out.
+// file_sort_attempted/directory_sort_attempted/sorting_completed represent
+// tree.files.sort_by and tree.directories.sort_by as data only and remain
+// unconditional; files_sorted/directories_sorted are caller-supplied data and
+// do not gate those native results. Existing compare_project file/folder UTF-16
+// ordering, read_project_entries, visit/tree-collection, and final-result
+// projections remain separate; no set construction, vector sorting, UTF-16
+// encoding, project-entry reading, filesystem, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionTreeSortProjection {
+    files_sorted: bool,
+    directories_sorted: bool,
+    file_sort_attempted: bool,
+    directory_sort_attempted: bool,
+    sorting_completed: bool,
+}
+
+priv fn version_tree_from_project_sort_projection(
+    files_sorted: bool,
+    directories_sorted: bool
+) -> VersionTreeSortProjection {
+    let file_sort_attempted = true
+    let directory_sort_attempted = file_sort_attempted
+    let sorting_completed = directory_sort_attempted
+    return VersionTreeSortProjection {
+        files_sorted: files_sorted,
+        directories_sorted: directories_sorted,
+        file_sort_attempted: file_sort_attempted,
+        directory_sort_attempted: directory_sort_attempted,
+        sorting_completed: sorting_completed,
+    }
+}
+
 priv fn version_id_from_name(name: str) -> Option<str> {
     let id = name.strip_suffix(".json")?? ""
     if !is_project_id(id) { return .None }
