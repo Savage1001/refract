@@ -260,3 +260,27 @@ priv fn compile_outcome_pdf_projection(
     if !outcome_present || !result_ok || !pdf_present { return .None }
     .Some(pdf_path.clone())
 }
+
+// Pure data projection of native/src/compile_view.rs WorkspaceBuild::invalidate.
+// Caller-supplied state keeps GPUI, painting, PDF, App, and preview.clear_sync
+// effects out; only queued/outcome/generation/error fields are represented.
+@derive(Copy, std.Eq)
+priv struct CompileInvalidateState {
+    queued: bool,
+    outcome_present: bool,
+    generation: u64,
+    show_error_log: bool,
+    sync_error_present: bool,
+    pending_sync_reveal: bool,
+}
+
+priv fn compile_invalidate_projection(state: CompileInvalidateState) -> CompileInvalidateState {
+    CompileInvalidateState {
+        queued: true,
+        outcome_present: false,
+        generation: compile_outcome_generation_increment(state.generation),
+        show_error_log: false,
+        sync_error_present: false,
+        pending_sync_reveal: false,
+    }
+}

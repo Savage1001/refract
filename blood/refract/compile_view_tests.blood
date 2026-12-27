@@ -148,3 +148,29 @@ test "ports compile outcome pdf path data" {
     let found = compile_outcome_pdf_projection(true, true, true, "main.pdf")
     assert found is .Some(path) && path == "main.pdf"
 }
+
+test "ports compile invalidate state data" {
+    let state = CompileInvalidateState {
+        queued: false,
+        outcome_present: true,
+        generation: 41,
+        show_error_log: true,
+        sync_error_present: true,
+        pending_sync_reveal: true,
+    }
+    let invalidated = compile_invalidate_projection(state)
+    assert invalidated.queued && !invalidated.outcome_present
+        && invalidated.generation == 42 && !invalidated.show_error_log
+        && !invalidated.sync_error_present && !invalidated.pending_sync_reveal
+    let wrapped = compile_invalidate_projection(CompileInvalidateState {
+        queued: false,
+        outcome_present: true,
+        generation: std.u64.MAX,
+        show_error_log: true,
+        sync_error_present: true,
+        pending_sync_reveal: true,
+    })
+    assert wrapped.queued && !wrapped.outcome_present && wrapped.generation == 0
+        && !wrapped.show_error_log && !wrapped.sync_error_present
+        && !wrapped.pending_sync_reveal
+}
