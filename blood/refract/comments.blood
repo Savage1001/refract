@@ -225,6 +225,27 @@ priv fn comments_search_matches(comment: Comment, folded_query: str) -> bool {
     build_log_lowercase(text).contains(folded_query)
 }
 
+// Pure data projection of native/src/comments.rs read_comments success value.
+// Caller-supplied decoded-comments/present outcomes keep project_directory,
+// read_comments_file, serde_json::from_slice, filesystem, path evaluation,
+// comments-file reading, JSON decoding, comments codec/planning, and App effects
+// out. Existing comments codec/planning and project_store read_comments_file
+// projections remain separate. present represents Some(bytes) decoded comments
+// versus None -> Ok(Vec::new()) as data only; comments.clone() represents the
+// successful Vec<Comment> value as data only. No filesystem, path,
+// project-directory, comments-file reading, JSON decoding, or App effect is
+// performed; error gates and later decoding stages are not implied.
+priv fn comments_read_value_projection(
+    comments: Vec<Comment>,
+    present: bool
+) -> Vec<Comment> {
+    if present {
+        return comments.clone()
+    }
+    let empty: Vec<Comment> = []
+    return empty
+}
+
 priv fn comments_filter(comments: Vec<Comment>, query: str) -> Vec<Comment> {
     let folded = comments_search_query(query)
     let matches: Vec<Comment> = []

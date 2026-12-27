@@ -147,3 +147,17 @@ test "ports comments resolved date projections" {
     assert comments_date_text(.Some("raw"), .Some(date)) is .Some(text) &&
         text == "3/7/2026, 9:05:06 AM"
 }
+
+test "ports read_comments success value data" {
+    let decoded: Vec<Comment> = [
+        test_search_comment("Clarify", "item", "main.tex"),
+        test_search_comment("Other", "different", "notes.tex"),
+    ]
+    let ordinary = comments_read_value_projection(decoded, true)
+    assert ordinary.len() == 2 && ordinary[0].quote == "item" && ordinary[1].quote == "different"
+    let empty_decoded: Vec<Comment> = []
+    let empty_some = comments_read_value_projection(empty_decoded, true)
+    assert empty_some.len() == 0
+    let none = comments_read_value_projection(decoded, false)
+    assert none.len() == 0
+}
