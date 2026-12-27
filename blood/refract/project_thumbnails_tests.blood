@@ -76,6 +76,19 @@ test "ports project thumbnail refresh cache-load cancellation guard data" {
     assert !not_loaded.publish_cached && !not_loaded.cancelled_before_publish
 }
 
+test "ports project thumbnail refresh loop update-failure and stop gates" {
+    let active = project_thumbnail_refresh_loop_projection(true, false, false, false)
+    assert active.update_attempted && !active.cancel_on_error && !active.stop && active.commit_gate
+    let failed = project_thumbnail_refresh_loop_projection(true, true, false, false)
+    assert failed.update_attempted && failed.cancel_on_error && failed.stop && !failed.commit_gate
+    let no_batch = project_thumbnail_refresh_loop_projection(false, true, false, false)
+    assert !no_batch.update_attempted && !no_batch.cancel_on_error && !no_batch.stop && no_batch.commit_gate
+    let capped = project_thumbnail_refresh_loop_projection(true, false, true, false)
+    assert capped.update_attempted && !capped.cancel_on_error && capped.stop && capped.commit_gate
+    let cancelled = project_thumbnail_refresh_loop_projection(true, false, false, true)
+    assert cancelled.update_attempted && !cancelled.cancel_on_error && cancelled.stop && !cancelled.commit_gate
+}
+
 test "ports project thumbnail worker cancellation and result-send gates" {
     let active = project_thumbnail_worker_gate_projection(false, false, false)
     assert active.load && active.send && !active.stopped

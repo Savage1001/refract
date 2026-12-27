@@ -153,6 +153,33 @@ priv fn project_thumbnail_cache_load_guard_projection(
     }
 }
 
+// Pure projection of native refresh-loop update, error, cap, and cancellation gates.
+// Caller-supplied gates keep channels, UI updates, executors, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailRefreshLoopProjection {
+    update_attempted: bool,
+    cancel_on_error: bool,
+    stop: bool,
+    commit_gate: bool,
+}
+
+priv fn project_thumbnail_refresh_loop_projection(
+    batch_present: bool,
+    update_error: bool,
+    scan_capped: bool,
+    cancelled: bool
+) -> ProjectThumbnailRefreshLoopProjection {
+    let update_attempted = batch_present
+    let cancel_on_error = batch_present && update_error
+    let stop = cancel_on_error || scan_capped || cancelled
+    return ProjectThumbnailRefreshLoopProjection {
+        update_attempted: update_attempted,
+        cancel_on_error: cancel_on_error,
+        stop: stop,
+        commit_gate: !cancelled && !cancel_on_error,
+    }
+}
+
 // Pure projection of native thumbnail_worker cancellation, closed-send, and result-send gates.
 // Caller-supplied gates keep channels, workers, PDF loading, and App effects out.
 @derive(Copy, std.Eq)
