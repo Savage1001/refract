@@ -3339,6 +3339,84 @@ priv fn version_restore_file_persist_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file comment-update recheck/persist error gate.
+// Caller-supplied staged-comments-presence/comments-read/comments-equality/persist outcomes are data only
+// and keep comments::read_comments_file, original_comments comparison, staged_comments.persist(comment_path),
+// map/map_err, orphan_live_comment_file, journal.finish, error formatting, filesystem, comments reading,
+// comment persist, and App effects out. update_attempted represents if let Some(staged_comments) as data only;
+// read_* represent comments::read_comments_file(...) and and_then short-circuit as data only;
+// comments_changed/comments_match represent current != original_comments and its direct Err/Ok continuation
+// as data only; persist_* represent staged_comments.persist/map/map_err as data only; update_succeeded and
+// no_update_needed represent Ok(())/if-let None as data only; error_propagated combines read/persist errors,
+// comments_changed_error represents the direct Comments changed Err, error_returned combines update Err
+// outcomes, and later_continue represents later snapshot-restore work as data only. Existing staged
+// file-persist gate, generic comments read/project_store commit-rollback/orphan projections, and later
+// snapshot-restore projections remain separate; no filesystem, comments reading, comment persist,
+// orphan/journal finish, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreCommentUpdateProjection {
+    staged_comments_present: bool,
+    comments_read_ok: bool,
+    comments_equal: bool,
+    persist_ok: bool,
+    update_attempted: bool,
+    read_succeeded: bool,
+    read_failed: bool,
+    comments_changed: bool,
+    comments_match: bool,
+    persist_attempted: bool,
+    persist_succeeded: bool,
+    persist_failed: bool,
+    update_succeeded: bool,
+    no_update_needed: bool,
+    error_propagated: bool,
+    comments_changed_error: bool,
+    error_returned: bool,
+    later_continue: bool,
+}
+
+priv fn version_restore_comment_update_projection(
+    staged_comments_present: bool,
+    comments_read_ok: bool,
+    comments_equal: bool,
+    persist_ok: bool
+) -> VersionRestoreCommentUpdateProjection {
+    let update_attempted = staged_comments_present
+    let read_succeeded = update_attempted && comments_read_ok
+    let read_failed = update_attempted && !comments_read_ok
+    let comments_changed = read_succeeded && !comments_equal
+    let comments_match = read_succeeded && comments_equal
+    let persist_attempted = comments_match
+    let persist_succeeded = persist_attempted && persist_ok
+    let persist_failed = persist_attempted && !persist_ok
+    let update_succeeded = persist_succeeded
+    let no_update_needed = !update_attempted
+    let error_propagated = read_failed || persist_failed
+    let comments_changed_error = comments_changed
+    let error_returned = error_propagated || comments_changed_error
+    let later_continue = no_update_needed || update_succeeded
+    return VersionRestoreCommentUpdateProjection {
+        staged_comments_present: staged_comments_present,
+        comments_read_ok: comments_read_ok,
+        comments_equal: comments_equal,
+        persist_ok: persist_ok,
+        update_attempted: update_attempted,
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        comments_changed: comments_changed,
+        comments_match: comments_match,
+        persist_attempted: persist_attempted,
+        persist_succeeded: persist_succeeded,
+        persist_failed: persist_failed,
+        update_succeeded: update_succeeded,
+        no_update_needed: no_update_needed,
+        error_propagated: error_propagated,
+        comments_changed_error: comments_changed_error,
+        error_returned: error_returned,
+        later_continue: later_continue,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,

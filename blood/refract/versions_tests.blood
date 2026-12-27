@@ -1764,6 +1764,44 @@ test "ports version restore-file staged file-persist branch/error data projectio
     assert !noclobber_failed.keep_called && !noclobber_failed.later_continue
 }
 
+test "ports version restore-file comment-update recheck/persist data projection" {
+    let no_staged = version_restore_comment_update_projection(false, false, false, false)
+    assert !no_staged.update_attempted && !no_staged.read_succeeded && !no_staged.read_failed
+    assert !no_staged.comments_changed && !no_staged.comments_match
+    assert !no_staged.persist_attempted && !no_staged.persist_succeeded && !no_staged.persist_failed
+    assert no_staged.no_update_needed && !no_staged.update_succeeded
+    assert !no_staged.error_propagated && !no_staged.comments_changed_error
+    assert !no_staged.error_returned && no_staged.later_continue
+    let ready = version_restore_comment_update_projection(true, true, true, true)
+    assert ready.update_attempted && ready.read_succeeded && !ready.read_failed
+    assert !ready.comments_changed && ready.comments_match
+    assert ready.persist_attempted && ready.persist_succeeded && !ready.persist_failed
+    assert ready.update_succeeded && !ready.no_update_needed
+    assert !ready.error_propagated && !ready.comments_changed_error
+    assert !ready.error_returned && ready.later_continue
+    let read_failed = version_restore_comment_update_projection(true, false, true, true)
+    assert read_failed.update_attempted && !read_failed.read_succeeded && read_failed.read_failed
+    assert !read_failed.comments_changed && !read_failed.comments_match
+    assert !read_failed.persist_attempted && !read_failed.persist_succeeded && !read_failed.persist_failed
+    assert !read_failed.update_succeeded && !read_failed.no_update_needed
+    assert read_failed.error_propagated && !read_failed.comments_changed_error
+    assert read_failed.error_returned && !read_failed.later_continue
+    let comments_changed = version_restore_comment_update_projection(true, true, false, true)
+    assert comments_changed.update_attempted && comments_changed.read_succeeded && !comments_changed.read_failed
+    assert comments_changed.comments_changed && !comments_changed.comments_match
+    assert !comments_changed.persist_attempted && !comments_changed.persist_succeeded && !comments_changed.persist_failed
+    assert !comments_changed.update_succeeded && !comments_changed.no_update_needed
+    assert !comments_changed.error_propagated && comments_changed.comments_changed_error
+    assert comments_changed.error_returned && !comments_changed.later_continue
+    let persist_failed = version_restore_comment_update_projection(true, true, true, false)
+    assert persist_failed.update_attempted && persist_failed.read_succeeded && !persist_failed.read_failed
+    assert !persist_failed.comments_changed && persist_failed.comments_match
+    assert persist_failed.persist_attempted && !persist_failed.persist_succeeded && persist_failed.persist_failed
+    assert !persist_failed.update_succeeded && !persist_failed.no_update_needed
+    assert persist_failed.error_propagated && !persist_failed.comments_changed_error
+    assert persist_failed.error_returned && !persist_failed.later_continue
+}
+
 test "ports version compare-project file classification data projection" {
     let changed_by_size = version_compare_file_projection(true, true, false, true, true)
     assert changed_by_size.size_checked && !changed_by_size.size_matches
