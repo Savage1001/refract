@@ -435,6 +435,37 @@ priv fn project_thumbnail_load_projection(
     }
 }
 
+// Pure projection of the native Windows WINDOWS_THUMBNAIL_RENDER guard scope.
+// This is distinct from the cache save lock. Caller-supplied guard, poison, and
+// cancellation gates keep mutexes, rasterization, PNG encoding, window, painting,
+// and App effects out; encoding is only scoped data, not an implemented effect.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailWindowsRasterProjection {
+    poison_recovered: bool,
+    cancelled_before_dispatch: bool,
+    interrupted: bool,
+    dispatch_gate: bool,
+    encode_scope_unlocked: bool,
+}
+
+priv fn project_thumbnail_windows_raster_projection(
+    guard_acquired: bool,
+    poisoned: bool,
+    cancelled: bool
+) -> ProjectThumbnailWindowsRasterProjection {
+    let poison_recovered = guard_acquired && poisoned
+    let cancelled_before_dispatch = guard_acquired && cancelled
+    let dispatch_gate = guard_acquired && !cancelled
+    let encode_scope_unlocked = dispatch_gate
+    return ProjectThumbnailWindowsRasterProjection {
+        poison_recovered: poison_recovered,
+        cancelled_before_dispatch: cancelled_before_dispatch,
+        interrupted: cancelled_before_dispatch,
+        dispatch_gate: dispatch_gate,
+        encode_scope_unlocked: encode_scope_unlocked,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs worker-count and scan enqueue
 // numeric data. Caller-supplied queue lengths and channel state keep workers, channels,
 // rasterization, cache I/O, window, painting, and App effects out.

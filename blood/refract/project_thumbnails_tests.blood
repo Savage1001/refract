@@ -223,6 +223,21 @@ test "ports project thumbnail load reuse and cancellation data" {
         && render.fallback_stamp && !render.cancelled_before_render && render.render_gate
 }
 
+test "ports project thumbnail Windows raster guard dispatch and encoding-scope data" {
+    let dispatched = project_thumbnail_windows_raster_projection(true, false, false)
+    assert !dispatched.poison_recovered && !dispatched.cancelled_before_dispatch
+        && !dispatched.interrupted && dispatched.dispatch_gate && dispatched.encode_scope_unlocked
+    let poisoned = project_thumbnail_windows_raster_projection(true, true, false)
+    assert poisoned.poison_recovered && !poisoned.cancelled_before_dispatch
+        && !poisoned.interrupted && poisoned.dispatch_gate && poisoned.encode_scope_unlocked
+    let cancelled = project_thumbnail_windows_raster_projection(true, false, true)
+    assert !cancelled.poison_recovered && cancelled.cancelled_before_dispatch
+        && cancelled.interrupted && !cancelled.dispatch_gate && !cancelled.encode_scope_unlocked
+    let no_guard = project_thumbnail_windows_raster_projection(false, true, false)
+    assert !no_guard.poison_recovered && !no_guard.cancelled_before_dispatch
+        && !no_guard.interrupted && !no_guard.dispatch_gate && !no_guard.encode_scope_unlocked
+}
+
 test "ports project thumbnail worker and enqueue numeric data" {
     assert PROJECT_THUMBNAIL_MAX_WORKERS == 4
     assert PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD == 16
