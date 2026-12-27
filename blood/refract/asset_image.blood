@@ -244,3 +244,28 @@ priv fn asset_image_svg_pixmap_allocation_projection(
         accepted: pixmap_allocation_present,
     }
 }
+
+// Pure projection of native/src/asset_image.rs render_svg_tree bitmap buffer gate.
+// Caller-supplied buffer presence keeps pixel buffers, rasterization, GPUI images,
+// and App effects out. A missing bitmap buffer is rejected; a present buffer is accepted.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgBitmapGateProjection {
+    width: u32,
+    height: u32,
+    bitmap_rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_svg_bitmap_gate_projection(
+    width: u32,
+    height: u32,
+    bitmap_buffer_present: bool
+) -> AssetImageSvgBitmapGateProjection {
+    let bitmap_rejected = !bitmap_buffer_present
+    return AssetImageSvgBitmapGateProjection {
+        width: width,
+        height: height,
+        bitmap_rejected: bitmap_rejected,
+        accepted: bitmap_buffer_present,
+    }
+}

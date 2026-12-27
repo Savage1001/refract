@@ -122,3 +122,12 @@ test "asset image SVG pixmap allocation gates match native" {
     assert accepted.width == 2 && accepted.height == 1
         && !accepted.allocation_rejected && accepted.accepted
 }
+
+test "asset image SVG bitmap buffer gates match native" {
+    let rejected = asset_image_svg_bitmap_gate_projection(2, 1, false)
+    assert rejected.width == 2 && rejected.height == 1
+        && rejected.bitmap_rejected && !rejected.accepted
+    let accepted = asset_image_svg_bitmap_gate_projection(2, 1, true)
+    assert accepted.width == 2 && accepted.height == 1
+        && !accepted.bitmap_rejected && accepted.accepted
+}
