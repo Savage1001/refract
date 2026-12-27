@@ -1641,3 +1641,60 @@ priv fn version_snapshot_manifest_size_limit_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs read_manifest.
+// Caller-supplied metadata/regular-file/read/decode/id outcomes keep path
+// construction, symlink_metadata, read_local_file, serde_json::from_slice,
+// filesystem, JSON decoding, and App effects out. The existing
+// read_version_manifest/list_project_versions filesystem implementations remain
+// separate. manifest_returned and error_propagated represent native data only;
+// no metadata check, file reading, JSON decoding, ID check, or error effect is
+// performed.
+@derive(Copy, std.Eq)
+priv struct VersionManifestReadProjection {
+    metadata_succeeded: bool,
+    regular_file_checked: bool,
+    read_attempted: bool,
+    read_succeeded: bool,
+    decode_attempted: bool,
+    decode_succeeded: bool,
+    id_check_attempted: bool,
+    id_matched: bool,
+    manifest_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn version_manifest_read_error_gate_projection(
+    metadata_ok: bool,
+    regular_file: bool,
+    read_ok: bool,
+    decode_ok: bool,
+    id_matches: bool
+) -> VersionManifestReadProjection {
+    let regular_file_checked = metadata_ok
+    let read_attempted = regular_file_checked && regular_file
+    let read_succeeded = read_attempted && read_ok
+    let decode_attempted = read_succeeded
+    let decode_succeeded = decode_attempted && decode_ok
+    let id_check_attempted = decode_succeeded
+    let id_matched = id_check_attempted && id_matches
+    let manifest_returned = id_matched
+    let metadata_failed = !metadata_ok
+    let not_regular = regular_file_checked && !regular_file
+    let read_failed = read_attempted && !read_ok
+    let decode_failed = decode_attempted && !decode_ok
+    let id_mismatch = id_check_attempted && !id_matches
+    let error_propagated = metadata_failed || not_regular || read_failed || decode_failed || id_mismatch
+    return VersionManifestReadProjection {
+        metadata_succeeded: metadata_ok,
+        regular_file_checked: regular_file_checked,
+        read_attempted: read_attempted,
+        read_succeeded: read_succeeded,
+        decode_attempted: decode_attempted,
+        decode_succeeded: decode_succeeded,
+        id_check_attempted: id_check_attempted,
+        id_matched: id_matched,
+        manifest_returned: manifest_returned,
+        error_propagated: error_propagated,
+    }
+}

@@ -949,3 +949,27 @@ test "ports version snapshot manifest size-limit rejection error gate data" {
     let maximum = version_snapshot_manifest_size_limit_error_gate_projection(18446744073709551615)
     assert !maximum.within_limit && !maximum.staging_attempted && maximum.error_propagated
 }
+
+test "ports version manifest read/id-mismatch error gate data" {
+    let all_succeeded = version_manifest_read_error_gate_projection(true, true, true, true, true)
+    assert all_succeeded.metadata_succeeded && all_succeeded.regular_file_checked
+    assert all_succeeded.read_attempted && all_succeeded.read_succeeded
+    assert all_succeeded.decode_attempted && all_succeeded.decode_succeeded
+    assert all_succeeded.id_check_attempted && all_succeeded.id_matched
+    assert all_succeeded.manifest_returned && !all_succeeded.error_propagated
+    let not_regular = version_manifest_read_error_gate_projection(true, false, true, true, true)
+    assert not_regular.metadata_succeeded && not_regular.regular_file_checked
+    assert !not_regular.read_attempted && !not_regular.manifest_returned && not_regular.error_propagated
+    let read_failed = version_manifest_read_error_gate_projection(true, true, false, true, true)
+    assert read_failed.read_attempted && !read_failed.read_succeeded
+    assert !read_failed.decode_attempted && !read_failed.manifest_returned && read_failed.error_propagated
+    let decode_failed = version_manifest_read_error_gate_projection(true, true, true, false, true)
+    assert decode_failed.decode_attempted && !decode_failed.decode_succeeded
+    assert !decode_failed.id_check_attempted && !decode_failed.manifest_returned && decode_failed.error_propagated
+    let id_mismatch = version_manifest_read_error_gate_projection(true, true, true, true, false)
+    assert id_mismatch.id_check_attempted && !id_mismatch.id_matched
+    assert !id_mismatch.manifest_returned && id_mismatch.error_propagated
+    let metadata_failed = version_manifest_read_error_gate_projection(false, true, true, true, true)
+    assert !metadata_failed.metadata_succeeded && !metadata_failed.regular_file_checked
+    assert !metadata_failed.read_attempted && !metadata_failed.manifest_returned && metadata_failed.error_propagated
+}
