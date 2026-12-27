@@ -995,3 +995,21 @@ test "ports version list directory-enumeration error gate data" {
     assert entry_failed.read_dir_attempted && entry_failed.read_dir_succeeded
     assert entry_failed.entry_attempted && !entry_failed.entry_succeeded && entry_failed.error_propagated
 }
+
+test "ports version list per-entry manifest-read error gate data" {
+    let all_succeeded = version_list_entry_error_gate_projection(true, true)
+    assert all_succeeded.name_filter_succeeded && !all_succeeded.skipped
+    assert all_succeeded.manifest_read_attempted && all_succeeded.manifest_read_succeeded
+    assert all_succeeded.manifest_recorded && !all_succeeded.error_propagated
+    let invalid_name = version_list_entry_error_gate_projection(false, true)
+    assert !invalid_name.name_filter_succeeded && invalid_name.skipped
+    assert !invalid_name.manifest_read_attempted && !invalid_name.manifest_read_succeeded
+    assert !invalid_name.manifest_recorded && !invalid_name.error_propagated
+    let invalid_name_ignored_failure = version_list_entry_error_gate_projection(false, false)
+    assert invalid_name_ignored_failure.skipped && !invalid_name_ignored_failure.manifest_read_attempted
+    assert !invalid_name_ignored_failure.manifest_recorded && !invalid_name_ignored_failure.error_propagated
+    let manifest_failed = version_list_entry_error_gate_projection(true, false)
+    assert manifest_failed.name_filter_succeeded && !manifest_failed.skipped
+    assert manifest_failed.manifest_read_attempted && !manifest_failed.manifest_read_succeeded
+    assert !manifest_failed.manifest_recorded && manifest_failed.error_propagated
+}

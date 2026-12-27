@@ -1743,3 +1743,42 @@ priv fn version_list_directory_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs list_project_versions
+// per-entry manifest-read error gate. Caller-supplied valid-name/manifest-read
+// outcomes keep file_name/to_str/strip_suffix/is_project_id, read_manifest,
+// filesystem, JSON decoding, vector mutation, and App effects out. Existing
+// version_id_from_name, read_version_manifest/list_project_versions, and
+// manifest-read internals projections remain separate; later sorting is not
+// implied. skipped represents the native continue branch as data only;
+// manifest_recorded represents versions.push as data only; error_propagated
+// represents read_manifest errors as data only; no filesystem, JSON decoding,
+// vector mutation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionListEntryProjection {
+    name_filter_succeeded: bool,
+    skipped: bool,
+    manifest_read_attempted: bool,
+    manifest_read_succeeded: bool,
+    manifest_recorded: bool,
+    error_propagated: bool,
+}
+
+priv fn version_list_entry_error_gate_projection(
+    name_filter_succeeded: bool,
+    manifest_ok: bool
+) -> VersionListEntryProjection {
+    let skipped = !name_filter_succeeded
+    let manifest_read_attempted = name_filter_succeeded
+    let manifest_read_succeeded = manifest_read_attempted && manifest_ok
+    let manifest_recorded = manifest_read_succeeded
+    let error_propagated = manifest_read_attempted && !manifest_ok
+    return VersionListEntryProjection {
+        name_filter_succeeded: name_filter_succeeded,
+        skipped: skipped,
+        manifest_read_attempted: manifest_read_attempted,
+        manifest_read_succeeded: manifest_read_succeeded,
+        manifest_recorded: manifest_recorded,
+        error_propagated: error_propagated,
+    }
+}
