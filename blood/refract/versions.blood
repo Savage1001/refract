@@ -837,3 +837,22 @@ priv fn version_snapshot_hash_memo_insert_gate_projection(
         false
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_fingerprint
+// hash-memo hit gate. Caller-supplied stamp/memo-lock/memo-get state keeps
+// memo locking/getting, file reading/hashing, filesystem, and App effects out.
+// Reuse represents cached-fingerprint selection as data only.
+@derive(Copy, std.Eq)
+priv enum VersionSnapshotHashMemoHit {
+    Reuse,
+    Hash,
+}
+
+priv fn version_snapshot_hash_memo_hit_gate_projection(
+    stamp: Option<FileStamp>,
+    memo_lock_ok: bool,
+    memo_fingerprint: Option<[u8; 32]>
+) -> VersionSnapshotHashMemoHit {
+    if stamp.is_some() && memo_lock_ok && memo_fingerprint.is_some() { return .Reuse }
+    .Hash
+}

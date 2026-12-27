@@ -512,3 +512,17 @@ test "ports version snapshot hash-memo insertion-gate data" {
     assert !version_snapshot_hash_memo_insert_gate_projection(.Some(expected), 3, .None, .Some(expected))
     assert !version_snapshot_hash_memo_insert_gate_projection(.Some(expected), 3, .Some(expected), .None)
 }
+
+test "ports version snapshot hash-memo hit-gate data" {
+    let expected = FileStamp {
+        size: 3,
+        identity: (7, b"0123456789abcdef", 0),
+        times: [1, 1, 1],
+    }
+    let fingerprint = std.hash.blake3("cached")
+    assert version_snapshot_hash_memo_hit_gate_projection(.Some(expected), true, .Some(fingerprint)) is .Reuse
+    assert version_snapshot_hash_memo_hit_gate_projection(.None, true, .Some(fingerprint)) is .Hash
+    assert version_snapshot_hash_memo_hit_gate_projection(.Some(expected), false, .Some(fingerprint)) is .Hash
+    assert version_snapshot_hash_memo_hit_gate_projection(.Some(expected), true, .None) is .Hash
+    assert version_snapshot_hash_memo_hit_gate_projection(.None, false, .None) is .Hash
+}
