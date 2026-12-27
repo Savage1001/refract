@@ -1322,3 +1322,17 @@ test "ports version list success-value data projection" {
     assert !not_returned.value_returned && not_returned.returned_records == 0
     assert !not_returned.empty_success_returned
 }
+
+test "ports version open pair-result data projection" {
+    let opened = version_open_pair_projection(true, true, true)
+    assert opened.manifest_read && opened.archive_open && opened.archive_verified
+    assert opened.pair_returned && opened.version_returned && opened.archive_returned
+    let manifest_failed = version_open_pair_projection(false, true, true)
+    assert !manifest_failed.pair_returned && !manifest_failed.version_returned && !manifest_failed.archive_returned
+    let archive_open_failed = version_open_pair_projection(true, false, true)
+    assert !archive_open_failed.pair_returned && !archive_open_failed.version_returned && !archive_open_failed.archive_returned
+    let verification_failed = version_open_pair_projection(true, true, false)
+    assert !verification_failed.pair_returned && !verification_failed.version_returned && !verification_failed.archive_returned
+    let all_failed = version_open_pair_projection(false, false, false)
+    assert !all_failed.pair_returned && !all_failed.version_returned && !all_failed.archive_returned
+}

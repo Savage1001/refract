@@ -2467,3 +2467,40 @@ priv fn version_list_success_value_projection(
         empty_success_returned: empty_success_returned,
     }
 }
+
+// Pure data projection of native/src/versions.rs open_version pair result.
+// Caller-supplied manifest_read/archive_open/archive_verified outcomes keep
+// is_project_id, version_folder, read_manifest, valid_version_path,
+// open_version_archive, verify_version_archive, filesystem, ZIP reading, and
+// App effects out. pair_returned/version_returned/archive_returned represent
+// Ok((version, archive)) and both elements as data only. Existing
+// valid_version_path, generic archive verification, list_project_versions, and
+// snapshot pair-result projections remain separate; no filesystem, ZIP reading,
+// manifest decoding, archive verification, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionOpenPairProjection {
+    manifest_read: bool,
+    archive_open: bool,
+    archive_verified: bool,
+    pair_returned: bool,
+    version_returned: bool,
+    archive_returned: bool,
+}
+
+priv fn version_open_pair_projection(
+    manifest_read: bool,
+    archive_open: bool,
+    archive_verified: bool
+) -> VersionOpenPairProjection {
+    let pair_returned = manifest_read && archive_open && archive_verified
+    let version_returned = pair_returned
+    let archive_returned = pair_returned
+    return VersionOpenPairProjection {
+        manifest_read: manifest_read,
+        archive_open: archive_open,
+        archive_verified: archive_verified,
+        pair_returned: pair_returned,
+        version_returned: version_returned,
+        archive_returned: archive_returned,
+    }
+}
