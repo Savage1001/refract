@@ -1957,3 +1957,19 @@ test "ports version_file helper error-gate data projection" {
     assert ignored_kind.by_name_failed && !ignored_kind.file_kind_checked && !ignored_kind.non_file_rejected
     assert ignored_kind.error_propagated && ignored_kind.error_returned && !ignored_kind.ok_entry_returned
 }
+
+test "ports version integrity-error helper data projection" {
+    let ready = version_integrity_error_projection(true, true)
+    assert ready.version_id_supplied && ready.detail_supplied && ready.invalid_data_kind
+    assert ready.message_formatted && ready.error_constructed && ready.error_returned
+    let id_error = version_integrity_error_projection(false, true)
+    assert !id_error.version_id_supplied && id_error.detail_supplied && id_error.invalid_data_kind
+    assert !id_error.message_formatted && !id_error.error_constructed && !id_error.error_returned
+    let detail_error = version_integrity_error_projection(true, false)
+    assert detail_error.version_id_supplied && !detail_error.detail_supplied && detail_error.invalid_data_kind
+    assert !detail_error.message_formatted
+    assert !detail_error.error_constructed && !detail_error.error_returned
+    let both_error = version_integrity_error_projection(false, false)
+    assert !both_error.version_id_supplied && !both_error.detail_supplied && both_error.invalid_data_kind
+    assert !both_error.message_formatted && !both_error.error_constructed && !both_error.error_returned
+}

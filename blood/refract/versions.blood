@@ -3794,3 +3794,40 @@ priv fn version_file_helper_projection(
         ok_entry_returned: ok_entry_returned,
     }
 }
+
+// Pure data projection of native/src/versions.rs integrity_error helper.
+// Caller-supplied version-id/detail outcomes keep format!, io::Error::new,
+// filesystem, ZIP reading, archive-open/verification caller error gates, generic
+// error projections, and App effects out. invalid_data_kind/message_formatted/
+// error_constructed/error_returned represent the native InvalidData kind, formatted
+// message, and direct error value as data only; no error construction or formatting
+// is performed. Existing caller-supplied integrity_error outcomes remain separate.
+@derive(Copy)
+priv struct VersionIntegrityErrorProjection {
+    version_id_supplied: bool,
+    detail_supplied: bool,
+    invalid_data_kind: bool,
+    message_formatted: bool,
+    error_constructed: bool,
+    error_returned: bool,
+}
+
+priv fn version_integrity_error_projection(
+    version_id_ok: bool,
+    detail_ok: bool
+) -> VersionIntegrityErrorProjection {
+    let version_id_supplied = version_id_ok
+    let detail_supplied = detail_ok
+    let invalid_data_kind = true
+    let message_formatted = version_id_supplied && detail_supplied
+    let error_constructed = invalid_data_kind && message_formatted
+    let error_returned = error_constructed
+    return VersionIntegrityErrorProjection {
+        version_id_supplied: version_id_supplied,
+        detail_supplied: detail_supplied,
+        invalid_data_kind: invalid_data_kind,
+        message_formatted: message_formatted,
+        error_constructed: error_constructed,
+        error_returned: error_returned,
+    }
+}
