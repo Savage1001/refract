@@ -535,6 +535,21 @@ test "ports project thumbnail PNG deflate block and bit-packing gates" {
     assert !excess_bits.accepted && excess_bits.byte == 0 && excess_bits.bit_offset == 0
 }
 
+test "ports project thumbnail PNG fixed Huffman code-length data" {
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(0) == 8
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(143) == 8
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(144) == 9
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(255) == 9
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(256) == 7
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(279) == 7
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(280) == 8
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(287) == 8
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(288) == 0
+    assert project_thumbnail_png_deflate_fixed_distance_code_length_projection(0) == 5
+    assert project_thumbnail_png_deflate_fixed_distance_code_length_projection(31) == 5
+    assert project_thumbnail_png_deflate_fixed_distance_code_length_projection(32) == 0
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()

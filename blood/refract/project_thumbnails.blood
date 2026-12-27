@@ -1115,6 +1115,21 @@ priv fn project_thumbnail_png_deflate_block_projection(
     }
 }
 
+// Pure RFC 1951 fixed-Huffman code-length data. Caller-supplied gates keep
+// Huffman code generation, deflate compression, and bitstream effects out.
+priv fn project_thumbnail_png_deflate_fixed_litlen_code_length_projection(symbol: u64) -> u64 {
+    if symbol <= 143 { return 8 }
+    if symbol <= 255 { return 9 }
+    if symbol <= 279 { return 7 }
+    if symbol <= 287 { return 8 }
+    return 0
+}
+
+priv fn project_thumbnail_png_deflate_fixed_distance_code_length_projection(symbol: u64) -> u64 {
+    if symbol < 32 { return 5 }
+    return 0
+}
+
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailPngDeflateBitsProjection {
     byte: u64,
