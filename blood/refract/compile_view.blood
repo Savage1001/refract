@@ -205,3 +205,10 @@ priv fn compile_banner_fraction(banner: CompileBanner, now: f32) -> Option<f32> 
     }
     .None
 }
+
+// Pure data projection of native/src/compile_view.rs preview visibility gate.
+// Caller-supplied retained/compiling/queued state keeps GPUI, painting, PDF,
+// and App effects out.
+priv fn compile_preview_visible(retained: bool, compiling: bool, queued: bool) -> bool {
+    retained && (compiling || queued)
+}

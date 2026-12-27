@@ -110,3 +110,12 @@ test "ports compile banner fraction data" {
     let hidden_middle = compile_banner_fraction(hidden, 0.1)
     assert hidden_middle is .Some(fraction) && std.f32.abs(fraction - 0.053) < 0.001
 }
+
+test "ports compile preview visibility gate data" {
+    assert compile_preview_visible(true, true, false)
+    assert compile_preview_visible(true, false, true)
+    assert !compile_preview_visible(true, false, false)
+    assert !compile_preview_visible(false, true, false)
+    assert !compile_preview_visible(false, false, true)
+    assert !compile_preview_visible(false, false, false)
+}
