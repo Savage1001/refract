@@ -148,3 +148,31 @@ priv fn asset_image_animation_empty_frame_projection(
         accepted: !empty_rejected,
     }
 }
+
+// Pure projection of native/src/asset_image.rs render_svg scale selection.
+// Caller-supplied dimensions and thumbnail-side gates keep SVG parsing, rasterization, GPUI
+// images, and App effects out. Thumbnail mode divides the side by the longest dimension;
+// full-size mode selects min(1.0, 4096 / longest).
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgScaleProjection {
+    longest: f32,
+    scale: f32,
+    thumbnail_gate: bool,
+    full_size_gate: bool,
+}
+
+priv fn asset_image_svg_scale_projection(
+    width: f32,
+    height: f32,
+    thumbnail_side_present: bool,
+    thumbnail_side: u32
+) -> AssetImageSvgScaleProjection {
+    let longest: f32 = if width > height { width } else { height }
+    let scale: f32 = if thumbnail_side_present { thumbnail_side.to_f32() / longest } else { std.f32.min(1.0, 4096.0 / longest) }
+    return AssetImageSvgScaleProjection {
+        longest: longest,
+        scale: scale,
+        thumbnail_gate: thumbnail_side_present,
+        full_size_gate: !thumbnail_side_present,
+    }
+}

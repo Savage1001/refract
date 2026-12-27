@@ -75,3 +75,21 @@ test "asset image animation empty-frame result gates match native" {
     let multiple = asset_image_animation_empty_frame_projection(2)
     assert multiple.decoded_frames == 2 && !multiple.empty_rejected && multiple.accepted
 }
+
+test "asset image SVG scale selections match native" {
+    let thumbnail = asset_image_svg_scale_projection(4.0, 2.0, true, 2)
+    assert thumbnail.longest == 4.0 && thumbnail.scale == 0.5
+        && thumbnail.thumbnail_gate && !thumbnail.full_size_gate
+    let height_dominant = asset_image_svg_scale_projection(2.0, 8.0, true, 4)
+    assert height_dominant.longest == 8.0 && height_dominant.scale == 0.5
+        && height_dominant.thumbnail_gate && !height_dominant.full_size_gate
+    let full_small = asset_image_svg_scale_projection(4.0, 2.0, false, 0)
+    assert full_small.longest == 4.0 && full_small.scale == 1.0
+        && !full_small.thumbnail_gate && full_small.full_size_gate
+    let full_large = asset_image_svg_scale_projection(8192.0, 4096.0, false, 0)
+    assert full_large.longest == 8192.0 && full_large.scale == 0.5
+        && !full_large.thumbnail_gate && full_large.full_size_gate
+    let full_threshold = asset_image_svg_scale_projection(4096.0, 2048.0, false, 0)
+    assert full_threshold.longest == 4096.0 && full_threshold.scale == 1.0
+        && !full_threshold.thumbnail_gate && full_threshold.full_size_gate
+}
