@@ -1820,6 +1820,21 @@ test "ports version version_folder create/metadata error gate data projection" {
     assert invalid_folder.invalid_folder_returned && invalid_folder.error_returned && !invalid_folder.target_returned
 }
 
+test "ports version version_folder target-path construction data projection" {
+    let ready = version_folder_path_construction_projection(true, true)
+    assert ready.folder_supplied && ready.target_supplied
+    assert ready.target_constructed && ready.create_ready && ready.metadata_ready
+    let folder_missing = version_folder_path_construction_projection(false, true)
+    assert !folder_missing.folder_supplied && folder_missing.target_supplied
+    assert folder_missing.target_constructed && folder_missing.create_ready && folder_missing.metadata_ready
+    let target_missing = version_folder_path_construction_projection(true, false)
+    assert target_missing.folder_supplied && !target_missing.target_supplied
+    assert target_missing.target_constructed && target_missing.create_ready && target_missing.metadata_ready
+    let both_missing = version_folder_path_construction_projection(false, false)
+    assert !both_missing.folder_supplied && !both_missing.target_supplied
+    assert both_missing.target_constructed && both_missing.create_ready && both_missing.metadata_ready
+}
+
 test "ports version list directory-enumeration error gate data" {
     let all_succeeded = version_list_directory_error_gate_projection(true, false, true, true)
     assert all_succeeded.version_folder_succeeded && !all_succeeded.empty_returned

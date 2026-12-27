@@ -3296,6 +3296,42 @@ priv fn version_manifest_path_construction_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs version_folder
+// target-path construction. Caller-supplied folder/target outcomes are data only
+// and keep path joining, filesystem, folder creation, metadata reading, and App
+// effects out.
+// target_constructed represents folder.join(".refract-versions") as data only and
+// remains unconditional; create_ready/metadata_ready represent subsequent
+// create/metadata readiness as data only. folder_supplied/target_supplied are caller
+// data and do not gate those native results. The version_folder create/metadata
+// error gate, list_project_versions implementation, new-version snapshot gates,
+// and generic created-folders/path projections remain separate; no path joining,
+// filesystem, folder creation, metadata check, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionFolderPathProjection {
+    folder_supplied: bool,
+    target_supplied: bool,
+    target_constructed: bool,
+    create_ready: bool,
+    metadata_ready: bool,
+}
+
+priv fn version_folder_path_construction_projection(
+    folder_supplied: bool,
+    target_supplied: bool
+) -> VersionFolderPathProjection {
+    let target_constructed = true
+    let create_ready = target_constructed
+    let metadata_ready = create_ready
+    return VersionFolderPathProjection {
+        folder_supplied: folder_supplied,
+        target_supplied: target_supplied,
+        target_constructed: target_constructed,
+        create_ready: create_ready,
+        metadata_ready: metadata_ready,
+    }
+}
+
 // Pure data projection of native/src/versions.rs version_folder create/metadata error gate.
 // Caller-supplied create-requested/create-dir/already-exists/metadata/target-is-dir outcomes are data only and keep
 // folder.join, fs::create_dir, target.symlink_metadata, path validation, filesystem, and App effects out.
