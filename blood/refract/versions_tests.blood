@@ -1384,6 +1384,24 @@ test "ports version snapshot restore-backup no-prune value projection" {
     assert projected_zero.prune_disabled && projected_zero.retention_discarded
 }
 
+test "ports version snapshot_project_inner final digest hex-encoding data projection" {
+    let ready = version_snapshot_inner_final_digest_projection(
+        b"0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    )
+    assert ready.finalized == b"0123456789abcdef0123456789abcdef"
+    assert ready.hex == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert ready.finalize_called && ready.hex_formatted && ready.collection_returned && ready.digest_returned
+    let hex_missing = version_snapshot_inner_final_digest_projection(
+        b"fedcba9876543210fedcba9876543210",
+        ""
+    )
+    assert hex_missing.finalized == b"fedcba9876543210fedcba9876543210"
+    assert hex_missing.hex == ""
+    assert hex_missing.finalize_called && hex_missing.hex_formatted
+    assert hex_missing.collection_returned && hex_missing.digest_returned
+}
+
 test "ports version snapshot inner final pair-result data projection" {
     let ordinary = VersionSnapshotInnerResult {
         version: sample_version("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "2026-12-27T00:00:00.000Z", 7),

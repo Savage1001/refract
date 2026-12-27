@@ -2524,6 +2524,45 @@ priv fn version_restore_snapshot_backup_value_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// final digest hex encoding. Caller-supplied finalized bytes/hex outcomes are
+// data only and do not gate the infallible native final result; they keep
+// Sha256::finalize, byte iteration, format!, String collection, hashing,
+// filesystem, and App effects out. finalize_called/hex_formatted/
+// collection_returned/digest_returned represent finalize/iter/map/collect and
+// the returned digest as data only; finalized and hex are caller-supplied data.
+// Existing generic snapshot_digest_v2/hex_digest, verify_version_archive digest
+// finalization/final result, and snapshot fingerprint hex projections remain
+// separate; no hashing, hex formatting, collection, filesystem, or App effect is
+// performed.
+@derive(std.Eq)
+priv struct VersionSnapshotInnerFinalDigestProjection {
+    finalized: [u8; 32],
+    hex: str,
+    finalize_called: bool,
+    hex_formatted: bool,
+    collection_returned: bool,
+    digest_returned: bool,
+}
+
+priv fn version_snapshot_inner_final_digest_projection(
+    finalized: [u8; 32],
+    hex: str
+) -> VersionSnapshotInnerFinalDigestProjection {
+    let finalize_called = true
+    let hex_formatted = finalize_called
+    let collection_returned = hex_formatted
+    let digest_returned = collection_returned
+    return VersionSnapshotInnerFinalDigestProjection {
+        finalized: finalized,
+        hex: hex.clone(),
+        finalize_called: finalize_called,
+        hex_formatted: hex_formatted,
+        collection_returned: collection_returned,
+        digest_returned: digest_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs snapshot_project_inner final pair result.
 // Caller-supplied deduplicated/brand-new version and retention outcomes are data only and keep
 // snapshot creation, project_directory/list_project_versions/VersionTree, filesystem, path,
