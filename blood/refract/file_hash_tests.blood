@@ -125,3 +125,20 @@ test "file stamp Unix latest data" {
     let high_nanos = unix_file_stamp_latest_projection([(10, 1_000_000_000), (9, 0)])
     assert high_nanos.ns == 10_999_999_999
 }
+
+test "file stamp Unix memo get data" {
+    let entry_stamp = unix_file_stamp_value_projection(40, 7, 8, 9, 10, 0, 9, 0)
+    let query_stamp = unix_file_stamp_value_projection(40, 7, 8, 9, 10, 0, 9, 0)
+    let hash = std.hash.blake3("cached")
+    let reused = unix_hash_memo_get_projection(true, entry_stamp, query_stamp, std.time.Timestamp { ns: 12_000_000_000 }, hash)
+    assert reused is .Some(actual) && actual == hash
+    let missing = unix_hash_memo_get_projection(false, entry_stamp, query_stamp, std.time.Timestamp { ns: 12_000_000_000 }, hash)
+    assert missing.is_none()
+    let changed_query = unix_file_stamp_value_projection(41, 7, 8, 9, 10, 0, 9, 0)
+    let mismatch = unix_hash_memo_get_projection(true, entry_stamp, changed_query, std.time.Timestamp { ns: 12_000_000_000 }, hash)
+    assert mismatch.is_none()
+    let early = unix_hash_memo_get_projection(true, entry_stamp, query_stamp, std.time.Timestamp { ns: 11_999_999_999 }, hash)
+    assert early.is_none()
+    let before_latest = unix_hash_memo_get_projection(true, entry_stamp, query_stamp, std.time.Timestamp { ns: 9_000_000_000 }, hash)
+    assert before_latest.is_none()
+}

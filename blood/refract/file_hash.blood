@@ -236,3 +236,26 @@ priv fn unix_file_stamp_latest_projection(times: [(i64, i64); 2]) -> std.time.Ti
     if clamped_nanos > 999_999_999 { clamped_nanos = 999_999_999 }
     std.time.Timestamp { ns: seconds * 1_000_000_000 + clamped_nanos }
 }
+
+// Pure data projection of native/src/file_hash.rs Unix HashMemo::get.
+// Caller-supplied entry presence, Unix stamps, recorded-at, and hash keep
+// HashMap/path lookup, memo mutation, filesystem, path, and App effects out.
+// Existing Windows FileStamp/HashMemo/MemoEntry projections remain separate.
+// found represents entries.get(path)?; stamp_matches represents &entry.stamp == stamp;
+// age represents recorded_at.duration_since(stamp.latest()).ok()?;
+// reused represents (age >= STABLE_STAMP_AGE).then_some(hash) as data only.
+// No filesystem, path, memo lookup, or App effect is performed.
+priv fn unix_hash_memo_get_projection(
+    found: bool,
+    entry_stamp: UnixFileStamp,
+    query_stamp: UnixFileStamp,
+    recorded_at: std.time.Timestamp,
+    hash: [u8; 32]
+) -> Option<[u8; 32]> {
+    if !found { return .None }
+    if entry_stamp != query_stamp { return .None }
+    let latest = unix_file_stamp_latest_projection(query_stamp.times)
+    let age = recorded_at.ns - latest.ns
+    if age < 0 || age < STABLE_STAMP_AGE.ns { return .None }
+    .Some(hash)
+}
