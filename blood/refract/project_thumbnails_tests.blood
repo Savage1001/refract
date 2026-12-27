@@ -408,6 +408,36 @@ test "ports project thumbnail PNG signature IHDR chunk and scanline-filter data"
     assert max[0] == 255 && max[1] == 255 && max[2] == 255 && max[3] == 255
 }
 
+test "ports project thumbnail PNG chunk CRC and capacity data" {
+    let check: Vec<u8> = [49, 50, 51, 52, 53, 54, 55, 56, 57]
+    assert project_thumbnail_png_crc32_projection(check) == 0xCBF43926
+    let empty: Vec<u8> = []
+    let iend = project_thumbnail_png_chunk_projection(PROJECT_THUMBNAIL_PNG_IEND_KIND, empty)
+    assert iend.data_len == 0 && iend.crc == 0xAE426082
+    assert iend.length_be[0] == 0 && iend.length_be[1] == 0
+        && iend.length_be[2] == 0 && iend.length_be[3] == 0
+    assert iend.crc_be[0] == 0xAE && iend.crc_be[1] == 0x42
+        && iend.crc_be[2] == 0x60 && iend.crc_be[3] == 0x82
+    let ihdr_data: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 8, 6, 0, 0, 0]
+    let ihdr = project_thumbnail_png_chunk_projection(PROJECT_THUMBNAIL_PNG_IHDR_KIND, ihdr_data)
+    assert ihdr.data_len == 13 && ihdr.crc == 0x3F230D58
+    assert ihdr.length_be[0] == 0 && ihdr.length_be[1] == 0
+        && ihdr.length_be[2] == 0 && ihdr.length_be[3] == 13
+    assert ihdr.crc_be[0] == 0x3F && ihdr.crc_be[1] == 0x23
+        && ihdr.crc_be[2] == 0x0D && ihdr.crc_be[3] == 0x58
+    let idat_data: Vec<u8> = [99, 111, 109, 112, 114, 101, 115, 115, 101, 100]
+    let idat = project_thumbnail_png_chunk_projection(PROJECT_THUMBNAIL_PNG_IDAT_KIND, idat_data)
+    assert idat.data_len == 10 && idat.crc == 0x541DFC1A
+    let truncated = project_thumbnail_png_u64_low32_be_projection(4_294_967_297)
+    assert truncated[0] == 0 && truncated[1] == 0
+        && truncated[2] == 0 && truncated[3] == 1
+    let capacities = project_thumbnail_png_capacity_projection(24, 8)
+    assert capacities.png_capacity == 76 && capacities.ihdr_capacity == 13
+        && capacities.row_capacity == 9
+    let zero = project_thumbnail_png_capacity_projection(0, 0)
+    assert zero.png_capacity == 64 && zero.ihdr_capacity == 13 && zero.row_capacity == 1
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
