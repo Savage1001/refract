@@ -447,6 +447,12 @@ test "ports read_source success value data" {
     assert project_read_source_value_projection("second line") == "second line"
 }
 
+test "ports source_path success value data" {
+    assert project_source_path_value_projection("main.tex") == "main.tex"
+    assert project_source_path_value_projection("sections/chapter.tex") == "sections/chapter.tex"
+    assert project_source_path_value_projection("résumé/✓.tex") == "résumé/✓.tex"
+}
+
 test "ports save_source initial gate data" {
     let noop_success = project_save_source_initial_gate_projection(true, true, true)
     assert noop_success.read_succeeded && !noop_success.read_failed && noop_success.content_match

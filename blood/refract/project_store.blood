@@ -742,6 +742,17 @@ priv fn project_read_source_value_projection(source: str) -> str {
     source.clone()
 }
 
+// Pure data projection of native/src/project_store.rs source_path success value.
+// Caller-supplied target text keeps ProjectFilePath::new, path components,
+// project_dir.to_owned, target.push, fs::symlink_metadata,
+// project_management::is_link, filesystem, path evaluation, link checks, and App
+// effects out. Existing source-path link gates and generic path-join projections
+// remain separate. target.clone() represents Ok(target) as data only. No
+// filesystem, path evaluation, link-check, or App effect is performed.
+priv fn project_source_path_value_projection(target: str) -> str {
+    target.clone()
+}
+
 // Pure data projection of native/src/project_store.rs save_source
 // initial expected-content conflict and no-op gate. Caller-supplied read/content/
 // expected-edited outcomes keep project_directory, source_path, save_lock_for,
