@@ -890,3 +890,22 @@ test "ports version snapshot project-input error gate data" {
     assert !project_dir_failed.tree_read_succeeded && !project_dir_failed.layout_serialization_attempted
     assert project_dir_failed.error_propagated
 }
+
+test "ports version snapshot per-file fingerprint error gate data" {
+    let all_succeeded = version_snapshot_fingerprint_loop_error_gate_projection(true, true)
+    assert all_succeeded.fingerprint_succeeded && all_succeeded.serialization_attempted
+    assert all_succeeded.serialization_succeeded && all_succeeded.fingerprint_recorded
+    assert !all_succeeded.error_propagated
+    let serialization_failed = version_snapshot_fingerprint_loop_error_gate_projection(true, false)
+    assert serialization_failed.fingerprint_succeeded && serialization_failed.serialization_attempted
+    assert !serialization_failed.serialization_succeeded && !serialization_failed.fingerprint_recorded
+    assert serialization_failed.error_propagated
+    let fingerprint_failed = version_snapshot_fingerprint_loop_error_gate_projection(false, true)
+    assert !fingerprint_failed.fingerprint_succeeded && !fingerprint_failed.serialization_attempted
+    assert !fingerprint_failed.serialization_succeeded && !fingerprint_failed.fingerprint_recorded
+    assert fingerprint_failed.error_propagated
+    let fingerprint_failed_ignored = version_snapshot_fingerprint_loop_error_gate_projection(false, false)
+    assert !fingerprint_failed_ignored.fingerprint_succeeded && !fingerprint_failed_ignored.serialization_attempted
+    assert !fingerprint_failed_ignored.serialization_succeeded && !fingerprint_failed_ignored.fingerprint_recorded
+    assert fingerprint_failed_ignored.error_propagated
+}

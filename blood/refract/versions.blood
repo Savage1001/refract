@@ -1525,3 +1525,37 @@ priv fn version_snapshot_project_input_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// per-file fingerprint/serialization error gate. Caller-supplied fingerprint/
+// serialization outcomes keep snapshot_fingerprint, serde_json::to_vec, digest
+// updates, fingerprint collection, filesystem, and App effects out. Existing
+// plain/memo hashing error gates and fingerprint-record serialization gate
+// remain separate. fingerprint_recorded and error_propagated are data only; no
+// file reading, hashing, serialization, digest update, vector push, or error
+// effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotFingerprintLoopProjection {
+    fingerprint_succeeded: bool,
+    serialization_attempted: bool,
+    serialization_succeeded: bool,
+    fingerprint_recorded: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_fingerprint_loop_error_gate_projection(
+    fingerprint_ok: bool,
+    serialization_ok: bool
+) -> VersionSnapshotFingerprintLoopProjection {
+    let serialization_attempted = fingerprint_ok
+    let serialization_succeeded = serialization_attempted && serialization_ok
+    let fingerprint_recorded = serialization_succeeded
+    let error_propagated = !fingerprint_ok || (serialization_attempted && !serialization_ok)
+    return VersionSnapshotFingerprintLoopProjection {
+        fingerprint_succeeded: fingerprint_ok,
+        serialization_attempted: serialization_attempted,
+        serialization_succeeded: serialization_succeeded,
+        fingerprint_recorded: fingerprint_recorded,
+        error_propagated: error_propagated,
+    }
+}
