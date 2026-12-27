@@ -1927,3 +1927,12 @@ test "ports version archive-v2-record error-gate data projection" {
     assert !serialization_error.digest_update_attempted && !serialization_error.next_entry_ready
     assert serialization_error.error_propagated && serialization_error.error_returned
 }
+
+test "ports version archive-v2-final result data projection" {
+    let matched = version_archive_v2_final_projection(true)
+    assert matched.finalize_called && matched.hex_formatted && matched.digest_compared
+    assert matched.result_value && matched.ok_result_returned && matched.match_returned && !matched.fallback_returned
+    let fallback = version_archive_v2_final_projection(false)
+    assert fallback.finalize_called && fallback.hex_formatted && fallback.digest_compared
+    assert !fallback.result_value && fallback.ok_result_returned && !fallback.match_returned && fallback.fallback_returned
+}

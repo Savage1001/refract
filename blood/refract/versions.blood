@@ -3697,3 +3697,45 @@ priv fn version_archive_v2_record_projection(
         error_returned: error_returned,
     }
 }
+
+// Pure data projection of native/src/versions.rs matches_v2_digest final result.
+// Caller-supplied digest equality keeps digest.finalize, hex formatting/collection,
+// hashing, filesystem, ZIP reading, v2 record-serialization/copy-hash gates, and
+// App effects out. Finalize and hex formatting are infallible and represented as
+// data only. Existing v2 record-serialization/copy-hash gates, legacy
+// entry-reading/digest finalization, and generic snapshot fingerprint projections
+// remain separate. ok_result_returned/match_returned/fallback_returned represent
+// Ok(bool), true-match, and false-match fallback as data only; this final step
+// constructs no error. No filesystem, ZIP reading, hashing, hex formatting, or App
+// effect is performed.
+@derive(Copy)
+priv struct VersionArchiveV2FinalProjection {
+    finalize_called: bool,
+    hex_formatted: bool,
+    digest_compared: bool,
+    result_value: bool,
+    ok_result_returned: bool,
+    match_returned: bool,
+    fallback_returned: bool,
+}
+
+priv fn version_archive_v2_final_projection(
+    digest_equal: bool
+) -> VersionArchiveV2FinalProjection {
+    let finalize_called = true
+    let hex_formatted = finalize_called
+    let digest_compared = hex_formatted
+    let result_value = digest_compared && digest_equal
+    let ok_result_returned = digest_compared
+    let match_returned = ok_result_returned && result_value
+    let fallback_returned = ok_result_returned && !result_value
+    return VersionArchiveV2FinalProjection {
+        finalize_called: finalize_called,
+        hex_formatted: hex_formatted,
+        digest_compared: digest_compared,
+        result_value: result_value,
+        ok_result_returned: ok_result_returned,
+        match_returned: match_returned,
+        fallback_returned: fallback_returned,
+    }
+}
