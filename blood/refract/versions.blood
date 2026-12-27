@@ -284,6 +284,53 @@ priv fn version_tree_from_project_final_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs VersionTree::from_project
+// read_project_entries error gate. Caller-supplied folder/root/read outcomes
+// are data only and keep project-entry reading, path construction, filesystem,
+// sorting, and App effects out.
+// read_attempted represents read_project_entries(folder, ROOT) as data only and
+// remains unconditional; read_succeeded/read_failed/error_propagated represent
+// the direct ? result as data only and are not gated by caller-supplied folder/
+// root data; visit_ready/visit_attempted represent successful continuation as
+// data only. Existing generic project_store read_project_entries/
+// visit_project_directory, visit/tree-collection, UTF-16 sorting, and final
+// Ok(tree) projections remain separate; no project-entry reading, path
+// construction, filesystem, sorting, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionTreeReadProjection {
+    folder_supplied: bool,
+    root_supplied: bool,
+    read_succeeded: bool,
+    read_failed: bool,
+    read_attempted: bool,
+    error_propagated: bool,
+    visit_ready: bool,
+    visit_attempted: bool,
+}
+
+priv fn version_tree_from_project_read_gate_projection(
+    folder_supplied: bool,
+    root_supplied: bool,
+    read_ok: bool
+) -> VersionTreeReadProjection {
+    let read_attempted = true
+    let read_succeeded = read_ok
+    let read_failed = !read_ok
+    let error_propagated = read_failed
+    let visit_ready = read_succeeded
+    let visit_attempted = visit_ready
+    return VersionTreeReadProjection {
+        folder_supplied: folder_supplied,
+        root_supplied: root_supplied,
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        read_attempted: read_attempted,
+        error_propagated: error_propagated,
+        visit_ready: visit_ready,
+        visit_attempted: visit_attempted,
+    }
+}
+
 priv fn version_id_from_name(name: str) -> Option<str> {
     let id = name.strip_suffix(".json")?? ""
     if !is_project_id(id) { return .None }

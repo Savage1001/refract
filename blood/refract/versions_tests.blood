@@ -175,6 +175,28 @@ test "ports version VersionTree from_project final Ok(tree) data projection" {
     assert !unsorted.files_sorted && !unsorted.directories_sorted && unsorted.tree_returned
 }
 
+test "ports version VersionTree from_project read_project_entries error gate data projection" {
+    let ready = version_tree_from_project_read_gate_projection(true, true, true)
+    assert ready.folder_supplied && ready.root_supplied && ready.read_succeeded
+    assert ready.read_attempted && !ready.read_failed && !ready.error_propagated
+    assert ready.visit_ready && ready.visit_attempted
+    let success_without_outcomes = version_tree_from_project_read_gate_projection(false, false, true)
+    assert !success_without_outcomes.folder_supplied && !success_without_outcomes.root_supplied
+    assert success_without_outcomes.read_succeeded && success_without_outcomes.read_attempted
+    assert !success_without_outcomes.read_failed && !success_without_outcomes.error_propagated
+    assert success_without_outcomes.visit_ready && success_without_outcomes.visit_attempted
+    let read_error = version_tree_from_project_read_gate_projection(true, true, false)
+    assert read_error.folder_supplied && read_error.root_supplied && !read_error.read_succeeded
+    assert read_error.read_attempted && read_error.read_failed && read_error.error_propagated
+    assert !read_error.visit_ready && !read_error.visit_attempted
+    let read_error_without_outcomes = version_tree_from_project_read_gate_projection(false, false, false)
+    assert !read_error_without_outcomes.folder_supplied && !read_error_without_outcomes.root_supplied
+    assert !read_error_without_outcomes.read_succeeded
+    assert read_error_without_outcomes.read_attempted && read_error_without_outcomes.read_failed
+    assert read_error_without_outcomes.error_propagated
+    assert !read_error_without_outcomes.visit_ready && !read_error_without_outcomes.visit_attempted
+}
+
 test "checks the next snapshot sequence" {
     assert (next_version_sequence(.None)?? 0) == 1
     assert (next_version_sequence(.Some(7))?? 0) == 8
