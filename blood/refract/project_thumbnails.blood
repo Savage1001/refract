@@ -104,6 +104,32 @@ priv fn project_thumbnail_is_current_scan_projection(
     return scan_present && same_cancel
 }
 
+// Pure projection of native scan replacement and drop-cancellation identity.
+// Caller-supplied presence and identity gates keep tasks, channels, windows, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailScanReplacementProjection {
+    drop_cancel_requested: bool,
+    replacement_installed: bool,
+    current_identity: bool,
+}
+
+priv fn project_thumbnail_scan_replacement_projection(
+    previous_present: bool,
+    replacement_present: bool,
+    same_replacement_cancel: bool
+) -> ProjectThumbnailScanReplacementProjection {
+    let drop_cancel_requested = project_thumbnail_scan_drop_projection(previous_present)
+    let replacement_installed = replacement_present
+    let current_identity = project_thumbnail_is_current_scan_projection(
+        replacement_present, same_replacement_cancel
+    )
+    return ProjectThumbnailScanReplacementProjection {
+        drop_cancel_requested: drop_cancel_requested,
+        replacement_installed: replacement_installed,
+        current_identity: current_identity,
+    }
+}
+
 // Pure projection of native refresh_project_thumbnails selection and projects-result gates.
 // Caller-supplied gates keep App, window, painting, and thumbnail effects out.
 priv fn project_thumbnail_refresh_gate_projection(

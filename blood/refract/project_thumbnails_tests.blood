@@ -49,6 +49,18 @@ test "ports project thumbnail scan drop and current-scan identity data" {
     assert !project_thumbnail_is_current_scan_projection(false, false)
 }
 
+test "ports project thumbnail scan replacement and drop-cancellation identity projections" {
+    let replaced = project_thumbnail_scan_replacement_projection(true, true, true)
+    assert replaced.drop_cancel_requested && replaced.replacement_installed && replaced.current_identity
+    let no_previous = project_thumbnail_scan_replacement_projection(false, true, true)
+    assert !no_previous.drop_cancel_requested && no_previous.replacement_installed && no_previous.current_identity
+    let no_replacement = project_thumbnail_scan_replacement_projection(true, false, true)
+    assert no_replacement.drop_cancel_requested && !no_replacement.replacement_installed
+        && !no_replacement.current_identity
+    let stale = project_thumbnail_scan_replacement_projection(true, true, false)
+    assert stale.drop_cancel_requested && stale.replacement_installed && !stale.current_identity
+}
+
 test "ports project thumbnail refresh selection and project-result gates" {
     assert project_thumbnail_refresh_gate_projection(false, true)
     assert !project_thumbnail_refresh_gate_projection(true, true)
