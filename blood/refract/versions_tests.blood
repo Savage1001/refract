@@ -438,3 +438,11 @@ test "ports version orphan-archive collection-gate data" {
     assert version_orphan_archive_collection_gate_projection(true, false, false, true, true, true, true, false, false) is .Skip
     assert version_orphan_archive_collection_gate_projection(true, false, false, true, true, true, true, true, true) is .Skip
 }
+
+test "ports version retention-pass gate data" {
+    assert version_retention_pass_gate_projection(false, true, true) is .Pass
+    assert version_retention_pass_gate_projection(true, true, true) is .Skip
+    assert version_retention_pass_gate_projection(false, false, true) is .Skip
+    assert version_retention_pass_gate_projection(false, true, false) is .Skip
+    assert version_retention_pass_gate_projection(true, false, false) is .Skip
+}

@@ -717,3 +717,22 @@ priv fn version_orphan_archive_collection_gate_projection(
     if !second_info_present || !same_entry || manifest_present_after_recheck { return .Skip }
     .Pass
 }
+
+// Pure data projection of native/src/versions.rs retention_pass entry gates.
+// Caller-supplied journal/reference-read/version-list state keeps downstream
+// prune/collect work, filesystem removal, and App effects separate. Pass does
+// not imply that retention ran.
+@derive(Copy, std.Eq)
+priv enum VersionRetentionPassGate {
+    Skip,
+    Pass,
+}
+
+priv fn version_retention_pass_gate_projection(
+    journal_present: bool,
+    referenced_read_ok: bool,
+    versions_read_ok: bool
+) -> VersionRetentionPassGate {
+    if journal_present || !referenced_read_ok || !versions_read_ok { return .Skip }
+    .Pass
+}
