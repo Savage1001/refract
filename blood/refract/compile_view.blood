@@ -247,3 +247,16 @@ priv fn compile_outcome_log_projection(
     if result_ok { return .Some(std.text.trim(result_log)) }
     .Some(error.clone())
 }
+
+// Pure data projection of native/src/compile_view.rs WorkspaceBuild::pdf.
+// Caller-supplied outcome/result/pdf path data keeps GPUI, painting, PDF
+// rendering, filesystem, and App effects out.
+priv fn compile_outcome_pdf_projection(
+    outcome_present: bool,
+    result_ok: bool,
+    pdf_present: bool,
+    pdf_path: str
+) -> Option<str> {
+    if !outcome_present || !result_ok || !pdf_present { return .None }
+    .Some(pdf_path.clone())
+}

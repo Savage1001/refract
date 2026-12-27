@@ -140,3 +140,11 @@ test "ports compile outcome log data" {
     let empty = compile_outcome_log_projection(true, true, " \n ", "unused")
     assert empty is .Some(log) && log.is_empty()
 }
+
+test "ports compile outcome pdf path data" {
+    assert compile_outcome_pdf_projection(false, true, true, "main.pdf").is_none()
+    assert compile_outcome_pdf_projection(true, false, true, "main.pdf").is_none()
+    assert compile_outcome_pdf_projection(true, true, false, "main.pdf").is_none()
+    let found = compile_outcome_pdf_projection(true, true, true, "main.pdf")
+    assert found is .Some(path) && path == "main.pdf"
+}
