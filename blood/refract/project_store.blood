@@ -854,3 +854,41 @@ priv fn project_save_source_comments_recheck_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs save_source
+// source recheck conflict gate. Caller-supplied recheck/content
+// outcomes keep read_local_file, source_path, expected.as_bytes comparison,
+// staging, persisting, filesystem, path evaluation, and App effects out.
+// Existing source-path link and staging/atomic-write projections remain
+// separate. recheck_failed represents the native read_local_file(...)?
+// failure as data only; source_content_match represents the equality gate as
+// data only; source_conflict_error represents the conflict branch as data
+// only; error_propagated represents recheck read/conflict failures as data
+// only. No filesystem, path, staging, persisting, or App effect is performed;
+// later staging and persistence stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceSourceRecheckProjection {
+    recheck_succeeded: bool,
+    recheck_failed: bool,
+    source_content_match: bool,
+    source_conflict_error: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_source_recheck_gate_projection(
+    recheck_ok: bool,
+    current_matches_expected: bool
+) -> ProjectSaveSourceSourceRecheckProjection {
+    let recheck_succeeded = recheck_ok
+    let recheck_failed = !recheck_ok
+    let source_content_match = recheck_succeeded && current_matches_expected
+    let source_conflict_error = recheck_succeeded && !current_matches_expected
+    let error_propagated = recheck_failed || source_conflict_error
+    return ProjectSaveSourceSourceRecheckProjection {
+        recheck_succeeded: recheck_succeeded,
+        recheck_failed: recheck_failed,
+        source_content_match: source_content_match,
+        source_conflict_error: source_conflict_error,
+        error_propagated: error_propagated,
+    }
+}

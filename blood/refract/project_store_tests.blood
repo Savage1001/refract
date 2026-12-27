@@ -488,3 +488,19 @@ test "ports save_source comments recheck gate data" {
     assert !recheck_failure_ignored_mismatch.comments_match && !recheck_failure_ignored_mismatch.comments_conflict_error
     assert recheck_failure_ignored_mismatch.error_propagated
 }
+
+test "ports save_source source recheck gate data" {
+    let source_match = project_save_source_source_recheck_gate_projection(true, true)
+    assert source_match.recheck_succeeded && !source_match.recheck_failed && source_match.source_content_match
+    assert !source_match.source_conflict_error && !source_match.error_propagated
+    let source_conflict = project_save_source_source_recheck_gate_projection(true, false)
+    assert source_conflict.recheck_succeeded && !source_conflict.recheck_failed && !source_conflict.source_content_match
+    assert source_conflict.source_conflict_error && source_conflict.error_propagated
+    let recheck_failure = project_save_source_source_recheck_gate_projection(false, true)
+    assert !recheck_failure.recheck_succeeded && recheck_failure.recheck_failed && !recheck_failure.source_content_match
+    assert !recheck_failure.source_conflict_error && recheck_failure.error_propagated
+    let recheck_failure_ignored_mismatch = project_save_source_source_recheck_gate_projection(false, false)
+    assert !recheck_failure_ignored_mismatch.recheck_succeeded && recheck_failure_ignored_mismatch.recheck_failed
+    assert !recheck_failure_ignored_mismatch.source_content_match && !recheck_failure_ignored_mismatch.source_conflict_error
+    assert recheck_failure_ignored_mismatch.error_propagated
+}
