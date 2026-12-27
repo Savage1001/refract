@@ -235,3 +235,23 @@ test "asset image PDF BMP row layout and bounds match native" {
     assert dimension_over.dimensions_rejected && dimension_over.row_stride == 0
         && dimension_over.invalid_rejected && !dimension_over.accepted
 }
+
+test "asset image PDF BMP row order and alpha gates match native" {
+    let top_down_24 = asset_image_pdf_bmp_row_alpha_projection(0, 2, true, 3, 0)
+    assert top_down_24.source_row == 0 && !top_down_24.reverse_gate
+        && !top_down_24.swap_gate && top_down_24.output_alpha == 255 && top_down_24.opaque_gate
+    let bottom_up_24 = asset_image_pdf_bmp_row_alpha_projection(0, 2, false, 3, 0)
+    assert bottom_up_24.source_row == 1 && bottom_up_24.reverse_gate
+        && !bottom_up_24.swap_gate && bottom_up_24.output_alpha == 255 && bottom_up_24.opaque_gate
+    let top_down_32 = asset_image_pdf_bmp_row_alpha_projection(1, 2, true, 4, 128)
+    assert top_down_32.source_row == 1 && !top_down_32.reverse_gate
+        && !top_down_32.swap_gate && top_down_32.output_alpha == 128 && !top_down_32.opaque_gate
+    let bottom_up_32_zero = asset_image_pdf_bmp_row_alpha_projection(0, 2, false, 4, 0)
+    assert bottom_up_32_zero.source_row == 1 && bottom_up_32_zero.reverse_gate
+        && bottom_up_32_zero.swap_gate && bottom_up_32_zero.output_alpha == 255
+        && bottom_up_32_zero.opaque_gate
+    let bottom_up_32_nonzero = asset_image_pdf_bmp_row_alpha_projection(1, 2, false, 4, 200)
+    assert bottom_up_32_nonzero.source_row == 0 && bottom_up_32_nonzero.reverse_gate
+        && bottom_up_32_nonzero.swap_gate && bottom_up_32_nonzero.output_alpha == 200
+        && !bottom_up_32_nonzero.opaque_gate
+}

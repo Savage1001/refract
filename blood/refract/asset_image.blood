@@ -447,3 +447,36 @@ priv fn asset_image_pdf_bmp_layout_projection(
         accepted: !invalid_rejected,
     }
 }
+
+// Pure projection of native/src/asset_image.rs decode_pdf_bmp row order and alpha gates.
+// Caller-supplied row, height, and alpha values keep pixel buffers, rasterization, GPUI
+// images, and App effects out. Bottom-up rows reverse; 32bpp rows also select swap gates.
+@derive(Copy, std.Eq)
+priv struct AssetImagePdfBmpRowAlphaProjection {
+    source_row: u64,
+    reverse_gate: bool,
+    swap_gate: bool,
+    output_alpha: u8,
+    opaque_gate: bool,
+}
+
+priv fn asset_image_pdf_bmp_row_alpha_projection(
+    row: u64,
+    source_height: u64,
+    top_down: bool,
+    bytes_per_pixel: u32,
+    alpha: u8
+) -> AssetImagePdfBmpRowAlphaProjection requires row < source_height && (bytes_per_pixel == 3 || bytes_per_pixel == 4) {
+    let source_row: u64 = if top_down { row } else { source_height - 1 - row }
+    let reverse_gate = !top_down
+    let swap_gate = !top_down && bytes_per_pixel == 4
+    let opaque_gate = bytes_per_pixel == 3 || alpha == 0
+    let output_alpha: u8 = if opaque_gate { 255 } else { alpha }
+    return AssetImagePdfBmpRowAlphaProjection {
+        source_row: source_row,
+        reverse_gate: reverse_gate,
+        swap_gate: swap_gate,
+        output_alpha: output_alpha,
+        opaque_gate: opaque_gate,
+    }
+}
