@@ -565,6 +565,29 @@ test "ports project thumbnail PNG fixed Huffman code-length count data" {
     assert !distance_invalid.valid && distance_invalid.length == 0 && distance_invalid.count == 0
 }
 
+test "ports project thumbnail PNG fixed Huffman next-code offset data" {
+    let first = project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(1)
+    assert first.valid && first.length == 1 && first.offset == 0
+    let seven = project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(7)
+    assert seven.valid && seven.length == 7 && seven.offset == 0
+    let eight = project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(8)
+    assert eight.valid && eight.length == 8 && eight.offset == 48
+    let nine = project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(9)
+    assert nine.valid && nine.length == 9 && nine.offset == 400
+    let zero = project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(0)
+    assert !zero.valid && zero.length == 0 && zero.offset == 0
+    let excessive = project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(10)
+    assert !excessive.valid && excessive.length == 0 && excessive.offset == 0
+    let distance_first = project_thumbnail_png_deflate_fixed_distance_next_code_offset_projection(1)
+    assert distance_first.valid && distance_first.length == 1 && distance_first.offset == 0
+    let distance_last = project_thumbnail_png_deflate_fixed_distance_next_code_offset_projection(5)
+    assert distance_last.valid && distance_last.length == 5 && distance_last.offset == 0
+    let distance_zero = project_thumbnail_png_deflate_fixed_distance_next_code_offset_projection(0)
+    assert !distance_zero.valid && distance_zero.length == 0 && distance_zero.offset == 0
+    let distance_excessive = project_thumbnail_png_deflate_fixed_distance_next_code_offset_projection(6)
+    assert !distance_excessive.valid && distance_excessive.length == 0 && distance_excessive.offset == 0
+}
+
 test "ports project thumbnail PNG fixed Huffman canonical code data" {
     let first = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(0)
     assert first.valid && first.length == 8 && first.code == 0x30

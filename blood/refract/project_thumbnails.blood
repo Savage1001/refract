@@ -1187,6 +1187,63 @@ priv fn project_thumbnail_png_deflate_fixed_distance_code_length_count_projectio
     }
 }
 
+// Pure RFC 1951 fixed-Huffman canonical next-code offset data. Offsets are
+// data only; code assignment, tree generation, and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+    length: u64,
+    offset: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(
+    length: u64
+) -> ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+    if length >= 1 && length <= 7 {
+        return ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+            length: length,
+            offset: 0,
+            valid: true,
+        }
+    }
+    if length == 8 {
+        return ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+            length: length,
+            offset: 48,
+            valid: true,
+        }
+    }
+    if length == 9 {
+        return ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+            length: length,
+            offset: 400,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+        length: 0,
+        offset: 0,
+        valid: false,
+    }
+}
+
+priv fn project_thumbnail_png_deflate_fixed_distance_next_code_offset_projection(
+    length: u64
+) -> ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+    if length >= 1 && length <= 5 {
+        return ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+            length: length,
+            offset: 0,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+        length: 0,
+        offset: 0,
+        valid: false,
+    }
+}
+
 // Pure RFC 1951 fixed-Huffman canonical code data. Construction-only symbols
 // 286-287 and distance 30-31 are included; bitstream packing, tree generation,
 // compression, and App effects are not implied.
