@@ -284,3 +284,39 @@ priv fn compile_invalidate_projection(state: CompileInvalidateState) -> CompileI
         pending_sync_reveal: false,
     }
 }
+
+// Pure data projection of native/src/compile_view.rs CompileBanner frame/retarget.
+// Caller-supplied banner/visible/retained/motion/window state keeps GPUI, window,
+// painting, App, and animation-request effects out.
+@derive(Copy, std.Eq)
+priv struct CompileBannerFrameProjection {
+    banner: CompileBanner,
+    fraction: f32,
+}
+
+priv fn compile_banner_frame_projection(
+    banner: CompileBanner,
+    visible: bool,
+    retained: bool,
+    reduce_motion: bool,
+    window_visible: bool,
+    now: f32
+) -> CompileBannerFrameProjection {
+    let projected = banner
+    if reduce_motion || !window_visible || !retained {
+        projected.visible = visible
+        projected.slide = .None
+    } else if visible != projected.visible {
+        let from: f32 = if projected.visible { 1.0 } else { 0.0 }
+        if compile_banner_fraction(projected, now) is .Some(current) { from = current }
+        projected.visible = visible
+        projected.slide = .Some(CompileBannerSlide { start: now, from: from })
+    }
+    let fraction: f32 = if visible { 1.0 } else { 0.0 }
+    if compile_banner_fraction(projected, now) is .Some(current) {
+        fraction = current
+    } else {
+        projected.slide = .None
+    }
+    CompileBannerFrameProjection { banner: projected, fraction: fraction }
+}

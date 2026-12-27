@@ -174,3 +174,33 @@ test "ports compile invalidate state data" {
         && !wrapped.show_error_log && !wrapped.sync_error_present
         && !wrapped.pending_sync_reveal
 }
+
+test "ports compile banner frame and retarget data" {
+    let active = CompileBanner {
+        visible: true,
+        slide: .Some(CompileBannerSlide { start: 0.0, from: 0.25 }),
+    }
+    let retargeted = compile_banner_frame_projection(active, false, true, false, true, 0.0)
+    assert !retargeted.banner.visible && retargeted.fraction == 0.25
+    assert retargeted.banner.slide is .Some(slide) && slide.start == 0.0 && slide.from == 0.25
+    let expired_retarget = compile_banner_frame_projection(active, false, true, false, true, 0.2)
+    assert !expired_retarget.banner.visible && expired_retarget.fraction == 1.0
+    assert expired_retarget.banner.slide is .Some(slide) && slide.start == 0.2 && slide.from == 1.0
+    let expired_same = compile_banner_frame_projection(active, true, true, false, true, 0.2)
+    assert expired_same.banner.visible && expired_same.fraction == 1.0
+        && expired_same.banner.slide.is_none()
+    let sampled = compile_banner_frame_projection(active, true, true, false, true, 0.1)
+    assert sampled.banner.visible && std.f32.abs(sampled.fraction - 0.947) < 0.001
+    assert sampled.banner.slide is .Some(slide) && slide.from == 0.25
+    let reduced = compile_banner_frame_projection(active, false, true, true, true, 0.1)
+    assert !reduced.banner.visible && reduced.fraction == 0.0 && reduced.banner.slide.is_none()
+    let hidden_window = compile_banner_frame_projection(active, true, true, false, false, 0.1)
+    assert hidden_window.banner.visible && hidden_window.fraction == 1.0
+        && hidden_window.banner.slide.is_none()
+    let not_retained = compile_banner_frame_projection(active, true, false, false, true, 0.1)
+    assert not_retained.banner.visible && not_retained.fraction == 1.0
+        && not_retained.banner.slide.is_none()
+    let no_slide = CompileBanner { visible: false, slide: .None }
+    let settled = compile_banner_frame_projection(no_slide, false, true, false, true, 0.1)
+    assert !settled.banner.visible && settled.fraction == 0.0 && settled.banner.slide.is_none()
+}
