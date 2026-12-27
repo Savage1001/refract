@@ -104,6 +104,15 @@ priv fn project_thumbnail_is_current_scan_projection(
     return scan_present && same_cancel
 }
 
+// Pure projection of native refresh_project_thumbnails selection and projects-result gates.
+// Caller-supplied gates keep App, window, painting, and thumbnail effects out.
+priv fn project_thumbnail_refresh_gate_projection(
+    selection_present: bool,
+    projects_ok: bool
+) -> bool {
+    return !selection_present && projects_ok
+}
+
 // Pure PdfStamp/ThumbnailRecord projections; metadata, hashing, PNG, and cache I/O are not implied.
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailStamp {
