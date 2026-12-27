@@ -305,3 +305,18 @@ priv fn window_chrome_caption_geometry_projection(
         })
     }
 }
+
+// Pure data projection of native/src/window_chrome.rs maximize square geometry.
+// Caller-supplied snapped origin/extent keep GPUI, outline painting, and App effects out.
+priv fn window_chrome_caption_maximize_geometry_projection(
+    origin_x: f32,
+    origin_y: f32,
+    extent: f32
+) -> WindowChromeCaptionBounds {
+    return WindowChromeCaptionBounds {
+        x: origin_x,
+        y: origin_y,
+        width: extent,
+        height: extent,
+    }
+}

@@ -122,3 +122,12 @@ test "window chrome caption minimize and restore geometry data matches native" {
         && scaled_geometry.rear.x == 3.0 && scaled_geometry.mask_side.x == 9.0
         && scaled_geometry.mask_side.width == 2.0
 }
+
+test "window chrome caption maximize square geometry data matches native" {
+    let square = window_chrome_caption_maximize_geometry_projection(1.0, 2.0, 10.0)
+    assert square.x == 1.0 && square.y == 2.0
+        && square.width == 10.0 && square.height == 10.0
+    let fractional = window_chrome_caption_maximize_geometry_projection(3.0, 4.0, 5.0)
+    assert fractional.x == 3.0 && fractional.y == 4.0
+        && fractional.width == 5.0 && fractional.height == 5.0
+}
