@@ -394,3 +394,135 @@ priv fn project_thumbnail_decode_limits_projection() -> ProjectThumbnailDecodeLi
         max_alloc: PROJECT_THUMBNAIL_RASTER_LIMIT * PROJECT_THUMBNAIL_RASTER_LIMIT * 4,
     }
 }
+
+// Pure projection of native/src/project_thumbnails.rs set_entries, merge_entries,
+// and finish_scan data. Caller-supplied same-image gates keep GPUI image release,
+// windows, painting, filesystem writes, and App effects out of this projection.
+priv struct ProjectThumbnailLiveState {
+    entries: std.Map<str, ProjectThumbnailCacheRecord>,
+    released: Vec<str>,
+    loaded: bool,
+    migrated_from_legacy: bool,
+    persisted: std.Map<str, ProjectThumbnailCacheRecord>,
+}
+
+priv fn project_thumbnail_copy_records(
+    source: std.Map<str, ProjectThumbnailCacheRecord>
+) -> std.Map<str, ProjectThumbnailCacheRecord> {
+    let copied = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    let keys = source.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let found = source.lookup_str(id)
+        if found is .Some(record) {
+            copied.insert(id.clone(), record.clone())
+        }
+        index += 1
+    }
+    copied
+}
+
+priv fn project_thumbnail_same_image_gate(
+    same_image: std.Map<str, bool>,
+    id: str,
+    current_present: bool
+) -> bool {
+    if !current_present { return false }
+    let found = same_image.lookup_str(id)
+    if found is .Some(value) { return value }
+    return false
+}
+
+priv fn project_thumbnail_release_ids(
+    previous: std.Map<str, ProjectThumbnailCacheRecord>,
+    current: std.Map<str, ProjectThumbnailCacheRecord>,
+    same_image: std.Map<str, bool>,
+    released: Vec<str>,
+    replaced_only: bool
+) -> Vec<str> {
+    let projected = released.clone()
+    let keys = if replaced_only { current.keys_view() } else { previous.keys_view() }
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let release = if replaced_only {
+            previous.contains_str(id)
+                && !project_thumbnail_same_image_gate(same_image, id, true)
+        } else {
+            !project_thumbnail_same_image_gate(same_image, id, current.contains_str(id))
+        }
+        if release { projected.push(id.clone()) }
+        index += 1
+    }
+    projected
+}
+
+priv fn project_thumbnail_set_entries_projection(
+    state: ProjectThumbnailLiveState,
+    next: std.Map<str, ProjectThumbnailCacheRecord>,
+    same_image: std.Map<str, bool>
+) -> ProjectThumbnailLiveState {
+    let released = project_thumbnail_release_ids(
+        state.entries, next, same_image, state.released, false
+    )
+    return ProjectThumbnailLiveState {
+        entries: project_thumbnail_copy_records(next),
+        released: released,
+        loaded: true,
+        migrated_from_legacy: state.migrated_from_legacy,
+        persisted: project_thumbnail_copy_records(state.persisted),
+    }
+}
+
+priv fn project_thumbnail_merge_entries_projection(
+    state: ProjectThumbnailLiveState,
+    batch: std.Map<str, ProjectThumbnailCacheRecord>,
+    same_image: std.Map<str, bool>
+) -> ProjectThumbnailLiveState {
+    let merged = project_thumbnail_copy_records(state.entries)
+    let keys = batch.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let found = batch.lookup_str(id)
+        if found is .Some(record) {
+            merged.insert(id.clone(), record.clone())
+        }
+        index += 1
+    }
+    let released = project_thumbnail_release_ids(
+        state.entries, batch, same_image, state.released, true
+    )
+    return ProjectThumbnailLiveState {
+        entries: merged,
+        released: released,
+        loaded: true,
+        migrated_from_legacy: state.migrated_from_legacy,
+        persisted: project_thumbnail_copy_records(state.persisted),
+    }
+}
+
+priv fn project_thumbnail_finish_scan_projection(
+    state: ProjectThumbnailLiveState,
+    scanned: std.Map<str, ProjectThumbnailCacheRecord>,
+    same_image: std.Map<str, bool>,
+    saved: bool
+) -> ProjectThumbnailLiveState {
+    let released = project_thumbnail_release_ids(
+        state.entries, scanned, same_image, state.released, false
+    )
+    let persisted = if saved {
+        project_thumbnail_copy_records(scanned)
+    } else {
+        project_thumbnail_copy_records(state.persisted)
+    }
+    let migrated_from_legacy = if saved { false } else { state.migrated_from_legacy }
+    return ProjectThumbnailLiveState {
+        entries: project_thumbnail_copy_records(scanned),
+        released: released,
+        loaded: true,
+        migrated_from_legacy: migrated_from_legacy,
+        persisted: persisted,
+    }
+}

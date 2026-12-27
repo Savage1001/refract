@@ -188,3 +188,67 @@ test "ports project thumbnail raster and decode limit data" {
     let limits = project_thumbnail_decode_limits_projection()
     assert limits.max_width == 320 && limits.max_height == 320 && limits.max_alloc == 409_600
 }
+
+priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
+    let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+    let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    entries.insert("a", project_thumbnail_test_cache_record("a", stamp, "pdf", "png"))
+    let persisted = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    persisted.insert("a", project_thumbnail_test_cache_record("a", stamp, "pdf", "png"))
+    return ProjectThumbnailLiveState {
+        entries: entries,
+        released: ["old"],
+        loaded: false,
+        migrated_from_legacy: true,
+        persisted: persisted,
+    }
+}
+
+priv fn project_thumbnail_test_record_map(
+    ids: Vec<str>,
+    stamp: ProjectThumbnailStamp
+) -> std.Map<str, ProjectThumbnailCacheRecord> {
+    let records = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    for id in ids {
+        records.insert(id.clone(), project_thumbnail_test_cache_record(id, stamp, "pdf", "png"))
+    }
+    records
+}
+
+test "ports project thumbnail live-entry merge and finish-scan data" {
+    let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+    let same = std.Map<str, bool>.new()
+    same.insert("a", true)
+    let different = std.Map<str, bool>.new()
+    different.insert("a", false)
+    let next = project_thumbnail_test_record_map(["a", "b"], stamp)
+    let set = project_thumbnail_set_entries_projection(
+        project_thumbnail_test_live_state(), next, same
+    )
+    assert set.entries.len() == 2 && set.released.len() == 1 && set.released[0] == "old"
+        && set.loaded && set.migrated_from_legacy && set.persisted.len() == 1
+    let batch = project_thumbnail_test_record_map(["a", "b"], stamp)
+    let merged = project_thumbnail_merge_entries_projection(
+        project_thumbnail_test_live_state(), batch, different
+    )
+    assert merged.entries.len() == 2 && merged.released.len() == 2
+        && merged.released[0] == "old" && merged.released[1] == "a"
+        && merged.loaded && merged.migrated_from_legacy && merged.persisted.len() == 1
+    let scanned = project_thumbnail_test_record_map(["a", "b"], stamp)
+    let saved = project_thumbnail_finish_scan_projection(
+        project_thumbnail_test_live_state(), scanned, same, true
+    )
+    assert saved.entries.len() == 2 && saved.released.len() == 1 && saved.released[0] == "old"
+        && saved.loaded && !saved.migrated_from_legacy && saved.persisted.len() == 2
+    let unsaved = project_thumbnail_finish_scan_projection(
+        project_thumbnail_test_live_state(), scanned, same, false
+    )
+    assert unsaved.entries.len() == 2 && unsaved.released.len() == 1 && unsaved.released[0] == "old"
+        && unsaved.loaded && unsaved.migrated_from_legacy && unsaved.persisted.len() == 1
+    let missing = project_thumbnail_test_record_map(["b"], stamp)
+    let replaced = project_thumbnail_set_entries_projection(
+        project_thumbnail_test_live_state(), missing, same
+    )
+    assert replaced.entries.len() == 1 && replaced.released.len() == 2
+        && replaced.released[0] == "old" && replaced.released[1] == "a"
+}
