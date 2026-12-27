@@ -325,3 +325,28 @@ priv fn asset_image_svg_image_href_projection(
         href_resolved: false,
     }
 }
+
+// Pure data projections of native/src/asset_image.rs PDF BMP little-endian header readers.
+// Caller-supplied header bytes keep PDF decoding, rasterization, GPUI images, and App
+// effects out. These readers only assemble little-endian header values.
+priv fn asset_image_pdf_bmp_le_u16_projection(
+    bytes: [u8; 2]
+) -> u16 {
+    return bytes[0].to_u16() | (bytes[1].to_u16() << 8)
+}
+
+priv fn asset_image_pdf_bmp_le_u32_projection(
+    bytes: [u8; 4]
+) -> u32 {
+    return bytes[0].to_u32()
+        | (bytes[1].to_u32() << 8)
+        | (bytes[2].to_u32() << 16)
+        | (bytes[3].to_u32() << 24)
+}
+
+priv fn asset_image_pdf_bmp_le_i32_projection(
+    bytes: [u8; 4]
+) -> i32 {
+    let bits = asset_image_pdf_bmp_le_u32_projection(bytes)
+    return bits.to_i32()
+}

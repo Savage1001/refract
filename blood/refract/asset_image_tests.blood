@@ -152,3 +152,20 @@ test "asset image SVG image href resolver gates match native" {
     let absent = asset_image_svg_image_href_projection(false)
     assert !absent.href_present && !absent.href_resolved
 }
+
+test "asset image PDF BMP little-endian readers match native" {
+    let le16 = asset_image_pdf_bmp_le_u16_projection([52, 18])
+    assert le16 == 4_660
+    let le16_max = asset_image_pdf_bmp_le_u16_projection([255, 255])
+    assert le16_max == 65_535
+    let le32 = asset_image_pdf_bmp_le_u32_projection([120, 86, 52, 18])
+    assert le32 == 305_419_896
+    let le32_max = asset_image_pdf_bmp_le_u32_projection([255, 255, 255, 255])
+    assert le32_max == 4_294_967_295
+    let positive = asset_image_pdf_bmp_le_i32_projection([16, 0, 0, 0])
+    assert positive == 16
+    let negative = asset_image_pdf_bmp_le_i32_projection([240, 255, 255, 255])
+    assert negative == -16
+    let minus_one = asset_image_pdf_bmp_le_i32_projection([255, 255, 255, 255])
+    assert minus_one == -1
+}
