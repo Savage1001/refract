@@ -90,3 +90,51 @@ test "ports project thumbnail worker and enqueue numeric data" {
     let empty = project_thumbnail_scan_enqueue_projection(0, PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD, false)
     assert empty.admitted == 0 && empty.closed
 }
+
+priv fn project_thumbnail_test_cache_record(
+    id: str,
+    stamp: ProjectThumbnailStamp,
+    pdf: str,
+    png: str
+) -> ProjectThumbnailCacheRecord {
+    return ProjectThumbnailCacheRecord {
+        id: id.clone(),
+        digest: std.hash.blake3(pdf),
+        png_digest: std.hash.blake3(png),
+        stamp: stamp,
+    }
+}
+
+test "ports project thumbnail cache record and legacy migration data" {
+    assert project_thumbnail_cache_id_valid("project-id_2")
+    assert !project_thumbnail_cache_id_valid("")
+    assert !project_thumbnail_cache_id_valid("bad id")
+    assert !project_thumbnail_cache_id_valid("bad/id")
+    let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+    let previous = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    previous.insert("a", project_thumbnail_test_cache_record("a", stamp, "pdf", "png"))
+    let current = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    current.insert("a", project_thumbnail_test_cache_record("a", stamp, "pdf", "png"))
+    assert !project_thumbnail_cache_changed_projection(previous, current)
+    let changed_stamp = ProjectThumbnailStamp { mtime_secs: 21, mtime_nanos: 30, byte_len: 40 }
+    let current = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    current.insert("a", project_thumbnail_test_cache_record("a", changed_stamp, "pdf", "png"))
+    assert project_thumbnail_cache_changed_projection(previous, current)
+    let current = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    current.insert("b", project_thumbnail_test_cache_record("b", stamp, "pdf", "png"))
+    assert project_thumbnail_cache_changed_projection(previous, current)
+    assert project_thumbnail_should_save_projection(true, false)
+    assert project_thumbnail_should_save_projection(false, true)
+    assert !project_thumbnail_should_save_projection(false, false)
+    assert project_thumbnail_png_write_projection(true, false, false, true)
+    assert project_thumbnail_png_write_projection(false, false, false, true)
+    assert project_thumbnail_png_write_projection(false, true, true, true)
+    assert project_thumbnail_png_write_projection(false, true, false, false)
+    assert !project_thumbnail_png_write_projection(false, true, false, true)
+    let split = project_thumbnail_load_cache_projection(true, true)
+    assert split.split_reused && !split.legacy_fallback && !split.migrated_from_legacy
+    let legacy = project_thumbnail_load_cache_projection(false, true)
+    assert !legacy.split_reused && legacy.legacy_fallback && legacy.migrated_from_legacy
+    let empty = project_thumbnail_load_cache_projection(false, false)
+    assert !empty.split_reused && empty.legacy_fallback && !empty.migrated_from_legacy
+}

@@ -221,3 +221,92 @@ priv fn project_thumbnail_scan_enqueue_projection(
         closed: remaining_after == 0,
     }
 }
+
+// Pure projection of native/src/project_thumbnails.rs cache records, change/save
+// decisions, and legacy fallback data. Caller-supplied IDs, records, and presence gates
+// keep cache/file/PNG decoding, hashing, filesystem I/O, window, painting, and App effects
+// out of this projection.
+priv fn project_thumbnail_cache_id_byte_valid(b: u8) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || b == 45 || b == 95
+}
+
+priv fn project_thumbnail_cache_id_valid(id: str) -> bool {
+    if id.is_empty() { return false }
+    let index: u64 = 0
+    while index < id.len() {
+        if !project_thumbnail_cache_id_byte_valid(id.byte(index)) { return false }
+        index += 1
+    }
+    return true
+}
+
+@derive(std.Eq)
+priv struct ProjectThumbnailCacheRecord {
+    id: str,
+    digest: [u8; 32],
+    png_digest: [u8; 32],
+    stamp: ProjectThumbnailStamp,
+}
+
+priv fn project_thumbnail_cache_changed_projection(
+    previous: std.Map<str, ProjectThumbnailCacheRecord>,
+    current: std.Map<str, ProjectThumbnailCacheRecord>
+) -> bool {
+    if previous.len() != current.len() { return true }
+    let keys = current.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let current_found = current.lookup_str(id)
+        let previous_found = previous.lookup_str(id)
+        if current_found is .Some(value) {
+            if previous_found is .None { return true }
+            if previous_found is .Some(old) && old != value { return true }
+        }
+        index += 1
+    }
+    return false
+}
+
+priv fn project_thumbnail_should_save_projection(
+    migrated_from_legacy: bool,
+    changed: bool
+) -> bool {
+    return migrated_from_legacy || changed
+}
+
+priv fn project_thumbnail_png_write_projection(
+    rewrite_pngs: bool,
+    previous_present: bool,
+    digest_changed: bool,
+    path_present: bool
+) -> bool {
+    let changed = !previous_present || digest_changed
+    return rewrite_pngs || changed || !path_present
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailLoadCacheProjection {
+    split_reused: bool,
+    legacy_fallback: bool,
+    migrated_from_legacy: bool,
+}
+
+priv fn project_thumbnail_load_cache_projection(
+    split_present: bool,
+    legacy_present: bool
+) -> ProjectThumbnailLoadCacheProjection {
+    if split_present {
+        return ProjectThumbnailLoadCacheProjection {
+            split_reused: true,
+            legacy_fallback: false,
+            migrated_from_legacy: false,
+        }
+    }
+    return ProjectThumbnailLoadCacheProjection {
+        split_reused: false,
+        legacy_fallback: true,
+        migrated_from_legacy: legacy_present,
+    }
+}
