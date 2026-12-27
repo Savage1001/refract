@@ -526,3 +526,207 @@ priv fn project_thumbnail_finish_scan_projection(
         persisted: persisted,
     }
 }
+
+// Filesystem persistence uses disk records with JSON arrays for the two 32-byte
+// digests. Image decoding remains a caller-supplied gate; no GPUI image is implied.
+@derive(std.Json, std.Eq)
+priv struct ProjectThumbnailCacheRecordDisk {
+    id: str,
+    digest: Vec<u8>,
+    mtime_secs: i64 = 0,
+    mtime_nanos: u32 = 0,
+    byte_len: u64 = 0,
+    png_digest: Vec<u8> = [],
+}
+
+@derive(std.Eq)
+priv struct ProjectThumbnailCacheEntry {
+    record: ProjectThumbnailCacheRecordDisk,
+    png: Vec<u8>,
+}
+
+priv fn project_thumbnail_bytes_to_vec(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let index: u64 = 0
+    while index < data.len() {
+        out.push(data[index])
+        index += 1
+    }
+    out
+}
+
+priv fn project_thumbnail_index_path(cache_dir: str) -> str {
+    return std.path.join(cache_dir, "index.json")
+}
+
+priv fn project_thumbnail_png_path(cache_dir: str, id: str) -> Option<str> {
+    if !project_thumbnail_cache_id_valid(id) { return .None }
+    return .Some(std.path.join(cache_dir, std.text.concat(id, ".png")))
+}
+
+priv fn project_thumbnail_digest_matches(expected: Vec<u8>, actual: [u8; 32]) -> bool {
+    if expected.len() == 0 {
+        for byte in actual {
+            if byte != 0 { return false }
+        }
+        return true
+    }
+    if expected.len() != 32 { return false }
+    let index: u64 = 0
+    while index < actual.len() {
+        if expected[index] != actual[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+priv fn project_thumbnail_decode_gate(
+    decode_gates: std.Map<str, bool>,
+    id: str
+) -> bool {
+    let found = decode_gates.lookup_str(id)
+    if found is .Some(value) { return value }
+    return false
+}
+
+// Pure filesystem projection of native/src/project_thumbnails.rs load_split_cache.
+// The index and each PNG are bounded reads; PNG digest and caller-supplied decode
+// gates accept records without implying image decoding, rasterization, or GPUI images.
+priv fn project_thumbnail_load_split_cache(
+    cache_dir: str,
+    decode_gates: std.Map<str, bool>
+) -> Option<std.Map<str, ProjectThumbnailCacheEntry>> needs { std.sys.Fs } {
+    let index = project_thumbnail_index_path(cache_dir)
+    let bytes = std.sys.Fs.read_regular_bounded(index, PROJECT_THUMBNAIL_CACHE_BYTES)?? std.bytes.Bytes.new()
+    let decoded: Option<Vec<ProjectThumbnailCacheRecordDisk>> = try {
+        .Some(std.json.decode_bytes<Vec<ProjectThumbnailCacheRecordDisk>>(bytes.view_of())?)
+    } catch { std.json.Bad { .. } => .None }
+    let .Some(records) = decoded else { return .None }
+    let entries = std.Map<str, ProjectThumbnailCacheEntry>.new()
+    let record_index: u64 = 0
+    for record in records {
+        if record_index >= PROJECT_THUMBNAIL_MAX_ENTRIES { break }
+        record_index += 1
+        let id = record.id.clone()
+        let .Some(png_path) = project_thumbnail_png_path(cache_dir, id) else { continue }
+        let png_bytes = std.sys.Fs.read_regular_bounded(png_path, PROJECT_THUMBNAIL_MAX_PNG_BYTES)?? std.bytes.Bytes.new()
+        if png_bytes.is_empty() { continue }
+        let actual = std.hash.blake3(png_bytes.view_of())
+        if !project_thumbnail_digest_matches(record.png_digest, actual) { continue }
+        if project_thumbnail_decode_gate(decode_gates, id) {
+            entries.insert(id.clone(), ProjectThumbnailCacheEntry {
+                record: record.clone(),
+                png: project_thumbnail_bytes_to_vec(png_bytes.view_of()),
+            })
+        }
+    }
+    return .Some(entries)
+}
+
+priv fn project_thumbnail_digest_vectors_equal(left: Vec<u8>, right: Vec<u8>) -> bool {
+    if left.len() != right.len() { return false }
+    let index: u64 = 0
+    while index < left.len() {
+        if left[index] != right[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+priv fn project_thumbnail_png_digest_changed(
+    previous: std.Map<str, ProjectThumbnailCacheRecordDisk>,
+    id: str,
+    current: Vec<u8>
+) -> bool {
+    let found = previous.lookup_str(id)
+    if found is .Some(old) {
+        return !project_thumbnail_digest_vectors_equal(old.png_digest, current)
+    }
+    return true
+}
+
+priv fn project_thumbnail_cache_save_order_disk(
+    projects: Vec<str>,
+    entries: std.Map<str, ProjectThumbnailCacheEntry>
+) -> Vec<str> {
+    let ordered: Vec<str> = []
+    for project in projects {
+        if ordered.len() >= PROJECT_THUMBNAIL_MAX_ENTRIES { break }
+        let found = entries.lookup_str(project)
+        if found is .Some(entry) {
+            if project_thumbnail_cache_id_valid(entry.record.id) {
+                ordered.push(project.clone())
+            }
+        }
+    }
+    ordered
+}
+
+priv fn project_thumbnail_remove_stale_pngs(
+    cache_dir: str,
+    current: std.Set<str>
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(cache_dir)?? []
+    for entry in entries {
+        if entry.kind != .File || !entry.name.ends_with(".png") { continue }
+        let os_path = std.path.OsPath.from_str(entry.name)
+        let stem = std.path.OsPath.file_stem(os_path)
+        if stem is .Some(bytes) {
+            let stem_text = std.path.OsPath.from_bytes(bytes).to_str_lossy()
+            if project_thumbnail_cache_id_valid(stem_text) && !current.contains_str(stem_text) {
+                let path = std.path.join(cache_dir, entry.name)
+                std.sys.Fs.remove(path)?? ()
+            }
+        }
+    }
+}
+
+priv fn project_thumbnail_remove_legacy(
+    legacy_path: str,
+    index: str
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if legacy_path == index { return }
+    if std.sys.Fs.exists(legacy_path)?? false {
+        std.sys.Fs.remove(legacy_path)?
+    }
+}
+
+// Pure filesystem projection of native/src/project_thumbnails.rs save_cache.
+// Caller-supplied entries and previous records drive the native ordering and rewrite
+// gates; actual index/PNG writes are atomic, while image decoding and GPUI effects
+// remain outside this projection.
+priv fn project_thumbnail_save_split_cache(
+    cache_dir: str,
+    legacy_path: str,
+    projects: Vec<str>,
+    entries: std.Map<str, ProjectThumbnailCacheEntry>,
+    previous: std.Map<str, ProjectThumbnailCacheRecordDisk>,
+    rewrite_pngs: bool
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(cache_dir)?) { std.sys.Fs.make_dir_all(cache_dir)? }
+    let ordered = project_thumbnail_cache_save_order_disk(projects, entries)
+    let current = std.Set<str>.new()
+    let records: Vec<ProjectThumbnailCacheRecordDisk> = []
+    for id in ordered {
+        let found = entries.lookup_str(id)
+        if found is .Some(entry) {
+            let record_id = entry.record.id.clone()
+            let .Some(png_path) = project_thumbnail_png_path(cache_dir, record_id) else { continue }
+            let changed = project_thumbnail_png_digest_changed(
+                previous, record_id, entry.record.png_digest
+            )
+            let path_present = std.sys.Fs.exists(png_path)?? false
+            if rewrite_pngs || changed || !path_present {
+                std.sys.Fs.write_atomic(png_path, entry.png)?
+            }
+            let _inserted = current.insert(record_id.clone())
+            records.push(entry.record.clone())
+        }
+    }
+    let index = project_thumbnail_index_path(cache_dir)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.json.encode<Vec<ProjectThumbnailCacheRecordDisk>>(records))
+    std.sys.Fs.write_atomic(index, bytes.view_of())?
+    project_thumbnail_remove_stale_pngs(cache_dir, current)
+    project_thumbnail_remove_legacy(legacy_path, index)?
+}
