@@ -896,3 +896,19 @@ priv fn version_snapshot_memo_eligibility_metadata_gate_projection(
     if !canonical_ok { return false }
     canonical_matches
 }
+
+// Pure data projection of native/src/versions.rs snapshot_hash_memo_insert.
+// Caller-supplied memo-lock state keeps memo locking/mutation, filesystem,
+// and App effects out. Insert represents lock-success selection as data only.
+@derive(Copy, std.Eq)
+priv enum VersionSnapshotHashMemoInsertLock {
+    Insert,
+    Skip,
+}
+
+priv fn version_snapshot_hash_memo_insert_lock_gate_projection(
+    memo_lock_ok: bool
+) -> VersionSnapshotHashMemoInsertLock {
+    if memo_lock_ok { return .Insert }
+    .Skip
+}

@@ -545,3 +545,8 @@ test "ports version snapshot memo-eligibility metadata/canonical data" {
     assert !version_snapshot_memo_eligibility_metadata_gate_projection(true, true, false, true, false, true, false)
     assert !version_snapshot_memo_eligibility_metadata_gate_projection(false, false, true, true, true, false, false)
 }
+
+test "ports version snapshot hash-memo insertion-lock data" {
+    assert version_snapshot_hash_memo_insert_lock_gate_projection(true) is .Insert
+    assert version_snapshot_hash_memo_insert_lock_gate_projection(false) is .Skip
+}
