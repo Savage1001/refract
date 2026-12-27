@@ -2133,3 +2133,54 @@ priv fn version_starter_entry_size_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs has_only_starter_history
+// bounded-read/source-comparison result. Caller-supplied read outcome, take
+// limit, source bytes, and starter keep entry.take/read_to_end, filesystem,
+// ZIP reading, source reading, and App effects out. Existing entry-size and
+// generic bounded-read/archive validation projections remain separate.
+// read_limit represents the caller-supplied take(size + 1) bound as data only;
+// source_matches/source_rejected represent source == starter.as_bytes() as data
+// only; false_returned/true_returned represent Ok(false)/Ok(true) as data only;
+// error_propagated represents read_to_end(...)? as data only. No filesystem,
+// ZIP reading, source reading, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionStarterSourceProjection {
+    read_succeeded: bool,
+    read_failed: bool,
+    read_limit: u64,
+    source_compared: bool,
+    source_matches: bool,
+    source_rejected: bool,
+    false_returned: bool,
+    true_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn version_starter_source_projection(
+    read_ok: bool,
+    read_limit: u64,
+    source: Vec<u8>,
+    starter: str
+) -> VersionStarterSourceProjection {
+    let read_succeeded = read_ok
+    let read_failed = !read_ok
+    let source_compared = read_succeeded
+    let starter_bytes = std.bytes.of_str(starter)
+    let source_matches = source_compared && source == starter_bytes
+    let source_rejected = source_compared && !source_matches
+    let false_returned = source_rejected
+    let true_returned = source_matches
+    let error_propagated = read_failed
+    return VersionStarterSourceProjection {
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        read_limit: read_limit,
+        source_compared: source_compared,
+        source_matches: source_matches,
+        source_rejected: source_rejected,
+        false_returned: false_returned,
+        true_returned: true_returned,
+        error_propagated: error_propagated,
+    }
+}

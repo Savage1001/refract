@@ -1169,3 +1169,24 @@ test "ports version starter-entry-size data projection" {
     assert zero_matched.size_checked && zero_matched.size_valid && !zero_matched.size_rejected
     assert !zero_matched.false_returned && zero_matched.continue_reached && !zero_matched.error_propagated
 }
+
+test "ports version starter-source data projection" {
+    let read_error = version_starter_source_projection(false, 8, std.bytes.of_str("starter"), "starter")
+    assert read_error.read_failed && read_error.error_propagated && read_error.read_limit == 8
+    assert !read_error.read_succeeded && !read_error.source_compared
+    assert !read_error.source_matches && !read_error.source_rejected
+    assert !read_error.false_returned && !read_error.true_returned
+    let mismatch = version_starter_source_projection(true, 8, std.bytes.of_str("start"), "starter")
+    assert mismatch.read_succeeded && mismatch.source_compared && !mismatch.source_matches && mismatch.source_rejected
+    assert mismatch.false_returned && !mismatch.true_returned && !mismatch.error_propagated && mismatch.read_limit == 8
+    let matched = version_starter_source_projection(true, 8, std.bytes.of_str("starter"), "starter")
+    assert matched.read_succeeded && matched.source_compared && matched.source_matches && !matched.source_rejected
+    assert !matched.false_returned && matched.true_returned && !matched.error_propagated && matched.read_limit == 8
+    let empty_matched = version_starter_source_projection(true, 1, std.bytes.of_str(""), "")
+    assert empty_matched.source_compared && empty_matched.source_matches && !empty_matched.source_rejected
+    assert !empty_matched.false_returned && empty_matched.true_returned && !empty_matched.error_propagated
+    assert empty_matched.read_limit == 1
+    let same_length_mismatch = version_starter_source_projection(true, 8, std.bytes.of_str("startes"), "starter")
+    assert same_length_mismatch.source_compared && !same_length_mismatch.source_matches && same_length_mismatch.source_rejected
+    assert same_length_mismatch.false_returned && !same_length_mismatch.true_returned && !same_length_mismatch.error_propagated
+}
