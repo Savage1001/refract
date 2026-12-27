@@ -560,6 +560,33 @@ test "ports version write_snapshot_archive copy-and-hash error/fingerprint-misma
     assert !copy_error_ignored_mismatch.project_changed_returned
 }
 
+test "ports version write_snapshot_archive tree/fingerprints zip-iteration data projection" {
+    let ready = version_snapshot_archive_zip_iteration_projection(true, true, true)
+    assert ready.pair_returned && !ready.tree_exhausted && !ready.fingerprints_exhausted
+    assert !ready.loop_exhausted && ready.iteration_attempted && ready.iteration_succeeded
+    assert ready.per_file_completed
+    let iteration_failed = version_snapshot_archive_zip_iteration_projection(true, true, false)
+    assert iteration_failed.pair_returned && !iteration_failed.tree_exhausted
+    assert !iteration_failed.fingerprints_exhausted && !iteration_failed.loop_exhausted
+    assert iteration_failed.iteration_attempted && !iteration_failed.iteration_succeeded
+    assert !iteration_failed.per_file_completed
+    let tree_exhausted = version_snapshot_archive_zip_iteration_projection(false, true, true)
+    assert !tree_exhausted.pair_returned && tree_exhausted.tree_exhausted
+    assert !tree_exhausted.fingerprints_exhausted && tree_exhausted.loop_exhausted
+    assert !tree_exhausted.iteration_attempted && !tree_exhausted.iteration_succeeded
+    assert !tree_exhausted.per_file_completed
+    let fingerprints_exhausted = version_snapshot_archive_zip_iteration_projection(true, false, true)
+    assert !fingerprints_exhausted.pair_returned && !fingerprints_exhausted.tree_exhausted
+    assert fingerprints_exhausted.fingerprints_exhausted && fingerprints_exhausted.loop_exhausted
+    assert !fingerprints_exhausted.iteration_attempted && !fingerprints_exhausted.iteration_succeeded
+    assert !fingerprints_exhausted.per_file_completed
+    let both_exhausted = version_snapshot_archive_zip_iteration_projection(false, false, true)
+    assert !both_exhausted.pair_returned && both_exhausted.tree_exhausted
+    assert both_exhausted.fingerprints_exhausted && both_exhausted.loop_exhausted
+    assert !both_exhausted.iteration_attempted && !both_exhausted.iteration_succeeded
+    assert !both_exhausted.per_file_completed
+}
+
 test "ports version snapshot large-file option gate data" {
     assert !version_snapshot_large_file_gate_projection(3)
     assert !version_snapshot_large_file_gate_projection(4_294_967_294)

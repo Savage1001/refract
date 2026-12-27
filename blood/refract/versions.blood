@@ -1059,6 +1059,56 @@ priv fn version_snapshot_archive_copy_hash_error_projection(
 }
 
 // Pure data projection of native/src/versions.rs write_snapshot_archive
+// tree/fingerprints zip iteration. Caller-supplied tree/fingerprint/iteration
+// outcomes are data only and do not gate the infallible iterator/result data;
+// they keep iterator construction, ZIP writing, filesystem, and App effects out.
+// pair_returned represents tree.files.iter().zip(fingerprints).next() yielding
+// a pair as data only once both iterators remain; tree_exhausted/
+// fingerprints_exhausted and loop_exhausted represent zip short-circuit on either
+// exhausted iterator as data only; iteration_attempted/iteration_succeeded/
+// per_file_completed represent per-file work completion as data only. Existing
+// per-file start/open, copy/hash, Pass 2 fingerprint, finish, and archive-tempfile
+// projections remain separate; no iterator construction, ZIP writing, filesystem,
+// or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotArchiveZipIterationProjection {
+    tree_remaining: bool,
+    fingerprints_remaining: bool,
+    pair_returned: bool,
+    tree_exhausted: bool,
+    fingerprints_exhausted: bool,
+    loop_exhausted: bool,
+    iteration_attempted: bool,
+    iteration_succeeded: bool,
+    per_file_completed: bool,
+}
+
+priv fn version_snapshot_archive_zip_iteration_projection(
+    tree_remaining: bool,
+    fingerprints_remaining: bool,
+    iteration_ok: bool
+) -> VersionSnapshotArchiveZipIterationProjection {
+    let pair_returned = tree_remaining && fingerprints_remaining
+    let tree_exhausted = !tree_remaining
+    let fingerprints_exhausted = !fingerprints_remaining
+    let loop_exhausted = tree_exhausted || fingerprints_exhausted
+    let iteration_attempted = pair_returned
+    let iteration_succeeded = iteration_attempted && iteration_ok
+    let per_file_completed = iteration_succeeded
+    return VersionSnapshotArchiveZipIterationProjection {
+        tree_remaining: tree_remaining,
+        fingerprints_remaining: fingerprints_remaining,
+        pair_returned: pair_returned,
+        tree_exhausted: tree_exhausted,
+        fingerprints_exhausted: fingerprints_exhausted,
+        loop_exhausted: loop_exhausted,
+        iteration_attempted: iteration_attempted,
+        iteration_succeeded: iteration_succeeded,
+        per_file_completed: per_file_completed,
+    }
+}
+
+// Pure data projection of native/src/versions.rs write_snapshot_archive
 // large_file(expected.0 >= u64::from(u32::MAX)). Caller-supplied expected size
 // keeps ZIP options, filesystem, and App effects out.
 priv fn version_snapshot_large_file_gate_projection(expected_size: u64) -> bool {
