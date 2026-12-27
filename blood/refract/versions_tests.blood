@@ -1307,3 +1307,18 @@ test "ports version alignment-walk data projection" {
     assert !zero_lengths.left_in_bounds && !zero_lengths.in_bounds && !zero_lengths.advance_i && !zero_lengths.advance_j
     assert zero_lengths.next_i == 0 && zero_lengths.next_j == 0
 }
+
+test "ports version list success-value data projection" {
+    let two = version_list_success_value_projection(2, true)
+    assert two.decoded_records == 2 && two.sort_called && two.sort_completed
+    assert two.value_returned && two.returned_records == 2 && !two.empty_success_returned
+    let empty = version_list_success_value_projection(0, true)
+    assert empty.sort_called && empty.sort_completed && empty.value_returned
+    assert empty.returned_records == 0 && empty.empty_success_returned
+    let one = version_list_success_value_projection(1, true)
+    assert one.value_returned && one.returned_records == 1 && !one.empty_success_returned
+    let not_returned = version_list_success_value_projection(3, false)
+    assert not_returned.sort_called && !not_returned.sort_completed
+    assert !not_returned.value_returned && not_returned.returned_records == 0
+    assert !not_returned.empty_success_returned
+}

@@ -2428,3 +2428,42 @@ priv fn version_alignment_walk_projection(
         next_j: next_j,
     }
 }
+
+// Pure data projection of native/src/versions.rs list_project_versions
+// success value. This starts after the existing directory/entry error gates:
+// caller-supplied decoded_count and sort_completed keep version_folder,
+// fs::read_dir, file_name/to_str/strip_suffix/is_project_id, read_manifest,
+// filesystem, JSON decoding, vector mutation, compare_versions, and App effects
+// out. sort_called represents versions.sort_by(...) as data only;
+// value_returned/returned_records/empty_success_returned represent Ok(versions)
+// and its length/emptiness as data only. Existing compare_versions and
+// list_project_versions implementations remain separate; no filesystem,
+// directory enumeration, JSON decoding, vector sorting/mutation, comparator,
+// or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionListSuccessProjection {
+    decoded_records: u64,
+    sort_called: bool,
+    sort_completed: bool,
+    value_returned: bool,
+    returned_records: u64,
+    empty_success_returned: bool,
+}
+
+priv fn version_list_success_value_projection(
+    decoded_count: u64,
+    sort_completed: bool
+) -> VersionListSuccessProjection {
+    let sort_called = true
+    let value_returned = sort_called && sort_completed
+    let returned_records = if value_returned { decoded_count } else { 0 }
+    let empty_success_returned = value_returned && decoded_count == 0
+    return VersionListSuccessProjection {
+        decoded_records: decoded_count,
+        sort_called: sort_called,
+        sort_completed: sort_completed,
+        value_returned: value_returned,
+        returned_records: returned_records,
+        empty_success_returned: empty_success_returned,
+    }
+}
