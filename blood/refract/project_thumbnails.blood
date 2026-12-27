@@ -708,6 +708,40 @@ priv fn project_thumbnail_finish_update_projection(
     }
 }
 
+// Pure projection of native ProjectThumbnails::release_replaced draining.
+// Caller-supplied drop-error gates are observed without implying window.drop_image,
+// GPUI, painting, or App effects; every released id is drained even on error.
+@derive(std.Eq)
+priv struct ProjectThumbnailReleaseDrainProjection {
+    drained: Vec<str>,
+    remaining: Vec<str>,
+    drop_attempted: u64,
+    drop_failed: u64,
+}
+
+priv fn project_thumbnail_release_drain_projection(
+    released: Vec<str>,
+    drop_errors: std.Map<str, bool>
+) -> ProjectThumbnailReleaseDrainProjection {
+    let drop_attempted: u64 = released.len()
+    let drop_failed: u64 = 0
+    let index: u64 = 0
+    while index < released.len() {
+        let id = released[index].clone()
+        let found = drop_errors.lookup_str(id)
+        if found is .Some(error) {
+            if error { drop_failed += 1 }
+        }
+        index += 1
+    }
+    return ProjectThumbnailReleaseDrainProjection {
+        drained: released.clone(),
+        remaining: [],
+        drop_attempted: drop_attempted,
+        drop_failed: drop_failed,
+    }
+}
+
 // Filesystem persistence uses disk records with JSON arrays for the two 32-byte
 // digests. Image decoding remains a caller-supplied gate; no GPUI image is implied.
 @derive(std.Json, std.Eq)

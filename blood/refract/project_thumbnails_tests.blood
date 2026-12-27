@@ -358,6 +358,23 @@ test "ports project thumbnail finish-scan update and current-scan gates" {
     assert failed.update_attempted && !failed.finish_applied && !failed.clear_scan
 }
 
+test "ports project thumbnail finish-scan released-image draining projections" {
+    let errors = std.Map<str, bool>.new()
+    errors.insert("old", true)
+    let drained = project_thumbnail_release_drain_projection(["old", "a"], errors)
+    assert drained.drained.len() == 2 && drained.drained[0] == "old" && drained.drained[1] == "a"
+        && drained.remaining.is_empty() && drained.drop_attempted == 2 && drained.drop_failed == 1
+    let no_errors = std.Map<str, bool>.new()
+    no_errors.insert("old", false)
+    let clean = project_thumbnail_release_drain_projection(["old"], no_errors)
+    assert clean.drained.len() == 1 && clean.remaining.is_empty()
+        && clean.drop_attempted == 1 && clean.drop_failed == 0
+    let empty_errors = std.Map<str, bool>.new()
+    let empty = project_thumbnail_release_drain_projection([], empty_errors)
+    assert empty.drained.is_empty() && empty.remaining.is_empty()
+        && empty.drop_attempted == 0 && empty.drop_failed == 0
+}
+
 priv fn project_thumbnail_test_disk_record(
     id: str,
     stamp: ProjectThumbnailStamp,
