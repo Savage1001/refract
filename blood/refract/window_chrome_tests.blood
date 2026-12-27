@@ -36,3 +36,22 @@ test "window chrome caption-button data matches native" {
     assert close.area is .Close && close.spacing == 1.0
         && close.width == 46.0 && close.padding == 0.5 && close.symbol_size == 10.0
 }
+
+test "window chrome caption id/label and invoke commands match native" {
+    let minimize = window_chrome_caption_command_projection(.Minimize, true)
+    assert minimize.id == "window-minimize" && minimize.label == "Minimize"
+        && minimize.message == 274 && minimize.command == 61472
+        && minimize.post_gate && !minimize.close_gate
+    let maximize = window_chrome_caption_command_projection(.Maximize, true)
+    assert maximize.id == "window-maximize" && maximize.label == "Maximize"
+        && maximize.message == 274 && maximize.command == 61488 && maximize.post_gate
+    let restore = window_chrome_caption_command_projection(.Restore, true)
+    assert restore.id == "window-restore" && restore.label == "Restore"
+        && restore.message == 274 && restore.command == 61728 && restore.post_gate
+    let close = window_chrome_caption_command_projection(.Close, true)
+    assert close.id == "window-close" && close.label == "Close"
+        && close.message == 16 && close.command == 0 && close.post_gate && close.close_gate
+    let absent = window_chrome_caption_command_projection(.Minimize, false)
+    assert !absent.post_gate && !absent.close_gate
+        && absent.message == 0 && absent.command == 0
+}

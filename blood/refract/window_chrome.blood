@@ -94,3 +94,51 @@ priv fn window_chrome_caption_projection(
         symbol_size: WINDOW_CHROME_SYMBOL_SIZE,
     }
 }
+
+// Pure projection of native/src/window_chrome.rs caption id/label and invoke data.
+// Caller-supplied button kind and HWND presence keep PostMessageW, GPUI, native-window,
+// painting, and App effects out. Windows constants match the native windows-sys values.
+priv const WINDOW_CHROME_WM_SYSCOMMAND: u32 = 274
+priv const WINDOW_CHROME_WM_CLOSE: u32 = 16
+priv const WINDOW_CHROME_SC_MINIMIZE: u32 = 61472
+priv const WINDOW_CHROME_SC_MAXIMIZE: u32 = 61488
+priv const WINDOW_CHROME_SC_RESTORE: u32 = 61728
+
+@derive(std.Eq)
+priv struct WindowChromeCaptionCommandProjection {
+    id: str,
+    label: str,
+    message: u32,
+    command: u32,
+    post_gate: bool,
+    close_gate: bool,
+}
+
+priv fn window_chrome_caption_command_projection(
+    button: WindowChromeCaptionButton,
+    hwnd_present: bool
+) -> WindowChromeCaptionCommandProjection {
+    let id: str = if button is .Minimize { "window-minimize" }
+        else if button is .Maximize { "window-maximize" }
+        else if button is .Restore { "window-restore" } else { "window-close" }
+    let label: str = if button is .Minimize { "Minimize" }
+        else if button is .Maximize { "Maximize" }
+        else if button is .Restore { "Restore" } else { "Close" }
+    let post_gate = hwnd_present
+    let close_button = button is .Close
+    let message: u32 = if !post_gate { 0 }
+        else if close_button { WINDOW_CHROME_WM_CLOSE } else { WINDOW_CHROME_WM_SYSCOMMAND }
+    let command: u32 = if !post_gate { 0 }
+        else if button is .Minimize { WINDOW_CHROME_SC_MINIMIZE }
+        else if button is .Maximize { WINDOW_CHROME_SC_MAXIMIZE }
+        else if button is .Restore { WINDOW_CHROME_SC_RESTORE } else { 0 }
+    let close_gate = post_gate && close_button
+    return WindowChromeCaptionCommandProjection {
+        id: id,
+        label: label,
+        message: message,
+        command: command,
+        post_gate: post_gate,
+        close_gate: close_gate,
+    }
+}
