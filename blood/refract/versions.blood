@@ -3389,3 +3389,82 @@ priv fn version_archive_entry_projection(
         error_returned: error_returned,
     }
 }
+
+// Pure data projection of native/src/versions.rs verify_version_archive
+// layout-selection/serialization/v2-digest error gates. Caller-supplied
+// directories/root-file presence, layout-serialization, v2-digest, and v2-match
+// outcomes keep serde_json::to_vec/json!, matches_v2_digest, version_file,
+// digest updates, legacy file reading, hashing, filesystem, ZIP reading, and App
+// effects out. Existing entry/missing-check gates, generic snapshot layout
+// serialization, and digest file-reading/hashing projections remain separate.
+// incomplete_layout_error represents the direct Err branch for exactly one
+// present layout element; layout_serialization_failed/v2_digest_failed and
+// error_propagated represent map_err/? outcomes; v2_returned represents the
+// early Ok return for a true v2 match; legacy_fallback/legacy_layout_free and
+// digest_reading_attempted represent continuation as data only, not hashing or
+// file reading. No filesystem, JSON serialization, ZIP reading, version_file,
+// hashing, error construction, or App effect is performed.
+@derive(Copy)
+priv struct VersionArchiveLayoutProjection {
+    layout_selection_checked: bool,
+    layout_complete: bool,
+    incomplete_layout_error: bool,
+    layout_serialization_attempted: bool,
+    layout_serialization_succeeded: bool,
+    layout_serialization_failed: bool,
+    v2_digest_attempted: bool,
+    v2_digest_succeeded: bool,
+    v2_digest_failed: bool,
+    v2_match: bool,
+    v2_returned: bool,
+    legacy_fallback: bool,
+    legacy_layout_free: bool,
+    digest_reading_attempted: bool,
+    error_propagated: bool,
+    error_returned: bool,
+}
+
+priv fn version_archive_layout_projection(
+    directories_present: bool,
+    root_file_present: bool,
+    layout_serialization_ok: bool,
+    v2_digest_ok: bool,
+    v2_match_value: bool
+) -> VersionArchiveLayoutProjection {
+    let layout_selection_checked = true
+    let both_present = directories_present && root_file_present
+    let neither_present = !directories_present && !root_file_present
+    let layout_complete = both_present || neither_present
+    let incomplete_layout_error = layout_selection_checked && !layout_complete
+    let layout_serialization_attempted = both_present
+    let layout_serialization_succeeded = layout_serialization_attempted && layout_serialization_ok
+    let layout_serialization_failed = layout_serialization_attempted && !layout_serialization_ok
+    let v2_digest_attempted = layout_serialization_succeeded
+    let v2_digest_succeeded = v2_digest_attempted && v2_digest_ok
+    let v2_digest_failed = v2_digest_attempted && !v2_digest_ok
+    let v2_match = v2_digest_succeeded && v2_match_value
+    let v2_returned = v2_match
+    let legacy_fallback = layout_serialization_succeeded && v2_digest_succeeded && !v2_match
+    let legacy_layout_free = neither_present
+    let digest_reading_attempted = legacy_fallback || legacy_layout_free
+    let error_propagated = layout_serialization_failed || v2_digest_failed
+    let error_returned = incomplete_layout_error || error_propagated
+    return VersionArchiveLayoutProjection {
+        layout_selection_checked: layout_selection_checked,
+        layout_complete: layout_complete,
+        incomplete_layout_error: incomplete_layout_error,
+        layout_serialization_attempted: layout_serialization_attempted,
+        layout_serialization_succeeded: layout_serialization_succeeded,
+        layout_serialization_failed: layout_serialization_failed,
+        v2_digest_attempted: v2_digest_attempted,
+        v2_digest_succeeded: v2_digest_succeeded,
+        v2_digest_failed: v2_digest_failed,
+        v2_match: v2_match,
+        v2_returned: v2_returned,
+        legacy_fallback: legacy_fallback,
+        legacy_layout_free: legacy_layout_free,
+        digest_reading_attempted: digest_reading_attempted,
+        error_propagated: error_propagated,
+        error_returned: error_returned,
+    }
+}

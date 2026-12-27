@@ -1765,3 +1765,68 @@ test "ports version archive-entry error-gate data projection" {
     assert digest_nonempty.entries_ready && !digest_nonempty.empty_digest_returned
     assert !digest_nonempty.error_propagated && !digest_nonempty.error_returned
 }
+
+test "ports version archive-layout error-gate data projection" {
+    let ready = version_archive_layout_projection(true, true, true, true, true)
+    assert ready.layout_selection_checked && ready.layout_complete && !ready.incomplete_layout_error
+    assert ready.layout_serialization_attempted && ready.layout_serialization_succeeded && !ready.layout_serialization_failed
+    assert ready.v2_digest_attempted && ready.v2_digest_succeeded && !ready.v2_digest_failed
+    assert ready.v2_match && ready.v2_returned
+    assert !ready.legacy_fallback && !ready.legacy_layout_free && !ready.digest_reading_attempted
+    assert !ready.error_propagated && !ready.error_returned
+    let v2_fallback = version_archive_layout_projection(true, true, true, true, false)
+    assert v2_fallback.layout_complete && v2_fallback.layout_serialization_succeeded
+    assert v2_fallback.v2_digest_attempted && v2_fallback.v2_digest_succeeded
+    assert !v2_fallback.v2_match && !v2_fallback.v2_returned
+    assert v2_fallback.legacy_fallback && !v2_fallback.legacy_layout_free && v2_fallback.digest_reading_attempted
+    assert !v2_fallback.error_propagated && !v2_fallback.error_returned
+    let serialization_error = version_archive_layout_projection(true, true, false, true, true)
+    assert serialization_error.layout_complete && !serialization_error.incomplete_layout_error
+    assert serialization_error.layout_serialization_attempted && !serialization_error.layout_serialization_succeeded
+    assert serialization_error.layout_serialization_failed
+    assert !serialization_error.v2_digest_attempted && !serialization_error.v2_digest_succeeded
+    assert !serialization_error.v2_match && !serialization_error.v2_returned
+    assert !serialization_error.legacy_fallback && !serialization_error.digest_reading_attempted
+    assert serialization_error.error_propagated && serialization_error.error_returned
+    let serialization_error_ignored = version_archive_layout_projection(true, true, false, false, false)
+    assert serialization_error_ignored.layout_serialization_failed && !serialization_error_ignored.v2_digest_attempted
+    assert !serialization_error_ignored.legacy_fallback && !serialization_error_ignored.digest_reading_attempted
+    assert serialization_error_ignored.error_propagated && serialization_error_ignored.error_returned
+    let v2_digest_error = version_archive_layout_projection(true, true, true, false, false)
+    assert v2_digest_error.layout_serialization_succeeded
+    assert v2_digest_error.v2_digest_attempted && !v2_digest_error.v2_digest_succeeded && v2_digest_error.v2_digest_failed
+    assert !v2_digest_error.v2_match && !v2_digest_error.v2_returned
+    assert !v2_digest_error.legacy_fallback && !v2_digest_error.digest_reading_attempted
+    assert v2_digest_error.error_propagated && v2_digest_error.error_returned
+    let v2_digest_error_ignored_match = version_archive_layout_projection(true, true, true, false, true)
+    assert v2_digest_error_ignored_match.v2_digest_failed && !v2_digest_error_ignored_match.v2_match
+    assert !v2_digest_error_ignored_match.v2_returned && !v2_digest_error_ignored_match.legacy_fallback
+    assert !v2_digest_error_ignored_match.digest_reading_attempted
+    assert v2_digest_error_ignored_match.error_propagated && v2_digest_error_ignored_match.error_returned
+    let incomplete_directories = version_archive_layout_projection(true, false, true, true, true)
+    assert !incomplete_directories.layout_complete && incomplete_directories.incomplete_layout_error
+    assert !incomplete_directories.layout_serialization_attempted && !incomplete_directories.v2_digest_attempted
+    assert !incomplete_directories.v2_returned && !incomplete_directories.legacy_fallback
+    assert !incomplete_directories.legacy_layout_free && !incomplete_directories.digest_reading_attempted
+    assert !incomplete_directories.error_propagated && incomplete_directories.error_returned
+    let incomplete_root = version_archive_layout_projection(false, true, true, true, true)
+    assert !incomplete_root.layout_complete && incomplete_root.incomplete_layout_error
+    assert !incomplete_root.layout_serialization_attempted && !incomplete_root.v2_digest_attempted
+    assert !incomplete_root.legacy_layout_free && !incomplete_root.digest_reading_attempted
+    assert !incomplete_root.error_propagated && incomplete_root.error_returned
+    let incomplete_ignored = version_archive_layout_projection(true, false, false, false, false)
+    assert incomplete_ignored.incomplete_layout_error && !incomplete_ignored.layout_serialization_attempted
+    assert !incomplete_ignored.v2_digest_attempted && !incomplete_ignored.digest_reading_attempted
+    assert !incomplete_ignored.error_propagated && incomplete_ignored.error_returned
+    let neither_present = version_archive_layout_projection(false, false, true, true, true)
+    assert neither_present.layout_complete && !neither_present.incomplete_layout_error
+    assert !neither_present.layout_serialization_attempted && !neither_present.v2_digest_attempted
+    assert !neither_present.v2_returned && !neither_present.legacy_fallback
+    assert neither_present.legacy_layout_free && neither_present.digest_reading_attempted
+    assert !neither_present.error_propagated && !neither_present.error_returned
+    let neither_present_ignored = version_archive_layout_projection(false, false, false, false, false)
+    assert neither_present_ignored.layout_complete && !neither_present_ignored.incomplete_layout_error
+    assert !neither_present_ignored.layout_serialization_attempted && !neither_present_ignored.v2_digest_attempted
+    assert neither_present_ignored.legacy_layout_free && neither_present_ignored.digest_reading_attempted
+    assert !neither_present_ignored.error_propagated && !neither_present_ignored.error_returned
+}
