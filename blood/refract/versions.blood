@@ -2699,3 +2699,44 @@ priv fn version_compare_lines_source_projection(
         now_present: now_present,
     }
 }
+
+// Pure data projection of native/src/versions.rs open_restore_target result.
+// Caller-supplied source_path/not_found/open_local_file outcomes keep
+// source_path, open_local_file, filesystem, path, reader, Option/File
+// construction, and App effects out. some_returned/none_returned represent
+// Ok(Some(file))/Ok(None) as data only; path_error/open_error/error_propagated
+// represent the native match and ?/map outcomes as data only. Existing generic
+// local-file open gates, read_anchor_text, and compare_lines projections remain
+// separate; no filesystem, path, reader, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreTargetProjection {
+    source_path_succeeded: bool,
+    open_attempted: bool,
+    some_returned: bool,
+    none_returned: bool,
+    path_error: bool,
+    open_error: bool,
+    error_propagated: bool,
+}
+
+priv fn version_open_restore_target_projection(
+    source_path_ok: bool,
+    not_found: bool,
+    open_ok: bool
+) -> VersionRestoreTargetProjection {
+    let open_attempted = source_path_ok
+    let some_returned = open_attempted && open_ok
+    let none_returned = !source_path_ok && not_found
+    let path_error = !source_path_ok && !not_found
+    let open_error = open_attempted && !open_ok
+    let error_propagated = path_error || open_error
+    return VersionRestoreTargetProjection {
+        source_path_succeeded: source_path_ok,
+        open_attempted: open_attempted,
+        some_returned: some_returned,
+        none_returned: none_returned,
+        path_error: path_error,
+        open_error: open_error,
+        error_propagated: error_propagated,
+    }
+}

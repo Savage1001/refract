@@ -1407,3 +1407,20 @@ test "ports version compare-lines source-selection data projection" {
     assert unlisted.ordinary_branch && !unlisted.previous_file_attempted && !unlisted.previous_file_text
     assert unlisted.now_file_attempted && unlisted.now_file_text && !unlisted.previous_present && unlisted.now_present
 }
+
+test "ports version open-restore-target result data projection" {
+    let opened = version_open_restore_target_projection(true, false, true)
+    assert opened.source_path_succeeded && opened.open_attempted && opened.some_returned
+    assert !opened.none_returned && !opened.error_propagated
+    let not_found = version_open_restore_target_projection(false, true, false)
+    assert !not_found.source_path_succeeded && !not_found.open_attempted
+    assert not_found.none_returned && !not_found.some_returned && !not_found.error_propagated
+    let not_found_ignored_open = version_open_restore_target_projection(false, true, true)
+    assert not_found_ignored_open.none_returned && !not_found_ignored_open.open_attempted && !not_found_ignored_open.error_propagated
+    let path_error = version_open_restore_target_projection(false, false, false)
+    assert !path_error.source_path_succeeded && !path_error.open_attempted
+    assert !path_error.some_returned && !path_error.none_returned && path_error.error_propagated
+    let open_error = version_open_restore_target_projection(true, false, false)
+    assert open_error.source_path_succeeded && open_error.open_attempted
+    assert !open_error.some_returned && !open_error.none_returned && open_error.error_propagated
+}
