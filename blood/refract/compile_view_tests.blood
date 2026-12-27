@@ -213,3 +213,13 @@ test "ports compile build scalar defaults data" {
     assert !defaults.show_error_log && !defaults.sync_error_present
     assert !defaults.pending_sync_reveal
 }
+
+test "ports compile start-queued-build gate data" {
+    assert compile_start_queued_build_gate(true, false, false, true, true, true) is .Blocked
+    assert compile_start_queued_build_gate(false, true, true, true, true, false) is .Blocked
+    assert compile_start_queued_build_gate(false, false, true, true, true, false) is .Start
+    assert compile_start_queued_build_gate(false, false, false, false, true, false) is .Blocked
+    assert compile_start_queued_build_gate(false, false, false, true, false, false) is .Blocked
+    assert compile_start_queued_build_gate(false, false, false, true, true, true) is .SavePending
+    assert compile_start_queued_build_gate(false, true, false, true, true, false) is .Start
+}

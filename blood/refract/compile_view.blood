@@ -348,3 +348,27 @@ priv fn compile_build_defaults_projection() -> CompileBuildDefaults {
         pending_sync_reveal: false,
     }
 }
+
+// Pure data projection of native/src/compile_view.rs Library::start_queued_build gates.
+// Caller-supplied busy/dialog/selection/queued/edits state keeps compiler launch,
+// outcome mutation, notify, window, GPUI, and App effects out.
+@derive(Copy, std.Eq)
+priv enum CompileBuildGate {
+    Blocked,
+    SavePending,
+    Start,
+}
+
+priv fn compile_start_queued_build_gate(
+    busy: bool,
+    active_tab: bool,
+    dialog_present: bool,
+    selection_present: bool,
+    queued: bool,
+    has_edits: bool
+) -> CompileBuildGate {
+    if busy || (active_tab && dialog_present) { return .Blocked }
+    if !selection_present || !queued { return .Blocked }
+    if has_edits { return .SavePending }
+    .Start
+}
