@@ -444,3 +444,26 @@ priv fn compile_build_finished_projection(
         generation: projected_generation,
     }
 }
+
+// Pure data projection of native/src/compile_view.rs Library::interrupt_build_for_write.
+// Caller-supplied build-task/selection/queued state keeps compiler execution, window,
+// GPUI, and App effects out; only cancellation/queued boolean data is represented.
+@derive(Copy, std.Eq)
+priv struct CompileBuildInterruptProjection {
+    cancel_requested: bool,
+    queue_set: bool,
+    queued: bool,
+}
+
+priv fn compile_interrupt_build_for_write_projection(
+    build_task_present: bool,
+    selection_present: bool,
+    queued: bool
+) -> CompileBuildInterruptProjection {
+    let queue_set: bool = build_task_present && selection_present
+    CompileBuildInterruptProjection {
+        cancel_requested: build_task_present,
+        queue_set: queue_set,
+        queued: if queue_set { true } else { queued },
+    }
+}

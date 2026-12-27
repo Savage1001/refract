@@ -277,3 +277,16 @@ test "ports compile build-finished selection gate data" {
     assert !wrapped.task_was_present && !wrapped.build_task_present
     assert wrapped.apply_outcome && wrapped.outcome_present && wrapped.generation == 0
 }
+
+test "ports compile interrupt-build-for-write state data" {
+    let interrupted = compile_interrupt_build_for_write_projection(true, true, false)
+    assert interrupted.cancel_requested && interrupted.queue_set && interrupted.queued
+    let already_queued = compile_interrupt_build_for_write_projection(true, true, true)
+    assert already_queued.cancel_requested && already_queued.queue_set && already_queued.queued
+    let no_task = compile_interrupt_build_for_write_projection(false, true, false)
+    assert !no_task.cancel_requested && !no_task.queue_set && !no_task.queued
+    let no_selection = compile_interrupt_build_for_write_projection(true, false, false)
+    assert no_selection.cancel_requested && !no_selection.queue_set && !no_selection.queued
+    let preserved = compile_interrupt_build_for_write_projection(false, false, true)
+    assert !preserved.cancel_requested && !preserved.queue_set && preserved.queued
+}
