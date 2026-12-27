@@ -263,3 +263,52 @@ priv fn project_list_metadata_decode_acceptance_projection(
         skipped: skipped,
     }
 }
+
+// Pure data projection of native/src/project_store.rs list_projects
+// per-entry directory gate. Caller-supplied entry/file-type/directory outcomes
+// keep entry, file_name/to_str/is_project_id, entry.file_type, filesystem, JSON
+// decoding, metadata reading, clock/derived, and App effects out. Existing
+// is_project_id and metadata acceptance projections remain separate; ID filtering,
+// later metadata reading, and sorting are not implied. skipped represents the
+// native non-directory continue branch as data only; metadata_read_attempted
+// represents the subsequent read_local_file attempt as data only;
+// error_propagated represents entry/file_type failures as data only; no
+// filesystem, JSON decoding, clock/derived, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectListEntryDirectoryProjection {
+    entry_succeeded: bool,
+    file_type_attempted: bool,
+    file_type_succeeded: bool,
+    directory_checked: bool,
+    is_directory: bool,
+    skipped: bool,
+    metadata_read_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn project_list_entry_directory_gate_projection(
+    entry_ok: bool,
+    file_type_ok: bool,
+    directory: bool
+) -> ProjectListEntryDirectoryProjection {
+    let entry_succeeded = entry_ok
+    let file_type_attempted = entry_succeeded
+    let file_type_succeeded = file_type_attempted && file_type_ok
+    let directory_checked = file_type_succeeded
+    let directory_gate = directory_checked && directory
+    let metadata_read_attempted = directory_gate
+    let skipped = directory_checked && !directory
+    let entry_failed = !entry_ok
+    let file_type_failed = file_type_attempted && !file_type_ok
+    let error_propagated = entry_failed || file_type_failed
+    return ProjectListEntryDirectoryProjection {
+        entry_succeeded: entry_succeeded,
+        file_type_attempted: file_type_attempted,
+        file_type_succeeded: file_type_succeeded,
+        directory_checked: directory_checked,
+        is_directory: directory_gate,
+        skipped: skipped,
+        metadata_read_attempted: metadata_read_attempted,
+        error_propagated: error_propagated,
+    }
+}

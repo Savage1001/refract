@@ -180,3 +180,25 @@ test "ports project list metadata decode/acceptance gate data" {
     assert tab_draft.id_matched && tab_draft.tab_draft_checked
     assert !tab_draft.accepted && !tab_draft.recorded && tab_draft.skipped
 }
+
+test "ports project list entry directory gate data" {
+    let all_succeeded = project_list_entry_directory_gate_projection(true, true, true)
+    assert all_succeeded.entry_succeeded && all_succeeded.file_type_attempted && all_succeeded.file_type_succeeded
+    assert all_succeeded.directory_checked && all_succeeded.is_directory && all_succeeded.metadata_read_attempted
+    assert !all_succeeded.skipped && !all_succeeded.error_propagated
+    let entry_failed = project_list_entry_directory_gate_projection(false, true, true)
+    assert !entry_failed.entry_succeeded && !entry_failed.file_type_attempted && !entry_failed.file_type_succeeded
+    assert !entry_failed.directory_checked && !entry_failed.is_directory && !entry_failed.metadata_read_attempted
+    assert !entry_failed.skipped && entry_failed.error_propagated
+    let file_type_failed = project_list_entry_directory_gate_projection(true, false, true)
+    assert file_type_failed.entry_succeeded && file_type_failed.file_type_attempted && !file_type_failed.file_type_succeeded
+    assert !file_type_failed.directory_checked && !file_type_failed.is_directory && !file_type_failed.metadata_read_attempted
+    assert !file_type_failed.skipped && file_type_failed.error_propagated
+    let file_type_failed_ignored_directory = project_list_entry_directory_gate_projection(true, false, false)
+    assert file_type_failed_ignored_directory.file_type_attempted && !file_type_failed_ignored_directory.file_type_succeeded
+    assert !file_type_failed_ignored_directory.directory_checked && !file_type_failed_ignored_directory.skipped
+    assert file_type_failed_ignored_directory.error_propagated
+    let not_directory = project_list_entry_directory_gate_projection(true, true, false)
+    assert not_directory.directory_checked && !not_directory.is_directory && !not_directory.metadata_read_attempted
+    assert not_directory.skipped && !not_directory.error_propagated
+}
