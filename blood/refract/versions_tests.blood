@@ -550,3 +550,17 @@ test "ports version snapshot hash-memo insertion-lock data" {
     assert version_snapshot_hash_memo_insert_lock_gate_projection(true) is .Insert
     assert version_snapshot_hash_memo_insert_lock_gate_projection(false) is .Skip
 }
+
+test "ports version snapshot memo file-open/stamp-acquisition data" {
+    let expected = FileStamp {
+        size: 3,
+        identity: (7, b"0123456789abcdef", 0),
+        times: [1, 1, 1],
+    }
+    let acquired = version_snapshot_memo_stamp_acquisition_projection(true, .Some(expected))
+    assert !acquired.open_error && acquired.stamp is .Some(expected)
+    let missing = version_snapshot_memo_stamp_acquisition_projection(true, .None)
+    assert !missing.open_error && missing.stamp is .None
+    let failed = version_snapshot_memo_stamp_acquisition_projection(false, .Some(expected))
+    assert failed.open_error && failed.stamp is .None
+}

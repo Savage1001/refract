@@ -912,3 +912,24 @@ priv fn version_snapshot_hash_memo_insert_lock_gate_projection(
     if memo_lock_ok { return .Insert }
     .Skip
 }
+
+// Pure data projection of native/src/versions.rs snapshot_fingerprint memo
+// file-open/stamp acquisition. Caller-supplied open/stamp state keeps file
+// opening, stamping, filesystem, and App effects out. open_error represents
+// the propagated open error as data only; stamp represents file_stamp(...).ok()
+// as data only.
+@derive(std.Eq)
+priv struct VersionSnapshotMemoStampProjection {
+    open_error: bool,
+    stamp: Option<FileStamp>,
+}
+
+priv fn version_snapshot_memo_stamp_acquisition_projection(
+    open_ok: bool,
+    stamp: Option<FileStamp>
+) -> VersionSnapshotMemoStampProjection {
+    if !open_ok {
+        return VersionSnapshotMemoStampProjection { open_error: true, stamp: .None }
+    }
+    VersionSnapshotMemoStampProjection { open_error: false, stamp: stamp }
+}
