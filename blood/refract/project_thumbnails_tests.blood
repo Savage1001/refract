@@ -177,3 +177,14 @@ test "ports project thumbnail cache save ordering data" {
     let capped = project_thumbnail_cache_save_order_projection(projects, entries, true)
     assert capped.len() == PROJECT_THUMBNAIL_MAX_ENTRIES
 }
+
+test "ports project thumbnail raster and decode limit data" {
+    assert PROJECT_THUMBNAIL_RASTER_LIMIT == 320
+    assert PROJECT_THUMBNAIL_CACHE_BYTES == 2_000_000
+    assert PROJECT_THUMBNAIL_MAX_PNG_BYTES == 4_000_000
+    let request = project_thumbnail_raster_request_projection()
+    assert request.width == 180.0 && request.height == 256.0
+        && request.pixel_budget == 80_000 && request.display_scale == 1.0
+    let limits = project_thumbnail_decode_limits_projection()
+    assert limits.max_width == 320 && limits.max_height == 320 && limits.max_alloc == 409_600
+}

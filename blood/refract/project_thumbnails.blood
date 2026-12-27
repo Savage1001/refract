@@ -351,3 +351,46 @@ priv fn project_thumbnail_cache_save_order_projection(
     }
     return ordered
 }
+
+// Pure projection of native/src/project_thumbnails.rs raster request and decode-limit
+// numeric data. Rasterization, decoding, cache I/O, window, painting, and App effects are
+// not implied.
+priv const PROJECT_THUMBNAIL_RASTER_LIMIT: u64 = 320
+priv const PROJECT_THUMBNAIL_CACHE_BYTES: u64 = 2_000_000
+priv const PROJECT_THUMBNAIL_MAX_PNG_BYTES: u64 = 4_000_000
+priv const PROJECT_THUMBNAIL_RASTER_WIDTH: f32 = 180.0
+priv const PROJECT_THUMBNAIL_RASTER_HEIGHT: f32 = 256.0
+priv const PROJECT_THUMBNAIL_RASTER_PIXEL_BUDGET: u64 = 80_000
+priv const PROJECT_THUMBNAIL_RASTER_DISPLAY_SCALE: f32 = 1.0
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailRasterRequestProjection {
+    width: f32,
+    height: f32,
+    pixel_budget: u64,
+    display_scale: f32,
+}
+
+priv fn project_thumbnail_raster_request_projection() -> ProjectThumbnailRasterRequestProjection {
+    return ProjectThumbnailRasterRequestProjection {
+        width: PROJECT_THUMBNAIL_RASTER_WIDTH,
+        height: PROJECT_THUMBNAIL_RASTER_HEIGHT,
+        pixel_budget: PROJECT_THUMBNAIL_RASTER_PIXEL_BUDGET,
+        display_scale: PROJECT_THUMBNAIL_RASTER_DISPLAY_SCALE,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailDecodeLimitsProjection {
+    max_width: u64,
+    max_height: u64,
+    max_alloc: u64,
+}
+
+priv fn project_thumbnail_decode_limits_projection() -> ProjectThumbnailDecodeLimitsProjection {
+    return ProjectThumbnailDecodeLimitsProjection {
+        max_width: PROJECT_THUMBNAIL_RASTER_LIMIT,
+        max_height: PROJECT_THUMBNAIL_RASTER_LIMIT,
+        max_alloc: PROJECT_THUMBNAIL_RASTER_LIMIT * PROJECT_THUMBNAIL_RASTER_LIMIT * 4,
+    }
+}
