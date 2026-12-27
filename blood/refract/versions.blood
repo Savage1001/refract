@@ -2365,3 +2365,66 @@ priv fn version_alignment_recurrence_projection(
         if down_len >= right_len { down_len } else { right_len }
     }
 }
+
+// Pure data projection of native/src/versions.rs align_lines forward-walk.
+// Caller-supplied indices/lengths/equality/neighbor-length outcomes keep the
+// loop, old_changed/new_changed mutation, recurrence, skipped-alignment,
+// ComparisonSide mapping, version_line_list_projection, comparison tasks,
+// filesystem, GPUI, and App effects out. left_in_bounds/right_in_bounds
+// represent the native && short-circuit as data only; matched/down_checked/
+// down_larger represent the if/else-if/else branches as data only;
+// mark_old_unchanged/mark_new_unchanged represent false assignments as data
+// only; advance_i/advance_j/next_i/next_j represent increments as data only.
+// No filesystem, comparison task, GPUI, loop, mutation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionAlignmentWalkProjection {
+    left_in_bounds: bool,
+    right_in_bounds: bool,
+    in_bounds: bool,
+    matched: bool,
+    down_checked: bool,
+    down_larger: bool,
+    advance_i: bool,
+    advance_j: bool,
+    mark_old_unchanged: bool,
+    mark_new_unchanged: bool,
+    next_i: u64,
+    next_j: u64,
+}
+
+priv fn version_alignment_walk_projection(
+    i: u64,
+    j: u64,
+    left_len: u64,
+    right_len: u64,
+    lines_equal: bool,
+    down_length: u64,
+    diagonal_length: u64
+) -> VersionAlignmentWalkProjection {
+    let left_in_bounds = i < left_len
+    let right_in_bounds = left_in_bounds && j < right_len
+    let in_bounds = right_in_bounds
+    let matched = in_bounds && lines_equal
+    let down_checked = in_bounds && !lines_equal
+    let down_larger = down_checked && down_length >= diagonal_length
+    let advance_i = matched || down_larger
+    let advance_j = matched || (down_checked && !down_larger)
+    let mark_old_unchanged = matched
+    let mark_new_unchanged = matched
+    let next_i = if advance_i { i + 1 } else { i }
+    let next_j = if advance_j { j + 1 } else { j }
+    return VersionAlignmentWalkProjection {
+        left_in_bounds: left_in_bounds,
+        right_in_bounds: right_in_bounds,
+        in_bounds: in_bounds,
+        matched: matched,
+        down_checked: down_checked,
+        down_larger: down_larger,
+        advance_i: advance_i,
+        advance_j: advance_j,
+        mark_old_unchanged: mark_old_unchanged,
+        mark_new_unchanged: mark_new_unchanged,
+        next_i: next_i,
+        next_j: next_j,
+    }
+}

@@ -1276,3 +1276,34 @@ test "ports version alignment-recurrence data projection" {
     assert version_alignment_recurrence_projection(true, 0, 0, 0) == 1
     assert version_alignment_recurrence_projection(false, 0, 0, 0) == 0
 }
+
+test "ports version alignment-walk data projection" {
+    let equal = version_alignment_walk_projection(0, 0, 2, 2, true, 0, 0)
+    assert equal.left_in_bounds && equal.right_in_bounds && equal.in_bounds && equal.matched
+    assert !equal.down_checked && !equal.down_larger
+    assert equal.advance_i && equal.advance_j && equal.mark_old_unchanged && equal.mark_new_unchanged
+    assert equal.next_i == 1 && equal.next_j == 1
+    let down_larger = version_alignment_walk_projection(0, 0, 2, 2, false, 5, 2)
+    assert down_larger.in_bounds && !down_larger.matched && down_larger.down_checked && down_larger.down_larger
+    assert down_larger.advance_i && !down_larger.advance_j
+    assert !down_larger.mark_old_unchanged && !down_larger.mark_new_unchanged
+    assert down_larger.next_i == 1 && down_larger.next_j == 0
+    let right_larger = version_alignment_walk_projection(0, 0, 2, 2, false, 2, 5)
+    assert right_larger.down_checked && !right_larger.down_larger
+    assert !right_larger.advance_i && right_larger.advance_j
+    assert right_larger.next_i == 0 && right_larger.next_j == 1
+    let tie = version_alignment_walk_projection(0, 0, 2, 2, false, 5, 5)
+    assert tie.down_larger && tie.advance_i && !tie.advance_j
+    assert tie.next_i == 1 && tie.next_j == 0
+    let left_exhausted = version_alignment_walk_projection(2, 0, 2, 2, true, 0, 0)
+    assert !left_exhausted.left_in_bounds && !left_exhausted.right_in_bounds && !left_exhausted.in_bounds
+    assert !left_exhausted.matched && !left_exhausted.down_checked && !left_exhausted.advance_i && !left_exhausted.advance_j
+    assert left_exhausted.next_i == 2 && left_exhausted.next_j == 0
+    let right_exhausted = version_alignment_walk_projection(0, 2, 2, 2, true, 0, 0)
+    assert right_exhausted.left_in_bounds && !right_exhausted.right_in_bounds && !right_exhausted.in_bounds
+    assert !right_exhausted.matched && !right_exhausted.advance_i && !right_exhausted.advance_j
+    assert right_exhausted.next_i == 0 && right_exhausted.next_j == 2
+    let zero_lengths = version_alignment_walk_projection(0, 0, 0, 0, true, 0, 0)
+    assert !zero_lengths.left_in_bounds && !zero_lengths.in_bounds && !zero_lengths.advance_i && !zero_lengths.advance_j
+    assert zero_lengths.next_i == 0 && zero_lengths.next_j == 0
+}
