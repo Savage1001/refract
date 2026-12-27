@@ -3118,6 +3118,86 @@ priv fn version_restore_created_folders_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file current/comments recheck.
+// Caller-supplied current-open/presence/copy-and-hash/before-equality/comments-read/comments-equality
+// outcomes are data only and keep open_restore_target, copy_and_hash, io::sink, comments::read_comments_file,
+// filesystem, local-file opening, hashing, comments reading, and App effects out. open_* represent
+// open_restore_target(...)? as data only; copy_* represent map/copy_and_hash/transpose ? as data only;
+// current_ready represents the recheck value continuation as data only; current_changed and
+// comments_changed represent direct Interrupted Err branches as data only; comments_attempted represents
+// native || short-circuit as data only; comments_read_* represent read_comments_file(...)? as data only;
+// error_propagated combines ? errors, interrupted_returned combines direct Interrupted errors, and
+// later_continue represents journal/persist continuation as data only. Existing created-folders gate,
+// recovery fingerprint gate, comment-stage planning, open_restore_target, copy_and_hash,
+// snapshot_restore_backup, and generic comments projections remain separate; no filesystem, local-file
+// opening, hashing, comments reading, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreRecheckProjection {
+    open_attempted: bool,
+    open_succeeded: bool,
+    open_failed: bool,
+    copy_attempted: bool,
+    copy_succeeded: bool,
+    copy_failed: bool,
+    current_ready: bool,
+    current_changed: bool,
+    comments_attempted: bool,
+    comments_read_succeeded: bool,
+    comments_read_failed: bool,
+    comments_changed: bool,
+    comments_match: bool,
+    error_propagated: bool,
+    interrupted_returned: bool,
+    error_returned: bool,
+    later_continue: bool,
+}
+
+priv fn version_restore_recheck_projection(
+    current_open_ok: bool,
+    current_present: bool,
+    copy_hash_ok: bool,
+    current_equals_before: bool,
+    comments_read_ok: bool,
+    comments_equal: bool
+) -> VersionRestoreRecheckProjection {
+    let open_attempted = true
+    let open_succeeded = open_attempted && current_open_ok
+    let open_failed = open_attempted && !current_open_ok
+    let copy_attempted = open_succeeded && current_present
+    let copy_succeeded = copy_attempted && copy_hash_ok
+    let copy_failed = copy_attempted && !copy_hash_ok
+    let current_ready = open_succeeded && (!current_present || copy_succeeded)
+    let current_changed = current_ready && !current_equals_before
+    let comments_attempted = current_ready && current_equals_before
+    let comments_read_succeeded = comments_attempted && comments_read_ok
+    let comments_read_failed = comments_attempted && !comments_read_ok
+    let comments_changed = comments_read_succeeded && !comments_equal
+    let comments_match = comments_read_succeeded && comments_equal
+    let error_propagated = open_failed || copy_failed || comments_read_failed
+    let interrupted_returned = current_changed || comments_changed
+    let error_returned = error_propagated || interrupted_returned
+    let later_continue = !error_returned
+    return VersionRestoreRecheckProjection {
+        open_attempted: open_attempted,
+        open_succeeded: open_succeeded,
+        open_failed: open_failed,
+        copy_attempted: copy_attempted,
+        copy_succeeded: copy_succeeded,
+        copy_failed: copy_failed,
+        current_ready: current_ready,
+        current_changed: current_changed,
+        comments_attempted: comments_attempted,
+        comments_read_succeeded: comments_read_succeeded,
+        comments_read_failed: comments_read_failed,
+        comments_changed: comments_changed,
+        comments_match: comments_match,
+        error_propagated: error_propagated,
+        interrupted_returned: interrupted_returned,
+        error_returned: error_returned,
+        later_continue: later_continue,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,

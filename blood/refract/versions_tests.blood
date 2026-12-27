@@ -1665,6 +1665,48 @@ test "ports version restore-file created-folders parent/ensure data projection" 
     assert ensure_failed.error_propagated && ensure_failed.error_returned && !ensure_failed.later_continue
 }
 
+test "ports version restore-file current/comments recheck data projection" {
+    let ready = version_restore_recheck_projection(true, true, true, true, true, true)
+    assert ready.open_attempted && ready.open_succeeded && !ready.open_failed
+    assert ready.copy_attempted && ready.copy_succeeded && !ready.copy_failed && ready.current_ready
+    assert !ready.current_changed && ready.comments_attempted && ready.comments_read_succeeded
+    assert ready.comments_match && !ready.comments_changed
+    assert !ready.error_propagated && !ready.interrupted_returned && !ready.error_returned && ready.later_continue
+    let no_current = version_restore_recheck_projection(true, false, true, true, true, true)
+    assert no_current.open_succeeded && !no_current.copy_attempted && no_current.current_ready
+    assert no_current.comments_attempted && no_current.comments_read_succeeded && no_current.comments_match
+    assert !no_current.error_propagated && !no_current.error_returned && no_current.later_continue
+    let open_failed = version_restore_recheck_projection(false, true, true, true, true, true)
+    assert open_failed.open_attempted && !open_failed.open_succeeded && open_failed.open_failed
+    assert !open_failed.copy_attempted && !open_failed.current_ready && !open_failed.comments_attempted
+    assert open_failed.error_propagated && open_failed.error_returned && !open_failed.later_continue
+    let copy_failed = version_restore_recheck_projection(true, true, false, true, true, true)
+    assert copy_failed.open_succeeded && copy_failed.copy_attempted
+    assert !copy_failed.copy_succeeded && copy_failed.copy_failed && !copy_failed.current_ready
+    assert !copy_failed.comments_attempted && copy_failed.error_propagated && copy_failed.error_returned
+    assert !copy_failed.later_continue
+    let current_changed = version_restore_recheck_projection(true, true, true, false, true, true)
+    assert current_changed.open_succeeded && current_changed.copy_succeeded && current_changed.current_ready
+    assert current_changed.current_changed && !current_changed.comments_attempted
+    assert !current_changed.comments_read_succeeded && current_changed.interrupted_returned
+    assert !current_changed.error_propagated && current_changed.error_returned && !current_changed.later_continue
+    let comments_read_failed = version_restore_recheck_projection(true, true, true, true, false, true)
+    assert comments_read_failed.open_succeeded && comments_read_failed.copy_succeeded && comments_read_failed.current_ready
+    assert comments_read_failed.comments_attempted && !comments_read_failed.comments_read_succeeded
+    assert comments_read_failed.comments_read_failed && !comments_read_failed.comments_changed
+    assert comments_read_failed.error_propagated && comments_read_failed.error_returned && !comments_read_failed.later_continue
+    let comments_changed = version_restore_recheck_projection(true, true, true, true, true, false)
+    assert comments_changed.open_succeeded && comments_changed.copy_succeeded && comments_changed.current_ready
+    assert comments_changed.comments_attempted && comments_changed.comments_read_succeeded
+    assert comments_changed.comments_changed && !comments_changed.comments_match && comments_changed.interrupted_returned
+    assert !comments_changed.error_propagated && comments_changed.error_returned && !comments_changed.later_continue
+    let no_current_changed = version_restore_recheck_projection(true, false, true, false, true, true)
+    assert no_current_changed.open_succeeded && !no_current_changed.copy_attempted && no_current_changed.current_ready
+    assert no_current_changed.current_changed && !no_current_changed.comments_attempted
+    assert no_current_changed.interrupted_returned && !no_current_changed.error_propagated
+    assert no_current_changed.error_returned && !no_current_changed.later_continue
+}
+
 test "ports version compare-project file classification data projection" {
     let changed_by_size = version_compare_file_projection(true, true, false, true, true)
     assert changed_by_size.size_checked && !changed_by_size.size_matches
