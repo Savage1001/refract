@@ -21,3 +21,18 @@ test "window chrome resize-strip branches match native" {
     let zero_metrics = window_chrome_resize_strip_projection(false, true, 0, 1.0)
     assert zero_metrics.resize_strip == 1.0 && zero_metrics.metrics_gate
 }
+
+test "window chrome caption-button data matches native" {
+    let minimize = window_chrome_caption_projection(.Minimize)
+    assert minimize.area is .Min && minimize.spacing == 0.0
+        && minimize.width == 45.0 && minimize.padding == 0.0 && minimize.symbol_size == 10.0
+    let maximize = window_chrome_caption_projection(.Maximize)
+    assert maximize.area is .Max && maximize.spacing == 1.0
+        && maximize.width == 46.0 && maximize.padding == 0.5 && maximize.symbol_size == 10.0
+    let restore = window_chrome_caption_projection(.Restore)
+    assert restore.area is .Max && restore.spacing == 1.0
+        && restore.width == 46.0 && restore.padding == 0.5 && restore.symbol_size == 10.0
+    let close = window_chrome_caption_projection(.Close)
+    assert close.area is .Close && close.spacing == 1.0
+        && close.width == 46.0 && close.padding == 0.5 && close.symbol_size == 10.0
+}

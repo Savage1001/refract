@@ -47,3 +47,50 @@ priv fn window_chrome_resize_strip_projection(
         metrics_gate: !maximized && hwnd_present,
     }
 }
+
+// Pure projection of native/src/window_chrome.rs caption-button data.
+// Caller-supplied button kind keeps GPUI, native-window commands, painting, and App effects out.
+priv const WINDOW_CHROME_BUTTON_WIDTH: f32 = 45.0
+priv const WINDOW_CHROME_BUTTON_GAP: f32 = 1.0
+priv const WINDOW_CHROME_SYMBOL_SIZE: f32 = 10.0
+
+@derive(Copy, std.Eq)
+priv enum WindowChromeCaptionButton {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+@derive(Copy, std.Eq)
+priv enum WindowChromeControlArea {
+    Min,
+    Max,
+    Close,
+}
+
+@derive(Copy, std.Eq)
+priv struct WindowChromeCaptionProjection {
+    area: WindowChromeControlArea,
+    spacing: f32,
+    width: f32,
+    padding: f32,
+    symbol_size: f32,
+}
+
+priv fn window_chrome_caption_projection(
+    button: WindowChromeCaptionButton
+) -> WindowChromeCaptionProjection {
+    let area: WindowChromeControlArea = if button is .Minimize { .Min }
+        else if button is .Close { .Close } else { .Max }
+    let spacing: f32 = if button is .Minimize { 0.0 } else { WINDOW_CHROME_BUTTON_GAP }
+    let width: f32 = WINDOW_CHROME_BUTTON_WIDTH + spacing
+    let padding: f32 = spacing / 2.0
+    return WindowChromeCaptionProjection {
+        area: area,
+        spacing: spacing,
+        width: width,
+        padding: padding,
+        symbol_size: WINDOW_CHROME_SYMBOL_SIZE,
+    }
+}
