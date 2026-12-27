@@ -799,6 +799,33 @@ test "ports project thumbnail PNG dynamic code-length sequence data" {
     assert !hdist_invalid.valid && hdist_invalid.litlen_count == 0 && hdist_invalid.distance_count == 0 && hdist_invalid.total_count == 0 && hdist_invalid.boundary == 0 && !hdist_invalid.repeat_cross_boundary
 }
 
+test "ports project thumbnail PNG dynamic code-length sequence position data" {
+    let boundary_end = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 256, 1, true)
+    assert boundary_end.valid && boundary_end.position == 256 && boundary_end.next_position == 257 && boundary_end.boundary == 257 && !boundary_end.crosses_boundary
+    let crossing = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 256, 2, true)
+    assert crossing.valid && crossing.next_position == 258 && crossing.boundary == 257 && crossing.crosses_boundary
+    let distance_start = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 257, 1, true)
+    assert distance_start.valid && distance_start.next_position == 258 && !distance_start.crosses_boundary
+    let middle = project_thumbnail_png_deflate_code_length_position_projection(1, 2, 257, 2, true)
+    assert middle.valid && middle.next_position == 259 && middle.boundary == 258 && middle.crosses_boundary
+    let maximum = project_thumbnail_png_deflate_code_length_position_projection(29, 31, 317, 1, true)
+    assert maximum.valid && maximum.next_position == 318 && maximum.boundary == 286 && !maximum.crosses_boundary
+    let hlit_invalid = project_thumbnail_png_deflate_code_length_position_projection(30, 0, 0, 1, true)
+    assert !hlit_invalid.valid && hlit_invalid.position == 0 && hlit_invalid.next_position == 0 && hlit_invalid.boundary == 0 && !hlit_invalid.crosses_boundary
+    let hdist_invalid = project_thumbnail_png_deflate_code_length_position_projection(0, 32, 0, 1, true)
+    assert !hdist_invalid.valid && hdist_invalid.position == 0 && hdist_invalid.next_position == 0 && hdist_invalid.boundary == 0 && !hdist_invalid.crosses_boundary
+    let zero_repeat = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 0, 0, true)
+    assert !zero_repeat.valid && zero_repeat.position == 0 && zero_repeat.next_position == 0 && zero_repeat.boundary == 0 && !zero_repeat.crosses_boundary
+    let excessive_repeat = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 0, 139, true)
+    assert !excessive_repeat.valid && excessive_repeat.position == 0 && excessive_repeat.next_position == 0 && excessive_repeat.boundary == 0 && !excessive_repeat.crosses_boundary
+    let position_invalid = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 258, 1, true)
+    assert !position_invalid.valid && position_invalid.position == 0 && position_invalid.next_position == 0 && position_invalid.boundary == 0 && !position_invalid.crosses_boundary
+    let excess_next = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 257, 2, true)
+    assert !excess_next.valid && excess_next.position == 0 && excess_next.next_position == 0 && excess_next.boundary == 0 && !excess_next.crosses_boundary
+    let gated = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 0, 1, false)
+    assert !gated.valid && gated.position == 0 && gated.next_position == 0 && gated.boundary == 0 && !gated.crosses_boundary
+}
+
 test "ports project thumbnail PNG stored-block LEN/NLEN data" {
     let empty = project_thumbnail_png_deflate_stored_len_projection(0, true)
     assert empty.valid && empty.len == 0 && empty.nlen == 65535 && empty.literal_count == 0 && empty.len_bits == 16 && empty.nlen_bits == 16

@@ -1622,6 +1622,55 @@ priv fn project_thumbnail_png_deflate_code_length_sequence_projection(
     }
 }
 
+// Pure RFC 1951 code-length sequence position arithmetic. Caller-supplied
+// encoded header values and fit gate keep bitstream reading, repeat expansion,
+// dynamic Huffman generation, excess-length decoder behavior, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateCodeLengthPositionProjection {
+    position: u64,
+    next_position: u64,
+    boundary: u64,
+    crosses_boundary: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_code_length_position_projection(
+    hlit_encoded: u64,
+    hdist_encoded: u64,
+    position: u64,
+    repeat_length: u64,
+    fits_gate: bool
+) -> ProjectThumbnailPngDeflateCodeLengthPositionProjection {
+    let sequence = project_thumbnail_png_deflate_code_length_sequence_projection(hlit_encoded, hdist_encoded)
+    if !sequence.valid || !fits_gate || repeat_length == 0 || repeat_length > 138 || position >= sequence.total_count {
+        return ProjectThumbnailPngDeflateCodeLengthPositionProjection {
+            position: 0,
+            next_position: 0,
+            boundary: 0,
+            crosses_boundary: false,
+            valid: false,
+        }
+    }
+    let next_position = position + repeat_length
+    if next_position > sequence.total_count {
+        return ProjectThumbnailPngDeflateCodeLengthPositionProjection {
+            position: 0,
+            next_position: 0,
+            boundary: 0,
+            crosses_boundary: false,
+            valid: false,
+        }
+    }
+    let crosses_boundary = position < sequence.boundary && next_position > sequence.boundary
+    return ProjectThumbnailPngDeflateCodeLengthPositionProjection {
+        position: position,
+        next_position: next_position,
+        boundary: sequence.boundary,
+        crosses_boundary: crosses_boundary,
+        valid: true,
+    }
+}
+
 // Pure RFC 1951 stored-block LEN/NLEN data. Caller-supplied alignment gate
 // keeps bitstream skipping, byte alignment, literal copying, and App effects out.
 @derive(Copy, std.Eq)
