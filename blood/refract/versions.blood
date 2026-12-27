@@ -2345,3 +2345,23 @@ priv fn version_alignment_side_projection(
         current_lines_mapped: current_lines_mapped,
     }
 }
+
+// Pure data projection of native/src/versions.rs align_lines dynamic-programming
+// recurrence. Caller-supplied left/right equality and neighbor lengths keep the
+// lengths table, loops, skipped-alignment, ComparisonSide mapping,
+// version_line_list_projection, comparison tasks, filesystem, GPUI, and App
+// effects out. diagonal_len + 1 represents the equal branch and the downstream/
+// right maximum represents the unequal branch as data only. No filesystem,
+// comparison task, GPUI, dynamic-programming table, or App effect is performed.
+priv fn version_alignment_recurrence_projection(
+    lines_equal: bool,
+    diagonal_len: u64,
+    down_len: u64,
+    right_len: u64
+) -> u64 {
+    if lines_equal {
+        diagonal_len + 1
+    } else {
+        if down_len >= right_len { down_len } else { right_len }
+    }
+}
