@@ -251,6 +251,39 @@ priv fn version_tree_from_project_sort_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs VersionTree::from_project
+// final Ok(tree) result. Caller-supplied files/directories/sorted outcomes are
+// data only and do not gate the infallible native result; they keep vector
+// construction, sorting, read_project_entries, filesystem, and App effects out.
+// tree_returned represents Ok(tree) as data only and remains unconditional.
+// Existing visit/tree-collection, UTF-16 sorting, read_project_entries, and
+// snapshot input gates remain separate; no vector construction, sorting,
+// project-entry reading, filesystem, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionTreeFinalProjection {
+    files_supplied: bool,
+    directories_supplied: bool,
+    files_sorted: bool,
+    directories_sorted: bool,
+    tree_returned: bool,
+}
+
+priv fn version_tree_from_project_final_projection(
+    files_supplied: bool,
+    directories_supplied: bool,
+    files_sorted: bool,
+    directories_sorted: bool
+) -> VersionTreeFinalProjection {
+    let tree_returned = true
+    return VersionTreeFinalProjection {
+        files_supplied: files_supplied,
+        directories_supplied: directories_supplied,
+        files_sorted: files_sorted,
+        directories_sorted: directories_sorted,
+        tree_returned: tree_returned,
+    }
+}
+
 priv fn version_id_from_name(name: str) -> Option<str> {
     let id = name.strip_suffix(".json")?? ""
     if !is_project_id(id) { return .None }

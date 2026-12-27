@@ -159,6 +159,22 @@ test "ports version VersionTree from_project UTF-16 sorting data projection" {
     assert both_missing.sorting_completed
 }
 
+test "ports version VersionTree from_project final Ok(tree) data projection" {
+    let ready = version_tree_from_project_final_projection(true, true, true, true)
+    assert ready.files_supplied && ready.directories_supplied
+    assert ready.files_sorted && ready.directories_sorted && ready.tree_returned
+    let files_missing = version_tree_from_project_final_projection(false, true, true, true)
+    assert !files_missing.files_supplied && files_missing.directories_supplied
+    assert files_missing.files_sorted && files_missing.directories_sorted && files_missing.tree_returned
+    let directories_missing = version_tree_from_project_final_projection(true, false, true, true)
+    assert directories_missing.files_supplied && !directories_missing.directories_supplied
+    assert directories_missing.files_sorted && directories_missing.directories_sorted
+    assert directories_missing.tree_returned
+    let unsorted = version_tree_from_project_final_projection(true, true, false, false)
+    assert unsorted.files_supplied && unsorted.directories_supplied
+    assert !unsorted.files_sorted && !unsorted.directories_sorted && unsorted.tree_returned
+}
+
 test "checks the next snapshot sequence" {
     assert (next_version_sequence(.None)?? 0) == 1
     assert (next_version_sequence(.Some(7))?? 0) == 8
