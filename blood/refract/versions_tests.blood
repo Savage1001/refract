@@ -1178,6 +1178,33 @@ test "ports version snapshot inner final pair-result data projection" {
     assert brand_new_restore.retention.pruned_versions == 0 && brand_new_restore.retention.removed_orphan_archives == 0
 }
 
+test "ports version snapshot inner sequence-overflow error-gate data projection" {
+    let ordinary = version_snapshot_sequence_overflow_projection(.Some(7), .Some(8), false)
+    assert ordinary.latest_sequence_present && ordinary.base_sequence == 7
+    assert ordinary.checked_add_attempted && ordinary.checked_add_succeeded && !ordinary.checked_add_failed
+    assert ordinary.next_sequence is .Some(next) && next == 8
+    assert !ordinary.invalid_data_error && !ordinary.invalid_data_kind && !ordinary.error_propagated
+    assert ordinary.sequence_continued
+    let no_latest = version_snapshot_sequence_overflow_projection(.None, .Some(1), false)
+    assert !no_latest.latest_sequence_present && no_latest.base_sequence == 0
+    assert no_latest.checked_add_succeeded && !no_latest.checked_add_failed
+    assert no_latest.next_sequence is .Some(next) && next == 1
+    assert !no_latest.invalid_data_error && !no_latest.error_propagated && no_latest.sequence_continued
+    let overflow = version_snapshot_sequence_overflow_projection(.Some(std.u64.MAX), .None, true)
+    assert overflow.latest_sequence_present && overflow.base_sequence == std.u64.MAX
+    assert overflow.checked_add_attempted && !overflow.checked_add_succeeded && overflow.checked_add_failed
+    assert overflow.next_sequence is .None
+    assert overflow.invalid_data_error && overflow.invalid_data_kind && overflow.error_propagated
+    assert !overflow.sequence_continued
+    let overflow_without_error_outcome = version_snapshot_sequence_overflow_projection(.Some(std.u64.MAX), .None, false)
+    assert overflow_without_error_outcome.checked_add_failed && overflow_without_error_outcome.invalid_data_error
+    assert overflow_without_error_outcome.invalid_data_kind && !overflow_without_error_outcome.error_propagated
+    assert !overflow_without_error_outcome.sequence_continued
+    let successful_with_error_outcome = version_snapshot_sequence_overflow_projection(.Some(7), .Some(8), true)
+    assert successful_with_error_outcome.checked_add_succeeded && !successful_with_error_outcome.checked_add_failed
+    assert !successful_with_error_outcome.error_propagated && successful_with_error_outcome.sequence_continued
+}
+
 test "ports version write lock data projection" {
     let acquired = version_lock_writes_projection(true)
     assert acquired.lock_succeeded && !acquired.lock_failed && acquired.guard_returned

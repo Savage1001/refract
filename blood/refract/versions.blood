@@ -2116,6 +2116,61 @@ priv fn version_snapshot_inner_final_pair_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// sequence-overflow error gate. Caller-supplied latest-sequence/checked-add/error
+// outcomes are data only and keep snapshot creation, filesystem, path, locking,
+// error construction, and App effects out. base_sequence represents
+// map_or(0, latest.sequence); next_sequence represents the caller-supplied
+// checked_add(1) result; checked_add_succeeded/checked_add_failed represent its
+// Ok/None state; invalid_data_error/invalid_data_kind represent
+// ok_or_else(InvalidData) as data only; error_propagated represents the
+// caller-supplied ? outcome; sequence_continued represents continuation as data
+// only. Existing generic next_version_sequence and inner gate/final-pair
+// projections remain separate; no arithmetic, error construction, snapshot
+// creation, filesystem, path, locking, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotSequenceOverflowProjection {
+    latest_sequence_present: bool,
+    base_sequence: u64,
+    checked_add_attempted: bool,
+    checked_add_succeeded: bool,
+    checked_add_failed: bool,
+    next_sequence: Option<u64>,
+    invalid_data_error: bool,
+    invalid_data_kind: bool,
+    error_propagated: bool,
+    sequence_continued: bool,
+}
+
+priv fn version_snapshot_sequence_overflow_projection(
+    latest_sequence: Option<u64>,
+    checked_add_result: Option<u64>,
+    error_propagated_outcome: bool
+) -> VersionSnapshotSequenceOverflowProjection {
+    let latest_sequence_present = latest_sequence.is_some()
+    let base_sequence = if latest_sequence is .Some(sequence) { sequence } else { 0 }
+    let checked_add_attempted = true
+    let checked_add_succeeded = checked_add_result.is_some()
+    let checked_add_failed = checked_add_attempted && !checked_add_succeeded
+    let next_sequence = checked_add_result
+    let invalid_data_error = checked_add_failed
+    let invalid_data_kind = invalid_data_error
+    let error_propagated = invalid_data_error && error_propagated_outcome
+    let sequence_continued = checked_add_succeeded
+    return VersionSnapshotSequenceOverflowProjection {
+        latest_sequence_present: latest_sequence_present,
+        base_sequence: base_sequence,
+        checked_add_attempted: checked_add_attempted,
+        checked_add_succeeded: checked_add_succeeded,
+        checked_add_failed: checked_add_failed,
+        next_sequence: next_sequence,
+        invalid_data_error: invalid_data_error,
+        invalid_data_kind: invalid_data_kind,
+        error_propagated: error_propagated,
+        sequence_continued: sequence_continued,
+    }
+}
+
 // Pure data projection of native/src/versions.rs read_manifest.
 // Caller-supplied metadata/regular-file/read/decode/id outcomes keep path
 // construction, symlink_metadata, read_local_file, serde_json::from_slice,
