@@ -564,3 +564,10 @@ test "ports version snapshot memo file-open/stamp-acquisition data" {
     let failed = version_snapshot_memo_stamp_acquisition_projection(false, .Some(expected))
     assert failed.open_error && failed.stamp is .None
 }
+
+test "ports version snapshot source-path link-gate data" {
+    assert version_snapshot_source_path_link_gate_projection(false, false) is .Path
+    assert version_snapshot_source_path_link_gate_projection(true, false) is .LinkedProject
+    assert version_snapshot_source_path_link_gate_projection(false, true) is .LinkedFile
+    assert version_snapshot_source_path_link_gate_projection(true, true) is .LinkedProject
+}

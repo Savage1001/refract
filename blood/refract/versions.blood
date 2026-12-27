@@ -933,3 +933,25 @@ priv fn version_snapshot_memo_stamp_acquisition_projection(
     }
     VersionSnapshotMemoStampProjection { open_error: false, stamp: stamp }
 }
+
+// Pure data projection of native/src/project_store.rs source_path link gates,
+// used by native/src/versions.rs snapshot_fingerprint. Caller-supplied
+// project-dir/component-link state keeps symlink_metadata, path construction,
+// filesystem, and App effects out. Generic project-path validation, root, and
+// component helpers remain separate. Path represents successful path selection
+// as data only and does not imply file opening.
+@derive(Copy, std.Eq)
+priv enum VersionSnapshotSourcePathLink {
+    Path,
+    LinkedProject,
+    LinkedFile,
+}
+
+priv fn version_snapshot_source_path_link_gate_projection(
+    project_dir_link: bool,
+    component_link: bool
+) -> VersionSnapshotSourcePathLink {
+    if project_dir_link { return .LinkedProject }
+    if component_link { return .LinkedFile }
+    .Path
+}
