@@ -288,3 +288,22 @@ priv fn asset_image_svg_parse_gate_projection(
         accepted: svg_tree_present,
     }
 }
+
+// Pure projection of native/src/asset_image.rs render_svg and render_svg_icon parse errors.
+// Caller-supplied tree presence keeps SVG parsing, rasterization, GPUI images, and App
+// effects out. A failed parse maps to io::Error::other; a present tree has no parse error.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgParseErrorProjection {
+    parse_rejected: bool,
+    other_error: bool,
+}
+
+priv fn asset_image_svg_parse_error_projection(
+    svg_tree_present: bool
+) -> AssetImageSvgParseErrorProjection {
+    let parse_rejected = !svg_tree_present
+    return AssetImageSvgParseErrorProjection {
+        parse_rejected: parse_rejected,
+        other_error: parse_rejected,
+    }
+}
