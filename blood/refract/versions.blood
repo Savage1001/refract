@@ -2064,6 +2064,58 @@ priv fn version_restore_snapshot_backup_value_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs snapshot_project_inner final pair result.
+// Caller-supplied deduplicated/brand-new version and retention outcomes are data only and keep
+// snapshot creation, project_directory/list_project_versions/VersionTree, filesystem, path,
+// locking, and App effects out. pair_returned represents the infallible final Ok((version, outcome))
+// result as data only and is not gated by caller-supplied outcomes; deduplicated_clone/brand_new_version
+// represent latest.clone() versus the new Version as data only; default_retention/retention_pass_used
+// represent verify_existing selecting RetentionOutcome::default() versus retention_pass as data only;
+// retention represents the selected pruned_versions/removed_orphan_archives counts as data only.
+// Existing generic snapshot_project/snapshot_project_with_retention/snapshot_restore_backup wrapper
+// and snapshot_project_inner gate projections remain separate; no snapshot creation, filesystem,
+// path, locking, or App effect is performed.
+priv struct VersionSnapshotInnerFinalPairProjection {
+    version: Version,
+    retention: VersionSnapshotRetentionOutcomeProjection,
+    deduplicated: bool,
+    verify_existing: bool,
+    pair_returned: bool,
+    deduplicated_clone: bool,
+    brand_new_version: bool,
+    default_retention: bool,
+    retention_pass_used: bool,
+}
+
+priv fn version_snapshot_inner_final_pair_projection(
+    deduplicated: bool,
+    verify_existing: bool,
+    inner: VersionSnapshotInnerResult
+) -> VersionSnapshotInnerFinalPairProjection {
+    let pair_returned = true
+    let deduplicated_clone = deduplicated
+    let brand_new_version = !deduplicated
+    let default_retention = verify_existing
+    let retention_pass_used = !verify_existing
+    let pruned_versions = if default_retention { 0 } else { inner.retention_pruned }
+    let removed_orphan_archives = if default_retention { 0 } else { inner.removed_orphan_archives }
+    let retention = VersionSnapshotRetentionOutcomeProjection {
+        pruned_versions: pruned_versions,
+        removed_orphan_archives: removed_orphan_archives,
+    }
+    return VersionSnapshotInnerFinalPairProjection {
+        version: inner.version.clone(),
+        retention: retention,
+        deduplicated: deduplicated,
+        verify_existing: verify_existing,
+        pair_returned: pair_returned,
+        deduplicated_clone: deduplicated_clone,
+        brand_new_version: brand_new_version,
+        default_retention: default_retention,
+        retention_pass_used: retention_pass_used,
+    }
+}
+
 // Pure data projection of native/src/versions.rs read_manifest.
 // Caller-supplied metadata/regular-file/read/decode/id outcomes keep path
 // construction, symlink_metadata, read_local_file, serde_json::from_slice,

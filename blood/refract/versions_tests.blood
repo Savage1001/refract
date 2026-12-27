@@ -1135,6 +1135,49 @@ test "ports version snapshot restore-backup no-prune value projection" {
     assert projected_zero.prune_disabled && projected_zero.retention_discarded
 }
 
+test "ports version snapshot inner final pair-result data projection" {
+    let ordinary = VersionSnapshotInnerResult {
+        version: sample_version("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "2026-12-27T00:00:00.000Z", 7),
+        retention_pruned: 2,
+        removed_orphan_archives: 3,
+    }
+    let deduplicated = version_snapshot_inner_final_pair_projection(true, false, ordinary)
+    assert deduplicated.pair_returned && deduplicated.deduplicated_clone && !deduplicated.brand_new_version
+    assert !deduplicated.default_retention && deduplicated.retention_pass_used
+    assert deduplicated.version.id == "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" && deduplicated.version.sequence == 7
+    assert deduplicated.retention.pruned_versions == 2 && deduplicated.retention.removed_orphan_archives == 3
+    let restore = VersionSnapshotInnerResult {
+        version: sample_version("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "2026-12-26T00:00:00.000Z", 0),
+        retention_pruned: 4,
+        removed_orphan_archives: 5,
+    }
+    let deduplicated_restore = version_snapshot_inner_final_pair_projection(true, true, restore)
+    assert deduplicated_restore.pair_returned && deduplicated_restore.deduplicated_clone && !deduplicated_restore.brand_new_version
+    assert deduplicated_restore.default_retention && !deduplicated_restore.retention_pass_used
+    assert deduplicated_restore.version.id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" && deduplicated_restore.version.sequence == 0
+    assert deduplicated_restore.retention.pruned_versions == 0 && deduplicated_restore.retention.removed_orphan_archives == 0
+    let brand_new = VersionSnapshotInnerResult {
+        version: sample_version("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "2026-12-25T00:00:00.000Z", 8),
+        retention_pruned: 6,
+        removed_orphan_archives: 7,
+    }
+    let brand_new_ordinary = version_snapshot_inner_final_pair_projection(false, false, brand_new)
+    assert brand_new_ordinary.pair_returned && !brand_new_ordinary.deduplicated_clone && brand_new_ordinary.brand_new_version
+    assert !brand_new_ordinary.default_retention && brand_new_ordinary.retention_pass_used
+    assert brand_new_ordinary.version.id == "cccccccc-cccc-4ccc-8ccc-cccccccccccc" && brand_new_ordinary.version.sequence == 8
+    assert brand_new_ordinary.retention.pruned_versions == 6 && brand_new_ordinary.retention.removed_orphan_archives == 7
+    let brand_new_restore_input = VersionSnapshotInnerResult {
+        version: sample_version("dddddddd-dddd-4ddd-8ddd-dddddddddddd", "2026-12-24T00:00:00.000Z", 1),
+        retention_pruned: 6,
+        removed_orphan_archives: 7,
+    }
+    let brand_new_restore = version_snapshot_inner_final_pair_projection(false, true, brand_new_restore_input)
+    assert brand_new_restore.pair_returned && !brand_new_restore.deduplicated_clone && brand_new_restore.brand_new_version
+    assert brand_new_restore.default_retention && !brand_new_restore.retention_pass_used
+    assert brand_new_restore.version.id == "dddddddd-dddd-4ddd-8ddd-dddddddddddd" && brand_new_restore.version.sequence == 1
+    assert brand_new_restore.retention.pruned_versions == 0 && brand_new_restore.retention.removed_orphan_archives == 0
+}
+
 test "ports version write lock data projection" {
     let acquired = version_lock_writes_projection(true)
     assert acquired.lock_succeeded && !acquired.lock_failed && acquired.guard_returned
