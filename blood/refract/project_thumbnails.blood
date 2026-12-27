@@ -153,6 +153,30 @@ priv fn project_thumbnail_cache_load_guard_projection(
     }
 }
 
+// Pure projection of native thumbnail_worker cancellation, closed-send, and result-send gates.
+// Caller-supplied gates keep channels, workers, PDF loading, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailWorkerGateProjection {
+    load: bool,
+    send: bool,
+    stopped: bool,
+}
+
+priv fn project_thumbnail_worker_gate_projection(
+    cancelled: bool,
+    send_closed: bool,
+    send_error: bool
+) -> ProjectThumbnailWorkerGateProjection {
+    let stopped_before_load = cancelled || send_closed
+    let load = !stopped_before_load
+    let send = load && !send_error
+    return ProjectThumbnailWorkerGateProjection {
+        load: load,
+        send: send,
+        stopped: stopped_before_load || (load && send_error),
+    }
+}
+
 // Pure PdfStamp/ThumbnailRecord projections; metadata, hashing, PNG, and cache I/O are not implied.
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailStamp {

@@ -76,6 +76,17 @@ test "ports project thumbnail refresh cache-load cancellation guard data" {
     assert !not_loaded.publish_cached && !not_loaded.cancelled_before_publish
 }
 
+test "ports project thumbnail worker cancellation and result-send gates" {
+    let active = project_thumbnail_worker_gate_projection(false, false, false)
+    assert active.load && active.send && !active.stopped
+    let cancelled = project_thumbnail_worker_gate_projection(true, false, false)
+    assert !cancelled.load && !cancelled.send && cancelled.stopped
+    let closed = project_thumbnail_worker_gate_projection(false, true, false)
+    assert !closed.load && !closed.send && closed.stopped
+    let send_error = project_thumbnail_worker_gate_projection(false, false, true)
+    assert send_error.load && !send_error.send && send_error.stopped
+}
+
 test "ports project thumbnail stamp normalization and reuse" {
     let current = project_thumbnail_stamp_from_modified(false, 1_700_000_000, 123, 456)
     assert current.mtime_secs == 1_700_000_000 && current.mtime_nanos == 123 && current.byte_len == 456
