@@ -612,3 +612,33 @@ test "ports version snapshot hash-memo hit result data" {
     assert projected_larger.0 == 6
     assert projected_larger.1 == "8c0e24f73bf5fe793dc45e5f90b5a9682c0cb345f524ddef77ab2859b9352d52"
 }
+
+test "ports version snapshot hash-memo insertion result data" {
+    let stamp = FileStamp {
+        size: 4,
+        identity: (7, b"0123456789abcdef", 0),
+        times: [1, 1, 1],
+    }
+    let fingerprint = std.crypto.sha256("aaaa")
+    let started = std.time.Timestamp { ns: 42 }
+    let projected = version_snapshot_hash_memo_insert_result_projection(
+        "project/main.tex", stamp, fingerprint, started
+    )
+    assert projected.0 == "project/main.tex"
+    assert projected.1.stamp == stamp
+    assert projected.1.hash == fingerprint
+    assert projected.1.recorded_at == started
+    let larger = FileStamp {
+        size: 6,
+        ..stamp
+    }
+    let larger_fingerprint = std.crypto.sha256("cccccc")
+    let later = std.time.Timestamp { ns: 43 }
+    let projected_larger = version_snapshot_hash_memo_insert_result_projection(
+        "project/sections/a.tex", larger, larger_fingerprint, later
+    )
+    assert projected_larger.0 == "project/sections/a.tex"
+    assert projected_larger.1.stamp == larger
+    assert projected_larger.1.hash == larger_fingerprint
+    assert projected_larger.1.recorded_at == later
+}

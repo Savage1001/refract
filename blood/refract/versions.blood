@@ -998,3 +998,25 @@ priv fn version_snapshot_hash_memo_hit_result_projection(
 ) -> (u64, str) {
     (stamp.size, hex_digest(fingerprint))
 }
+
+// Pure data projection of native/src/versions.rs snapshot_hash_memo_insert.
+// Caller-supplied path/stamp/fingerprint/read-start state keeps memo locking,
+// memo mutation, filesystem, and App effects out. The returned path and
+// MemoEntry represent insertion data only; generic hash_memo_insert storage
+// and mutation remain separate. recorded_at is the caller-supplied read-start
+// timestamp.
+priv fn version_snapshot_hash_memo_insert_result_projection(
+    path: str,
+    stamp: FileStamp,
+    fingerprint: [u8; 32],
+    read_started_at: std.time.Timestamp
+) -> (str, MemoEntry) {
+    (
+        path.clone(),
+        MemoEntry {
+            stamp: stamp,
+            hash: fingerprint,
+            recorded_at: read_started_at,
+        }
+    )
+}
