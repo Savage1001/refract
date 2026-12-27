@@ -99,3 +99,26 @@ test "window chrome caption corner rounded-scale data matches native" {
     let scaled_four = window_chrome_caption_corner_projection(true, 4.0)
     assert scaled_four.corner == 1.5 && scaled_four.rounded_gate
 }
+
+test "window chrome caption minimize and restore geometry data matches native" {
+    let minimize = window_chrome_caption_geometry_projection(.Minimize, 1.0, 2.0, 1.0, 1.0, 1.0)
+    assert minimize is .Minimize(minimize_bounds) && minimize_bounds.x == 1.0
+        && minimize_bounds.y == 3.0 && minimize_bounds.width == 1.0 && minimize_bounds.height == 1.0
+    let scaled_minimize = window_chrome_caption_geometry_projection(.Minimize, 1.0, 2.0, 10.0, 1.0, 2.0)
+    assert scaled_minimize is .Minimize(scaled_bounds) && scaled_bounds.x == 1.0
+        && scaled_bounds.y == 7.0 && scaled_bounds.width == 10.0 && scaled_bounds.height == 1.0
+    let restore = window_chrome_caption_geometry_projection(.Restore, 1.0, 2.0, 10.0, 1.0, 1.0)
+    assert restore is .Restore(restore_geometry) && restore_geometry.front.x == 1.0
+        && restore_geometry.front.y == 4.0 && restore_geometry.front.width == 8.0
+        && restore_geometry.front.height == 8.0 && restore_geometry.rear.x == 3.0
+        && restore_geometry.rear.y == 2.0 && restore_geometry.rear.width == 8.0
+        && restore_geometry.rear.height == 8.0 && restore_geometry.mask_top.x == 1.0
+        && restore_geometry.mask_top.y == 2.0 && restore_geometry.mask_top.width == 10.0
+        && restore_geometry.mask_top.height == 2.0 && restore_geometry.mask_side.x == 9.0
+        && restore_geometry.mask_side.y == 4.0 && restore_geometry.mask_side.width == 2.0
+        && restore_geometry.mask_side.height == 8.0
+    let scaled_restore = window_chrome_caption_geometry_projection(.Restore, 1.0, 2.0, 10.0, 1.0, 2.0)
+    assert scaled_restore is .Restore(scaled_geometry) && scaled_geometry.front.y == 4.0
+        && scaled_geometry.rear.x == 3.0 && scaled_geometry.mask_side.x == 9.0
+        && scaled_geometry.mask_side.width == 2.0
+}

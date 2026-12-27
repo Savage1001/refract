@@ -232,3 +232,76 @@ priv fn window_chrome_caption_corner_projection(
         rounded_gate: rounded,
     }
 }
+
+// Pure data projection of native/src/window_chrome.rs minimize/restore symbol geometry.
+// Caller-supplied button, origin, extent, stroke, and scale keep GPUI, painting,
+// content masks, rasterization, and App effects out. Other button kinds are refused.
+@derive(Copy, std.Eq)
+priv struct WindowChromeCaptionBounds {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+@derive(Copy, std.Eq)
+priv struct WindowChromeCaptionRestoreGeometry {
+    front: WindowChromeCaptionBounds,
+    rear: WindowChromeCaptionBounds,
+    mask_top: WindowChromeCaptionBounds,
+    mask_side: WindowChromeCaptionBounds,
+}
+
+@derive(Copy, std.Eq)
+priv enum WindowChromeCaptionGeometry {
+    Minimize(WindowChromeCaptionBounds),
+    Restore(WindowChromeCaptionRestoreGeometry),
+}
+
+priv fn window_chrome_caption_geometry_projection(
+    button: WindowChromeCaptionButton,
+    origin_x: f32,
+    origin_y: f32,
+    extent: f32,
+    stroke: f32,
+    scale_factor: f32
+) -> WindowChromeCaptionGeometry requires scale_factor > 0.0 && (button is .Minimize || button is .Restore) {
+    if button is .Minimize {
+        let offset = window_chrome_caption_snap(extent / 2.0, scale_factor)
+        return .Minimize(WindowChromeCaptionBounds {
+            x: origin_x,
+            y: origin_y + offset,
+            width: extent,
+            height: stroke,
+        })
+    } else {
+        let shift = window_chrome_caption_snap(2.0, scale_factor)
+        let side = extent - shift
+        return .Restore(WindowChromeCaptionRestoreGeometry {
+            front: WindowChromeCaptionBounds {
+                x: origin_x,
+                y: origin_y + shift,
+                width: side,
+                height: side,
+            },
+            rear: WindowChromeCaptionBounds {
+                x: origin_x + shift,
+                y: origin_y,
+                width: side,
+                height: side,
+            },
+            mask_top: WindowChromeCaptionBounds {
+                x: origin_x,
+                y: origin_y,
+                width: extent,
+                height: shift,
+            },
+            mask_side: WindowChromeCaptionBounds {
+                x: origin_x + extent - shift,
+                y: origin_y + shift,
+                width: shift,
+                height: side,
+            },
+        })
+    }
+}
