@@ -385,6 +385,20 @@ test "ports project thumbnail cache save stale PNG decision data" {
     assert !no_read_dir.considered && !no_read_dir.valid_stem && !no_read_dir.remove
 }
 
+test "ports project thumbnail cache save stale PNG removal error data" {
+    let skipped = project_thumbnail_stale_png_removal_error_projection(false, 99)
+    assert !skipped.attempted && !skipped.removed && !skipped.ignored_error && skipped.valid
+    let removed = project_thumbnail_stale_png_removal_error_projection(true, 0)
+    assert removed.attempted && removed.removed && !removed.ignored_error && removed.valid
+    let failed = project_thumbnail_stale_png_removal_error_projection(true, 1)
+    assert failed.attempted && !failed.removed && failed.ignored_error && failed.valid
+    let invalid = project_thumbnail_stale_png_removal_error_projection(true, 2)
+    assert invalid.attempted && !invalid.removed && !invalid.ignored_error && !invalid.valid
+    let other_invalid = project_thumbnail_stale_png_removal_error_projection(true, 99)
+    assert other_invalid.attempted && !other_invalid.removed && !other_invalid.ignored_error
+        && !other_invalid.valid
+}
+
 test "ports project thumbnail cache save legacy file removal decision data" {
     let same_path = project_thumbnail_legacy_removal_decision_projection(false, 99)
     assert !same_path.attempted && !same_path.succeeded && !same_path.not_found_ignored

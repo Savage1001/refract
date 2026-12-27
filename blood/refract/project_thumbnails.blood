@@ -720,6 +720,37 @@ priv fn project_thumbnail_stale_png_decision_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs stale-PNG removal errors.
+// Role 0 is removal success and role 1 is removal error; the error is ignored.
+// The outcome is ignored when the caller-supplied removal gate is false; other
+// roles are invalid when an attempt is gated. Filesystem removal and App effects
+// are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailStalePngRemovalErrorProjection {
+    attempted: bool,
+    removed: bool,
+    ignored_error: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_stale_png_removal_error_projection(
+    remove_gate: bool,
+    remove_outcome: u64
+) -> ProjectThumbnailStalePngRemovalErrorProjection {
+    let attempted = remove_gate
+    let succeeded = remove_outcome == 0
+    let failed = remove_outcome == 1
+    let valid = !attempted || succeeded || failed
+    let removed = attempted && valid && succeeded
+    let ignored_error = attempted && valid && failed
+    return ProjectThumbnailStalePngRemovalErrorProjection {
+        attempted: attempted,
+        removed: removed,
+        ignored_error: ignored_error,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs legacy-file removal decision data.
 // Outcome 0 is success, 1 is NotFound, and 2 is another error; the outcome is ignored
 // when paths are equal. Caller-supplied gates keep filesystem removal and App effects out.
