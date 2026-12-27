@@ -840,3 +840,12 @@ test "ports version snapshot plain-hashing error gate data" {
     assert !open_failed_ignored.hash_succeeded && !open_failed_ignored.result_returned
     assert open_failed_ignored.error_propagated
 }
+
+test "ports version snapshot memo-miss hashing error gate data" {
+    let hash_succeeded = version_snapshot_memo_miss_hash_error_gate_projection(true)
+    assert hash_succeeded.hash_succeeded && hash_succeeded.result_returned
+    assert !hash_succeeded.error_propagated
+    let hash_failed = version_snapshot_memo_miss_hash_error_gate_projection(false)
+    assert !hash_failed.hash_succeeded && !hash_failed.result_returned
+    assert hash_failed.error_propagated
+}

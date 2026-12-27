@@ -1397,3 +1397,29 @@ priv fn version_snapshot_plain_hash_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_fingerprint
+// memo-miss hashing error gate. Caller-supplied hash outcome keeps memo-miss
+// file reading/hashing, memo insertion, filesystem, and App effects out. The
+// existing memo file-open/stamp acquisition, hash-memo hit/insertion gates, and
+// plain-hashing error gate remain separate. result_returned and
+// error_propagated are data only; no file reading, hashing, memo mutation, or
+// error effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotMemoMissHashErrorProjection {
+    hash_succeeded: bool,
+    result_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_memo_miss_hash_error_gate_projection(
+    hash_ok: bool
+) -> VersionSnapshotMemoMissHashErrorProjection {
+    let result_returned = hash_ok
+    let error_propagated = !hash_ok
+    return VersionSnapshotMemoMissHashErrorProjection {
+        hash_succeeded: hash_ok,
+        result_returned: result_returned,
+        error_propagated: error_propagated,
+    }
+}
