@@ -320,3 +320,10 @@ test "ports compile hold-test-build scalar data" {
     assert !already_held.cancel_initial && already_held.finished_present
         && already_held.release_present
 }
+
+test "ports compile request-build branch gate data" {
+    assert compile_request_build_branch_projection(true, true) is .Stop
+    assert compile_request_build_branch_projection(true, false) is .Stop
+    assert compile_request_build_branch_projection(false, true) is .Selection
+    assert compile_request_build_branch_projection(false, false) is .Idle
+}

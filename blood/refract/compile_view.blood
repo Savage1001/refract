@@ -527,3 +527,23 @@ priv fn compile_hold_test_build_projection(
         release_present: true,
     }
 }
+
+// Pure data projection of native/src/compile_view.rs Library::request_build branch gate.
+// Caller-supplied build-task/selection state keeps stop/invalidate/force/flush/start,
+// compiler, window, GPUI, App, and notification effects out; only branch selection
+// is represented.
+@derive(Copy, std.Eq)
+priv enum CompileRequestBuildBranch {
+    Stop,
+    Selection,
+    Idle,
+}
+
+priv fn compile_request_build_branch_projection(
+    build_task_present: bool,
+    selection_present: bool
+) -> CompileRequestBuildBranch {
+    if build_task_present { return .Stop }
+    if selection_present { return .Selection }
+    .Idle
+}
