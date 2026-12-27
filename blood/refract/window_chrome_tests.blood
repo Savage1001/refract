@@ -55,3 +55,18 @@ test "window chrome caption id/label and invoke commands match native" {
     assert !absent.post_gate && !absent.close_gate
         && absent.message == 0 && absent.command == 0
 }
+
+test "window chrome caption symbol snapping data matches native" {
+    let unit = window_chrome_caption_snap_projection(1.25, 2.75, 1.0)
+    assert unit.origin_x == 1.0 && unit.origin_y == 3.0
+        && unit.extent == 10.0 && unit.stroke == 1.0
+    let scaled = window_chrome_caption_snap_projection(0.75, 1.25, 2.0)
+    assert scaled.origin_x == 1.0 && scaled.origin_y == 1.5
+        && scaled.extent == 10.0 && scaled.stroke == 1.0
+    let negative_tie = window_chrome_caption_snap_projection(-0.5, -1.5, 1.0)
+    assert negative_tie.origin_x == -1.0 && negative_tie.origin_y == -2.0
+        && negative_tie.extent == 10.0 && negative_tie.stroke == 1.0
+    let scaled_four = window_chrome_caption_snap_projection(0.375, 0.625, 4.0)
+    assert scaled_four.origin_x == 0.5 && scaled_four.origin_y == 0.75
+        && scaled_four.extent == 10.0 && scaled_four.stroke == 1.0
+}

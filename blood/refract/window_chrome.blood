@@ -142,3 +142,33 @@ priv fn window_chrome_caption_command_projection(
         close_gate: close_gate,
     }
 }
+
+// Pure data projection of native/src/window_chrome.rs paint_symbol snapping.
+// Caller-supplied bounds and scale factor keep GPUI, painting, rasterization, and App effects out.
+priv fn window_chrome_caption_snap(
+    value: f32,
+    scale_factor: f32
+) -> f32 requires scale_factor > 0.0 {
+    std.f32.round(value * scale_factor) / scale_factor
+}
+
+@derive(Copy, std.Eq)
+priv struct WindowChromeCaptionSnapProjection {
+    origin_x: f32,
+    origin_y: f32,
+    extent: f32,
+    stroke: f32,
+}
+
+priv fn window_chrome_caption_snap_projection(
+    left: f32,
+    top: f32,
+    scale_factor: f32
+) -> WindowChromeCaptionSnapProjection requires scale_factor > 0.0 {
+    return WindowChromeCaptionSnapProjection {
+        origin_x: window_chrome_caption_snap(left, scale_factor),
+        origin_y: window_chrome_caption_snap(top, scale_factor),
+        extent: window_chrome_caption_snap(WINDOW_CHROME_SYMBOL_SIZE, scale_factor),
+        stroke: window_chrome_caption_snap(1.0, scale_factor),
+    }
+}
