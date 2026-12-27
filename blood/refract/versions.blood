@@ -975,6 +975,20 @@ priv fn version_snapshot_memo_read_start_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs copy_and_hash_bytes.
+// Caller-supplied copied size/fingerprint outcomes keep input.read, output.write_all,
+// Sha256::new/update/finalize, chunk allocation, filesystem, ZIP, and App effects out.
+// The returned (size, fingerprint) represents Ok((size, fingerprint)) as data only;
+// no reading, writing, hashing, filesystem, ZIP, or App effect is performed. The
+// copy_and_hash hex-result mapping and existing snapshot plain/memo hashing
+// projections remain separate.
+priv fn version_copy_and_hash_bytes_value_projection(
+    size: u64,
+    fingerprint: [u8; 32]
+) -> (u64, [u8; 32]) {
+    (size, fingerprint)
+}
+
 // Pure data projection of native/src/versions.rs snapshot_fingerprint plain
 // hashing fallback result. Caller-supplied size/fingerprint state keeps file
 // opening, hashing, filesystem, and App effects out. hex_digest represents

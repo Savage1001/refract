@@ -581,6 +581,15 @@ test "ports version snapshot memo read-start timestamp data" {
     assert projected_later.read_started_at == later && projected_later.recorded_at == later
 }
 
+test "ports version copy-and-hash-bytes value projection" {
+    let fingerprint = b"0123456789abcdef0123456789abcdef"
+    let projected = version_copy_and_hash_bytes_value_projection(3, fingerprint)
+    assert projected.0 == 3 && projected.1 == fingerprint
+    let reversed = b"abcdef0123456789abcdef0123456789"
+    let projected_reversed = version_copy_and_hash_bytes_value_projection(5, reversed)
+    assert projected_reversed.0 == 5 && projected_reversed.1 == reversed
+}
+
 test "ports version snapshot plain-hashing fallback data" {
     let fingerprint = b"0123456789abcdef0123456789abcdef"
     let projected = version_snapshot_plain_hash_projection(3, fingerprint)
