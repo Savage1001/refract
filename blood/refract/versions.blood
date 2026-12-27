@@ -3211,6 +3211,53 @@ priv fn version_manifest_id_mismatch_error_detail_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs read_manifest
+// non-regular-file InvalidData error detail. Caller-supplied regular-file/kind/detail
+// outcomes are data only and keep path construction, metadata reading, file
+// reading, JSON decoding, filesystem, and App effects out.
+// not_regular represents !path.symlink_metadata()?.is_file() as data only;
+// invalid_data_kind, detail_matched, error_constructed, and error_returned represent
+// the native InvalidData kind, fixed Invalid version manifest detail, io::Error::new,
+// and direct Err as data only when the path is not a regular file. kind_supplied/
+// detail_supplied are caller data and do not gate those native results. Existing
+// metadata/read/decode/id-check gates, ID-mismatch error detail, manifest result,
+// and generic error projections remain separate; no path construction, metadata
+// check, file reading, JSON decoding, filesystem, error construction, or App effect
+// is performed.
+@derive(Copy, std.Eq)
+priv struct VersionManifestNotRegularErrorProjection {
+    regular_file: bool,
+    kind_supplied: bool,
+    detail_supplied: bool,
+    not_regular: bool,
+    invalid_data_kind: bool,
+    detail_matched: bool,
+    error_constructed: bool,
+    error_returned: bool,
+}
+
+priv fn version_manifest_not_regular_error_detail_projection(
+    regular_file: bool,
+    kind_supplied: bool,
+    detail_supplied: bool
+) -> VersionManifestNotRegularErrorProjection {
+    let not_regular = !regular_file
+    let invalid_data_kind = not_regular
+    let detail_matched = not_regular
+    let error_constructed = not_regular
+    let error_returned = not_regular
+    return VersionManifestNotRegularErrorProjection {
+        regular_file: regular_file,
+        kind_supplied: kind_supplied,
+        detail_supplied: detail_supplied,
+        not_regular: not_regular,
+        invalid_data_kind: invalid_data_kind,
+        detail_matched: detail_matched,
+        error_constructed: error_constructed,
+        error_returned: error_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs version_folder create/metadata error gate.
 // Caller-supplied create-requested/create-dir/already-exists/metadata/target-is-dir outcomes are data only and keep
 // folder.join, fs::create_dir, target.symlink_metadata, path validation, filesystem, and App effects out.

@@ -1586,6 +1586,33 @@ test "ports version manifest read ID-mismatch InvalidData error detail data proj
     assert !matched_without_outcomes.error_constructed && !matched_without_outcomes.error_returned
 }
 
+test "ports version manifest read non-regular-file InvalidData error detail data projection" {
+    let ready = version_manifest_not_regular_error_detail_projection(false, true, true)
+    assert !ready.regular_file && ready.kind_supplied && ready.detail_supplied
+    assert ready.not_regular && ready.invalid_data_kind && ready.detail_matched
+    assert ready.error_constructed && ready.error_returned
+    let regular = version_manifest_not_regular_error_detail_projection(true, true, true)
+    assert regular.regular_file && regular.kind_supplied && regular.detail_supplied
+    assert !regular.not_regular && !regular.invalid_data_kind && !regular.detail_matched
+    assert !regular.error_constructed && !regular.error_returned
+    let kind_only = version_manifest_not_regular_error_detail_projection(false, true, false)
+    assert !kind_only.regular_file && kind_only.kind_supplied && !kind_only.detail_supplied
+    assert kind_only.not_regular && kind_only.invalid_data_kind && kind_only.detail_matched
+    assert kind_only.error_constructed && kind_only.error_returned
+    let detail_only = version_manifest_not_regular_error_detail_projection(false, false, true)
+    assert !detail_only.regular_file && !detail_only.kind_supplied && detail_only.detail_supplied
+    assert detail_only.not_regular && detail_only.invalid_data_kind && detail_only.detail_matched
+    assert detail_only.error_constructed && detail_only.error_returned
+    let without_outcomes = version_manifest_not_regular_error_detail_projection(false, false, false)
+    assert !without_outcomes.regular_file && !without_outcomes.kind_supplied && !without_outcomes.detail_supplied
+    assert without_outcomes.not_regular && without_outcomes.invalid_data_kind && without_outcomes.detail_matched
+    assert without_outcomes.error_constructed && without_outcomes.error_returned
+    let regular_without_outcomes = version_manifest_not_regular_error_detail_projection(true, false, false)
+    assert regular_without_outcomes.regular_file && !regular_without_outcomes.kind_supplied && !regular_without_outcomes.detail_supplied
+    assert !regular_without_outcomes.not_regular && !regular_without_outcomes.invalid_data_kind && !regular_without_outcomes.detail_matched
+    assert !regular_without_outcomes.error_constructed && !regular_without_outcomes.error_returned
+}
+
 test "ports version snapshot project value projection" {
     let ordinary = VersionSnapshotInnerResult {
         version: sample_version("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "2026-12-27T00:00:00.000Z", 7),
