@@ -1639,6 +1639,32 @@ test "ports version restore-file recovery fingerprint verification data projecti
     assert zero.take_called && zero.take_limit == 1 && zero.fingerprint_matched && !zero.error_returned
 }
 
+test "ports version restore-file created-folders parent/ensure data projection" {
+    let no_parent = version_restore_created_folders_projection(true, false, true, true)
+    assert no_parent.created_attempted && no_parent.created_succeeded && !no_parent.created_failed
+    assert !no_parent.parent_attempted && !no_parent.path_attempted && !no_parent.ensure_attempted
+    assert !no_parent.error_propagated && !no_parent.error_returned && no_parent.later_continue
+    let created_failed = version_restore_created_folders_projection(false, true, true, true)
+    assert created_failed.created_attempted && !created_failed.created_succeeded && created_failed.created_failed
+    assert !created_failed.parent_attempted && !created_failed.path_attempted && !created_failed.ensure_attempted
+    assert created_failed.error_propagated && created_failed.error_returned && !created_failed.later_continue
+    let ready = version_restore_created_folders_projection(true, true, true, true)
+    assert ready.created_succeeded && ready.parent_attempted
+    assert ready.path_attempted && ready.path_succeeded && !ready.path_failed && !ready.path_error
+    assert ready.ensure_attempted && ready.ensure_succeeded && !ready.ensure_failed
+    assert !ready.error_propagated && !ready.error_returned && ready.later_continue
+    let path_invalid = version_restore_created_folders_projection(true, true, false, true)
+    assert path_invalid.created_succeeded && path_invalid.parent_attempted
+    assert path_invalid.path_attempted && !path_invalid.path_succeeded && path_invalid.path_failed && path_invalid.path_error
+    assert !path_invalid.ensure_attempted && !path_invalid.ensure_succeeded && !path_invalid.ensure_failed
+    assert !path_invalid.error_propagated && path_invalid.error_returned && !path_invalid.later_continue
+    let ensure_failed = version_restore_created_folders_projection(true, true, true, false)
+    assert ensure_failed.created_succeeded && ensure_failed.parent_attempted
+    assert ensure_failed.path_succeeded && !ensure_failed.path_failed && !ensure_failed.path_error
+    assert ensure_failed.ensure_attempted && !ensure_failed.ensure_succeeded && ensure_failed.ensure_failed
+    assert ensure_failed.error_propagated && ensure_failed.error_returned && !ensure_failed.later_continue
+}
+
 test "ports version compare-project file classification data projection" {
     let changed_by_size = version_compare_file_projection(true, true, false, true, true)
     assert changed_by_size.size_checked && !changed_by_size.size_matches

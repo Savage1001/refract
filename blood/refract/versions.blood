@@ -3042,6 +3042,82 @@ priv fn version_restore_recovery_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file created-folders parent/ensure gate.
+// Caller-supplied created-folders/new/parent-path/ensure outcomes are data only and keep
+// CreatedFolders::new, name.rsplit_once, ProjectFilePath::new/map_err, created_folders.ensure,
+// folder creation, filesystem, path validation, and App effects out. created_* represent
+// CreatedFolders::new(...)? as data only; parent_attempted represents name.rsplit_once('/') presence
+// after creation as data only; path_* represent ProjectFilePath::new/map_err InvalidData as data only;
+// ensure_* represent created_folders.ensure(&parent)? as data only; path_error represents the mapped
+// InvalidData Err as data only; error_propagated combines created/ensure ? errors, error_returned
+// combines propagated and path errors, and later_continue represents current recheck continuation as
+// data only. Existing recovery fingerprint gate, comment-stage planning, current-permissions/sync gate,
+// open_restore_target, snapshot_restore_backup, and generic created-folders/path projections remain
+// separate; no folder creation, filesystem, path validation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreCreatedFoldersProjection {
+    created_ok: bool,
+    parent_present: bool,
+    parent_path_ok: bool,
+    ensure_ok: bool,
+    created_attempted: bool,
+    created_succeeded: bool,
+    created_failed: bool,
+    parent_attempted: bool,
+    path_attempted: bool,
+    path_succeeded: bool,
+    path_failed: bool,
+    path_error: bool,
+    ensure_attempted: bool,
+    ensure_succeeded: bool,
+    ensure_failed: bool,
+    error_propagated: bool,
+    error_returned: bool,
+    later_continue: bool,
+}
+
+priv fn version_restore_created_folders_projection(
+    created_ok: bool,
+    parent_present: bool,
+    parent_path_ok: bool,
+    ensure_ok: bool
+) -> VersionRestoreCreatedFoldersProjection {
+    let created_attempted = true
+    let created_succeeded = created_attempted && created_ok
+    let created_failed = created_attempted && !created_ok
+    let parent_attempted = parent_present && created_succeeded
+    let path_attempted = parent_attempted
+    let path_succeeded = path_attempted && parent_path_ok
+    let path_failed = path_attempted && !parent_path_ok
+    let path_error = path_failed
+    let ensure_attempted = path_succeeded
+    let ensure_succeeded = ensure_attempted && ensure_ok
+    let ensure_failed = ensure_attempted && !ensure_ok
+    let error_propagated = created_failed || ensure_failed
+    let error_returned = error_propagated || path_error
+    let later_continue = !error_returned
+    return VersionRestoreCreatedFoldersProjection {
+        created_ok: created_ok,
+        parent_present: parent_present,
+        parent_path_ok: parent_path_ok,
+        ensure_ok: ensure_ok,
+        created_attempted: created_attempted,
+        created_succeeded: created_succeeded,
+        created_failed: created_failed,
+        parent_attempted: parent_attempted,
+        path_attempted: path_attempted,
+        path_succeeded: path_succeeded,
+        path_failed: path_failed,
+        path_error: path_error,
+        ensure_attempted: ensure_attempted,
+        ensure_succeeded: ensure_succeeded,
+        ensure_failed: ensure_failed,
+        error_propagated: error_propagated,
+        error_returned: error_returned,
+        later_continue: later_continue,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,
