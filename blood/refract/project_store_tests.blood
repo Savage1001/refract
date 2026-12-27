@@ -619,6 +619,31 @@ test "ports save_source stage_file read-only gate data" {
     assert missing_parent_ignored_metadata_and_readonly.error_propagated
 }
 
+test "ports stage_file success value data" {
+    let ordinary: Vec<u8> = []
+    ordinary.push(65)
+    ordinary.push(66)
+    let ordinary_value = project_stage_file_value_projection("main.tex", ordinary, false, true)
+    assert ordinary_value.target == "main.tex"
+    assert ordinary_value.content.len() == 2 && ordinary_value.content[0] == 65 && ordinary_value.content[1] == 66
+    assert !ordinary_value.permissions_readonly && ordinary_value.returned
+    let empty: Vec<u8> = []
+    let empty_value = project_stage_file_value_projection("sections/chapter.tex", empty, false, true)
+    assert empty_value.target == "sections/chapter.tex" && empty_value.content.len() == 0
+    assert !empty_value.permissions_readonly && empty_value.returned
+    let readonly: Vec<u8> = []
+    readonly.push(0)
+    readonly.push(255)
+    let readonly_value = project_stage_file_value_projection("readonly.dat", readonly, true, true)
+    assert readonly_value.target == "readonly.dat"
+    assert readonly_value.content.len() == 2 && readonly_value.content[0] == 0 && readonly_value.content[1] == 255
+    assert readonly_value.permissions_readonly && !readonly_value.returned
+    let unstaged: Vec<u8> = []
+    let unstaged_value = project_stage_file_value_projection("unstaged.dat", unstaged, false, false)
+    assert unstaged_value.target == "unstaged.dat" && unstaged_value.content.len() == 0
+    assert !unstaged_value.permissions_readonly && !unstaged_value.returned
+}
+
 test "ports save_source comments plan gate data" {
     let no_comments = project_save_source_comments_plan_gate_projection(false, true, true, true)
     assert !no_comments.original_comments_present && !no_comments.path_attempted && !no_comments.path_valid

@@ -1087,6 +1087,40 @@ priv fn project_save_source_stage_file_read_only_gate_projection(
     }
 }
 
+// Pure data projection of native/src/project_store.rs stage_file success value.
+// Caller-supplied staged target/content/permissions outcomes keep target.parent,
+// fs::metadata, permissions.readonly, tempfile::Builder, prefix, tempfile_in,
+// write_all, set_permissions, sync_all, NamedTempFile, staging, persisting,
+// filesystem, and App effects out. Existing
+// project_save_source_stage_file_read_only_gate_projection and generic thumbnail
+// atomic-write staging projections remain separate. target.clone() and
+// content.clone() represent the successful staged value as data only;
+// permissions_readonly represents the native readonly rejection as data only;
+// returned represents Ok(file) only when staged and writable as data only. No
+// tempfile creation, writing, permission changes, syncing, persisting, filesystem,
+// or App effect is performed.
+@derive(std.Eq)
+priv struct ProjectStageFileValueProjection {
+    target: str,
+    content: Vec<u8>,
+    permissions_readonly: bool,
+    returned: bool,
+}
+
+priv fn project_stage_file_value_projection(
+    target: str,
+    content: Vec<u8>,
+    permissions_readonly: bool,
+    staged: bool
+) -> ProjectStageFileValueProjection {
+    return ProjectStageFileValueProjection {
+        target: target.clone(),
+        content: content.clone(),
+        permissions_readonly: permissions_readonly,
+        returned: staged && !permissions_readonly,
+    }
+}
+
 // Pure data projection of native/src/project_store.rs save_source
 // comments plan error gate. Caller-supplied comments/path/plan outcomes keep
 // read_comments_file, original_comments matching, folder.join,
