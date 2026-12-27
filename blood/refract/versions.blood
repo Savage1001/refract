@@ -3542,3 +3542,44 @@ priv fn version_archive_legacy_read_projection(
         error_returned: error_returned,
     }
 }
+
+// Pure data projection of native/src/versions.rs verify_version_archive legacy
+// digest finalization/mismatch gate. Caller-supplied digest equality keeps
+// legacy.finalize, hex formatting/collection, hashing, filesystem, ZIP reading,
+// v2 copy_and_hash, and App effects out. Finalize and hex formatting are
+// infallible and represented as data only. Existing legacy entry-reading,
+// layout/v2-match, v2 copy_and_hash, and generic snapshot fingerprint projections
+// remain separate. digest_mismatch_error represents the direct Err branch;
+// ok_returned represents Ok(()) as data only. No filesystem, ZIP reading,
+// hashing, hex formatting, error construction, or App effect is performed.
+@derive(Copy)
+priv struct VersionArchiveLegacyDigestProjection {
+    finalize_called: bool,
+    hex_formatted: bool,
+    digest_compared: bool,
+    digest_match: bool,
+    digest_mismatch_error: bool,
+    ok_returned: bool,
+    error_returned: bool,
+}
+
+priv fn version_archive_legacy_digest_projection(
+    digest_equal: bool
+) -> VersionArchiveLegacyDigestProjection {
+    let finalize_called = true
+    let hex_formatted = finalize_called
+    let digest_compared = hex_formatted
+    let digest_match = digest_compared && digest_equal
+    let digest_mismatch_error = digest_compared && !digest_equal
+    let ok_returned = digest_match
+    let error_returned = digest_mismatch_error
+    return VersionArchiveLegacyDigestProjection {
+        finalize_called: finalize_called,
+        hex_formatted: hex_formatted,
+        digest_compared: digest_compared,
+        digest_match: digest_match,
+        digest_mismatch_error: digest_mismatch_error,
+        ok_returned: ok_returned,
+        error_returned: error_returned,
+    }
+}

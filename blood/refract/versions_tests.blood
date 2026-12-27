@@ -1872,3 +1872,14 @@ test "ports version archive-legacy-read error-gate data projection" {
     assert !read_continued.invalid_size_error && !read_continued.digest_reading_ready
     assert !read_continued.error_propagated && !read_continued.error_returned
 }
+
+test "ports version archive-legacy-digest error-gate data projection" {
+    let matched = version_archive_legacy_digest_projection(true)
+    assert matched.finalize_called && matched.hex_formatted && matched.digest_compared
+    assert matched.digest_match && !matched.digest_mismatch_error
+    assert matched.ok_returned && !matched.error_returned
+    let mismatch = version_archive_legacy_digest_projection(false)
+    assert mismatch.finalize_called && mismatch.hex_formatted && mismatch.digest_compared
+    assert !mismatch.digest_match && mismatch.digest_mismatch_error
+    assert !mismatch.ok_returned && mismatch.error_returned
+}
