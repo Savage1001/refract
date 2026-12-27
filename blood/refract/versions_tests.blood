@@ -718,3 +718,26 @@ test "ports version snapshot archive per-file start/open error gate data" {
     assert !start_failed_ignored.file_open_succeeded && !start_failed_ignored.copy_hash_attempted
     assert start_failed_ignored.error_propagated
 }
+
+test "ports version snapshot manifest staging error gate data" {
+    let all_succeeded = version_snapshot_manifest_staging_gate_projection(true, true, true)
+    assert all_succeeded.tempfile_succeeded && all_succeeded.write_attempted
+    assert all_succeeded.write_succeeded && all_succeeded.sync_attempted
+    assert all_succeeded.sync_succeeded && all_succeeded.archive_persist_attempted
+    assert !all_succeeded.error_propagated
+    let write_failed = version_snapshot_manifest_staging_gate_projection(true, false, true)
+    assert write_failed.tempfile_succeeded && write_failed.write_attempted
+    assert !write_failed.write_succeeded && !write_failed.sync_attempted
+    assert !write_failed.sync_succeeded && !write_failed.archive_persist_attempted
+    assert write_failed.error_propagated
+    let sync_failed = version_snapshot_manifest_staging_gate_projection(true, true, false)
+    assert sync_failed.tempfile_succeeded && sync_failed.write_attempted
+    assert sync_failed.write_succeeded && sync_failed.sync_attempted
+    assert !sync_failed.sync_succeeded && !sync_failed.archive_persist_attempted
+    assert sync_failed.error_propagated
+    let tempfile_failed = version_snapshot_manifest_staging_gate_projection(false, true, true)
+    assert !tempfile_failed.tempfile_succeeded && !tempfile_failed.write_attempted
+    assert !tempfile_failed.write_succeeded && !tempfile_failed.sync_attempted
+    assert !tempfile_failed.sync_succeeded && !tempfile_failed.archive_persist_attempted
+    assert tempfile_failed.error_propagated
+}

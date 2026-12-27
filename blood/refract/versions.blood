@@ -1157,3 +1157,44 @@ priv fn version_snapshot_archive_file_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// manifest tempfile/write/sync staging error gate. Caller-supplied
+// tempfile/write/sync outcomes keep tempfile creation, manifest writing,
+// syncing, persisting, filesystem, and App effects out. Manifest
+// serialization/size-limit and archive/manifest persist gates remain
+// separate, as do generic thumbnail atomic-write early-step projections.
+// archive_persist_attempted and error_propagated are data only; no staging,
+// persistence, filesystem, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotManifestStagingProjection {
+    tempfile_succeeded: bool,
+    write_attempted: bool,
+    write_succeeded: bool,
+    sync_attempted: bool,
+    sync_succeeded: bool,
+    archive_persist_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_manifest_staging_gate_projection(
+    tempfile_ok: bool,
+    write_ok: bool,
+    sync_ok: bool
+) -> VersionSnapshotManifestStagingProjection {
+    let write_attempted = tempfile_ok
+    let write_succeeded = write_attempted && write_ok
+    let sync_attempted = write_succeeded
+    let sync_succeeded = sync_attempted && sync_ok
+    let archive_persist_attempted = sync_succeeded
+    let error_propagated = !tempfile_ok || (write_attempted && !write_ok) || (sync_attempted && !sync_ok)
+    return VersionSnapshotManifestStagingProjection {
+        tempfile_succeeded: tempfile_ok,
+        write_attempted: write_attempted,
+        write_succeeded: write_succeeded,
+        sync_attempted: sync_attempted,
+        sync_succeeded: sync_succeeded,
+        archive_persist_attempted: archive_persist_attempted,
+        error_propagated: error_propagated,
+    }
+}
