@@ -1466,6 +1466,75 @@ test "ports version restore-file unchanged-current decision data projection" {
     assert !no_before_equal.unchanged_current && !no_before_equal.backup_branch && no_before_equal.later_continue
 }
 
+test "ports version restore-file current-permissions and staged-sync error-gate data projection" {
+    let no_current = version_restore_permissions_sync_projection(false, true, false, true, true)
+    assert !no_current.current_present && no_current.metadata_ok && !no_current.readonly
+    assert no_current.set_permissions_ok && no_current.sync_ok
+    assert !no_current.metadata_attempted && !no_current.metadata_succeeded && !no_current.metadata_failed
+    assert !no_current.readonly_attempted && !no_current.readonly_error
+    assert !no_current.set_permissions_attempted && !no_current.set_permissions_succeeded
+    assert !no_current.set_permissions_failed && no_current.sync_attempted && no_current.sync_succeeded
+    assert !no_current.sync_failed && !no_current.error_propagated && !no_current.error_returned
+    assert no_current.later_continue
+    let current_ready = version_restore_permissions_sync_projection(true, true, false, true, true)
+    assert current_ready.current_present && current_ready.metadata_ok && !current_ready.readonly
+    assert current_ready.set_permissions_ok && current_ready.sync_ok
+    assert current_ready.metadata_attempted && current_ready.metadata_succeeded && !current_ready.metadata_failed
+    assert current_ready.readonly_attempted && !current_ready.readonly_error
+    assert current_ready.set_permissions_attempted && current_ready.set_permissions_succeeded
+    assert !current_ready.set_permissions_failed && current_ready.sync_attempted && current_ready.sync_succeeded
+    assert !current_ready.sync_failed && !current_ready.error_propagated && !current_ready.error_returned
+    assert current_ready.later_continue
+    let metadata_failed = version_restore_permissions_sync_projection(true, false, false, true, true)
+    assert metadata_failed.current_present && !metadata_failed.metadata_ok && !metadata_failed.readonly
+    assert metadata_failed.set_permissions_ok && metadata_failed.sync_ok
+    assert metadata_failed.metadata_attempted && !metadata_failed.metadata_succeeded && metadata_failed.metadata_failed
+    assert !metadata_failed.readonly_attempted && !metadata_failed.readonly_error
+    assert !metadata_failed.set_permissions_attempted && !metadata_failed.set_permissions_succeeded
+    assert !metadata_failed.set_permissions_failed && !metadata_failed.sync_attempted
+    assert !metadata_failed.sync_succeeded && !metadata_failed.sync_failed
+    assert metadata_failed.error_propagated && metadata_failed.error_returned && !metadata_failed.later_continue
+    let readonly = version_restore_permissions_sync_projection(true, true, true, true, true)
+    assert readonly.current_present && readonly.metadata_ok && readonly.readonly
+    assert readonly.set_permissions_ok && readonly.sync_ok
+    assert readonly.metadata_attempted && readonly.metadata_succeeded && !readonly.metadata_failed
+    assert readonly.readonly_attempted && readonly.readonly_error
+    assert !readonly.set_permissions_attempted && !readonly.set_permissions_succeeded
+    assert !readonly.set_permissions_failed && !readonly.sync_attempted && !readonly.sync_succeeded
+    assert !readonly.sync_failed && !readonly.error_propagated && readonly.error_returned
+    assert !readonly.later_continue
+    let set_permissions_failed = version_restore_permissions_sync_projection(true, true, false, false, true)
+    assert set_permissions_failed.current_present && set_permissions_failed.metadata_ok
+    assert !set_permissions_failed.readonly && !set_permissions_failed.set_permissions_ok && set_permissions_failed.sync_ok
+    assert set_permissions_failed.metadata_attempted && set_permissions_failed.metadata_succeeded
+    assert !set_permissions_failed.metadata_failed && set_permissions_failed.readonly_attempted
+    assert !set_permissions_failed.readonly_error && set_permissions_failed.set_permissions_attempted
+    assert !set_permissions_failed.set_permissions_succeeded && set_permissions_failed.set_permissions_failed
+    assert !set_permissions_failed.sync_attempted && !set_permissions_failed.sync_succeeded
+    assert !set_permissions_failed.sync_failed && set_permissions_failed.error_propagated
+    assert set_permissions_failed.error_returned && !set_permissions_failed.later_continue
+    let sync_failed = version_restore_permissions_sync_projection(true, true, false, true, false)
+    assert sync_failed.current_present && sync_failed.metadata_ok && !sync_failed.readonly
+    assert sync_failed.set_permissions_ok && !sync_failed.sync_ok
+    assert sync_failed.metadata_attempted && sync_failed.metadata_succeeded && !sync_failed.metadata_failed
+    assert sync_failed.readonly_attempted && !sync_failed.readonly_error
+    assert sync_failed.set_permissions_attempted && sync_failed.set_permissions_succeeded
+    assert !sync_failed.set_permissions_failed && sync_failed.sync_attempted && !sync_failed.sync_succeeded
+    assert sync_failed.sync_failed && sync_failed.error_propagated && sync_failed.error_returned
+    assert !sync_failed.later_continue
+    let no_current_sync_failed = version_restore_permissions_sync_projection(false, true, false, true, false)
+    assert !no_current_sync_failed.current_present && no_current_sync_failed.metadata_ok
+    assert !no_current_sync_failed.readonly && no_current_sync_failed.set_permissions_ok
+    assert !no_current_sync_failed.sync_ok && !no_current_sync_failed.metadata_attempted
+    assert !no_current_sync_failed.metadata_succeeded && !no_current_sync_failed.metadata_failed
+    assert !no_current_sync_failed.readonly_attempted && !no_current_sync_failed.readonly_error
+    assert !no_current_sync_failed.set_permissions_attempted && !no_current_sync_failed.set_permissions_succeeded
+    assert !no_current_sync_failed.set_permissions_failed && no_current_sync_failed.sync_attempted
+    assert !no_current_sync_failed.sync_succeeded && no_current_sync_failed.sync_failed
+    assert no_current_sync_failed.error_propagated && no_current_sync_failed.error_returned
+    assert !no_current_sync_failed.later_continue
+}
+
 test "ports version compare-project file classification data projection" {
     let changed_by_size = version_compare_file_projection(true, true, false, true, true)
     assert changed_by_size.size_checked && !changed_by_size.size_matches

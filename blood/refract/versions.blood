@@ -2743,6 +2743,86 @@ priv fn version_restore_unchanged_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file current-permissions
+// and staged-sync error gates. Caller-supplied current-presence/metadata/readonly/
+// set-permissions/sync outcomes are data only and keep current.metadata, permissions.readonly,
+// staged.as_file().set_permissions, staged.as_file().sync_all, filesystem, permission changes,
+// syncing, and App effects out. metadata_attempted/metadata_succeeded/metadata_failed represent
+// current.metadata()? continuation as data only; readonly_attempted/readonly_error represent
+// the direct PermissionDenied branch as data only; set_permissions_* represent set_permissions(...)?
+// as data only; sync_* represent staged.as_file().sync_all()? as data only; error_propagated
+// combines ? errors, error_returned combines direct and propagated errors, and later_continue
+// represents drop(current) and later restore persistence as data only. Existing unchanged-current
+// decision, staged-size gate, open_restore_target, snapshot_restore_backup, generic project_store
+// read-only and thumbnail atomic-write sync projections, and later restore persistence projections
+// remain separate; no filesystem, metadata, permission, sync, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestorePermissionsSyncProjection {
+    current_present: bool,
+    metadata_ok: bool,
+    readonly: bool,
+    set_permissions_ok: bool,
+    sync_ok: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_failed: bool,
+    readonly_attempted: bool,
+    readonly_error: bool,
+    set_permissions_attempted: bool,
+    set_permissions_succeeded: bool,
+    set_permissions_failed: bool,
+    sync_attempted: bool,
+    sync_succeeded: bool,
+    sync_failed: bool,
+    error_propagated: bool,
+    error_returned: bool,
+    later_continue: bool,
+}
+
+priv fn version_restore_permissions_sync_projection(
+    current_present: bool,
+    metadata_ok: bool,
+    readonly: bool,
+    set_permissions_ok: bool,
+    sync_ok: bool
+) -> VersionRestorePermissionsSyncProjection {
+    let metadata_attempted = current_present
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let readonly_attempted = metadata_succeeded
+    let readonly_error = readonly_attempted && readonly
+    let set_permissions_attempted = readonly_attempted && !readonly
+    let set_permissions_succeeded = set_permissions_attempted && set_permissions_ok
+    let set_permissions_failed = set_permissions_attempted && !set_permissions_ok
+    let sync_attempted = !metadata_failed && !readonly_error && !set_permissions_failed
+    let sync_succeeded = sync_attempted && sync_ok
+    let sync_failed = sync_attempted && !sync_ok
+    let error_propagated = metadata_failed || set_permissions_failed || sync_failed
+    let error_returned = error_propagated || readonly_error
+    let later_continue = !error_returned
+    return VersionRestorePermissionsSyncProjection {
+        current_present: current_present,
+        metadata_ok: metadata_ok,
+        readonly: readonly,
+        set_permissions_ok: set_permissions_ok,
+        sync_ok: sync_ok,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_failed: metadata_failed,
+        readonly_attempted: readonly_attempted,
+        readonly_error: readonly_error,
+        set_permissions_attempted: set_permissions_attempted,
+        set_permissions_succeeded: set_permissions_succeeded,
+        set_permissions_failed: set_permissions_failed,
+        sync_attempted: sync_attempted,
+        sync_succeeded: sync_succeeded,
+        sync_failed: sync_failed,
+        error_propagated: error_propagated,
+        error_returned: error_returned,
+        later_continue: later_continue,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,
