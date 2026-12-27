@@ -938,3 +938,14 @@ test "ports version snapshot new-version directory error gate data" {
     assert !directory_failed.versions_dir_succeeded && !directory_failed.archive_write_attempted
     assert directory_failed.error_propagated
 }
+
+test "ports version snapshot manifest size-limit rejection error gate data" {
+    let at_limit = version_snapshot_manifest_size_limit_error_gate_projection(4_194_304)
+    assert at_limit.within_limit && at_limit.staging_attempted && !at_limit.error_propagated
+    let zero = version_snapshot_manifest_size_limit_error_gate_projection(0)
+    assert zero.within_limit && zero.staging_attempted && !zero.error_propagated
+    let over_limit = version_snapshot_manifest_size_limit_error_gate_projection(4_194_305)
+    assert !over_limit.within_limit && !over_limit.staging_attempted && over_limit.error_propagated
+    let maximum = version_snapshot_manifest_size_limit_error_gate_projection(18446744073709551615)
+    assert !maximum.within_limit && !maximum.staging_attempted && maximum.error_propagated
+}

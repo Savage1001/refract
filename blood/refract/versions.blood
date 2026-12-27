@@ -1613,3 +1613,31 @@ priv fn version_snapshot_new_version_directory_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// manifest size-limit rejection error gate. Caller-supplied record-size state
+// keeps serde_json::to_vec, tempfile staging/writing/syncing, filesystem, and
+// App effects out. Existing manifest size-limit acceptance, serialization, and
+// staging gates remain separate. within_limit represents records.len() <=
+// MANIFEST_LIMIT as data only; staging_attempted and error_propagated represent
+// native control flow as data only; no serialization, size-limit error, staging,
+// filesystem, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotManifestSizeLimitErrorProjection {
+    within_limit: bool,
+    staging_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_manifest_size_limit_error_gate_projection(
+    records_size: u64
+) -> VersionSnapshotManifestSizeLimitErrorProjection {
+    let within_limit = records_size <= 4_194_304
+    let staging_attempted = within_limit
+    let error_propagated = !within_limit
+    return VersionSnapshotManifestSizeLimitErrorProjection {
+        within_limit: within_limit,
+        staging_attempted: staging_attempted,
+        error_propagated: error_propagated,
+    }
+}
