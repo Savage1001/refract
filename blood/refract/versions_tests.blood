@@ -1378,3 +1378,32 @@ test "ports version compare-project folder/root mapping data projection" {
     let root_absent = version_compare_folder_root_projection(false, false, false, false, false, true)
     assert !root_absent.root_checked && !root_absent.root_document
 }
+
+test "ports version compare-lines source-selection data projection" {
+    let folder_added = version_compare_lines_source_projection(.FolderAdded, false, false, false, false)
+    assert folder_added.folder_added_branch && folder_added.now_folder_text
+    assert !folder_added.previous_folder_text && !folder_added.ordinary_branch
+    assert !folder_added.previous_present && folder_added.now_present
+    let folder_deleted = version_compare_lines_source_projection(.FolderDeleted, false, false, false, false)
+    assert folder_deleted.folder_deleted_branch && folder_deleted.previous_folder_text
+    assert folder_deleted.previous_present && !folder_deleted.now_present
+    let root = version_compare_lines_source_projection(.RootDocument, true, false, false, false)
+    assert root.root_document_branch && root.previous_root_text && root.now_root_text
+    assert root.previous_present && root.now_present
+    let root_absent = version_compare_lines_source_projection(.RootDocument, false, false, false, false)
+    assert root_absent.root_document_branch && !root_absent.previous_root_text && root_absent.now_root_text
+    assert !root_absent.previous_present && root_absent.now_present
+    let changed = version_compare_lines_source_projection(.Changed, false, true, true, true)
+    assert changed.ordinary_branch && changed.previous_file_attempted && changed.previous_file_text
+    assert changed.now_file_attempted && changed.now_file_text && changed.previous_present && changed.now_present
+    let added = version_compare_lines_source_projection(.Added, false, true, true, true)
+    assert added.ordinary_branch && !added.previous_file_attempted && !added.previous_file_text
+    assert added.now_file_attempted && added.now_file_text && !added.previous_present && added.now_present
+    let deleted = version_compare_lines_source_projection(.Deleted, false, true, true, true)
+    assert deleted.ordinary_branch && deleted.previous_file_attempted && deleted.previous_file_text
+    assert deleted.now_file_suppressed && !deleted.now_file_attempted && !deleted.now_file_text
+    assert deleted.previous_present && !deleted.now_present
+    let unlisted = version_compare_lines_source_projection(.Changed, false, false, true, true)
+    assert unlisted.ordinary_branch && !unlisted.previous_file_attempted && !unlisted.previous_file_text
+    assert unlisted.now_file_attempted && unlisted.now_file_text && !unlisted.previous_present && unlisted.now_present
+}

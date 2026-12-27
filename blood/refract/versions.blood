@@ -2626,3 +2626,76 @@ priv fn version_compare_folder_root_projection(
         root_document: root_document,
     }
 }
+
+// Pure data projection of native/src/versions.rs compare_lines kind-based
+// source selection. Caller-supplied difference kind, version root presence,
+// file-list membership, and previous/current text-presence outcomes keep
+// project_directory, open_version, version_file, open_local_file/source_path,
+// metadata, read_comparison_text, align_lines, filesystem, ZIP reading,
+// reader, Option/String construction, and App effects out. Branch, text,
+// attempted, suppressed, and presence fields represent the native match and
+// Option/read outcomes as data only, including the Folder exists and root
+// mappings. Existing compare_project classifications, read_comparison_text,
+// and align_lines projections remain separate; no filesystem, ZIP reading,
+// reader, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionCompareLinesSourceProjection {
+    folder_added_branch: bool,
+    folder_deleted_branch: bool,
+    root_document_branch: bool,
+    ordinary_branch: bool,
+    previous_folder_text: bool,
+    now_folder_text: bool,
+    previous_root_text: bool,
+    now_root_text: bool,
+    previous_file_attempted: bool,
+    previous_file_text: bool,
+    now_file_suppressed: bool,
+    now_file_attempted: bool,
+    now_file_text: bool,
+    previous_present: bool,
+    now_present: bool,
+}
+
+priv fn version_compare_lines_source_projection(
+    kind: ChangeKind,
+    root_present: bool,
+    file_listed: bool,
+    previous_text_present: bool,
+    current_text_present: bool
+) -> VersionCompareLinesSourceProjection {
+    let folder_added_branch = kind == .FolderAdded
+    let folder_deleted_branch = kind == .FolderDeleted
+    let root_document_branch = kind == .RootDocument
+    let ordinary_branch = !folder_added_branch && !folder_deleted_branch && !root_document_branch
+    let added_kind = kind == .Added
+    let deleted_kind = kind == .Deleted
+    let previous_folder_text = folder_deleted_branch
+    let now_folder_text = folder_added_branch
+    let previous_root_text = root_document_branch && root_present
+    let now_root_text = root_document_branch
+    let previous_file_attempted = ordinary_branch && !added_kind && file_listed
+    let previous_file_text = previous_file_attempted && previous_text_present
+    let now_file_suppressed = ordinary_branch && deleted_kind
+    let now_file_attempted = ordinary_branch && !now_file_suppressed
+    let now_file_text = now_file_attempted && current_text_present
+    let previous_present = previous_folder_text || previous_root_text || previous_file_text
+    let now_present = now_folder_text || now_root_text || now_file_text
+    return VersionCompareLinesSourceProjection {
+        folder_added_branch: folder_added_branch,
+        folder_deleted_branch: folder_deleted_branch,
+        root_document_branch: root_document_branch,
+        ordinary_branch: ordinary_branch,
+        previous_folder_text: previous_folder_text,
+        now_folder_text: now_folder_text,
+        previous_root_text: previous_root_text,
+        now_root_text: now_root_text,
+        previous_file_attempted: previous_file_attempted,
+        previous_file_text: previous_file_text,
+        now_file_suppressed: now_file_suppressed,
+        now_file_attempted: now_file_attempted,
+        now_file_text: now_file_text,
+        previous_present: previous_present,
+        now_present: now_present,
+    }
+}
