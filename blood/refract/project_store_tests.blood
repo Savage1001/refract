@@ -221,3 +221,41 @@ test "ports project-tree visit directory depth-limit rejection data" {
     assert !read_dir_failed.depth_exceeded && read_dir_failed.within_limit && !read_dir_failed.invalid_data_error
     assert read_dir_failed.read_dir_attempted && !read_dir_failed.read_dir_succeeded && read_dir_failed.error_propagated
 }
+
+test "ports project-tree visit metadata-not-found skip data" {
+    let directory_success = project_tree_visit_metadata_not_found_gate_projection(0, true, 0)
+    assert directory_success.entry_succeeded && directory_success.directory_recheck_attempted && directory_success.directory_recheck_succeeded
+    assert directory_success.metadata_returned && directory_success.valid
+    assert !directory_success.not_found_skipped && !directory_success.error_propagated
+    let file_success_ignored_recheck_error = project_tree_visit_metadata_not_found_gate_projection(0, false, 2)
+    assert file_success_ignored_recheck_error.entry_succeeded && !file_success_ignored_recheck_error.directory_recheck_attempted
+    assert !file_success_ignored_recheck_error.directory_recheck_succeeded && file_success_ignored_recheck_error.metadata_returned
+    assert file_success_ignored_recheck_error.valid && !file_success_ignored_recheck_error.not_found_skipped
+    assert !file_success_ignored_recheck_error.error_propagated
+    let entry_not_found = project_tree_visit_metadata_not_found_gate_projection(1, true, 0)
+    assert !entry_not_found.entry_succeeded && !entry_not_found.directory_recheck_attempted && !entry_not_found.directory_recheck_succeeded
+    assert !entry_not_found.metadata_returned && entry_not_found.not_found_skipped
+    assert !entry_not_found.error_propagated && entry_not_found.valid
+    let entry_not_found_ignored_recheck_error = project_tree_visit_metadata_not_found_gate_projection(1, true, 2)
+    assert !entry_not_found_ignored_recheck_error.directory_recheck_attempted && !entry_not_found_ignored_recheck_error.metadata_returned
+    assert entry_not_found_ignored_recheck_error.not_found_skipped && !entry_not_found_ignored_recheck_error.error_propagated
+    assert entry_not_found_ignored_recheck_error.valid
+    let recheck_not_found = project_tree_visit_metadata_not_found_gate_projection(0, true, 1)
+    assert recheck_not_found.entry_succeeded && recheck_not_found.directory_recheck_attempted && !recheck_not_found.directory_recheck_succeeded
+    assert !recheck_not_found.metadata_returned && recheck_not_found.not_found_skipped
+    assert !recheck_not_found.error_propagated && recheck_not_found.valid
+    let entry_error = project_tree_visit_metadata_not_found_gate_projection(2, true, 0)
+    assert !entry_error.entry_succeeded && !entry_error.directory_recheck_attempted && !entry_error.metadata_returned
+    assert !entry_error.not_found_skipped && entry_error.error_propagated && entry_error.valid
+    let recheck_error = project_tree_visit_metadata_not_found_gate_projection(0, true, 2)
+    assert recheck_error.entry_succeeded && recheck_error.directory_recheck_attempted && !recheck_error.directory_recheck_succeeded
+    assert !recheck_error.metadata_returned && !recheck_error.not_found_skipped
+    assert recheck_error.error_propagated && recheck_error.valid
+    let invalid_entry_outcome = project_tree_visit_metadata_not_found_gate_projection(3, true, 0)
+    assert !invalid_entry_outcome.valid && !invalid_entry_outcome.entry_succeeded && !invalid_entry_outcome.directory_recheck_attempted
+    assert !invalid_entry_outcome.metadata_returned && !invalid_entry_outcome.not_found_skipped && !invalid_entry_outcome.error_propagated
+    let invalid_recheck_outcome = project_tree_visit_metadata_not_found_gate_projection(0, true, 3)
+    assert !invalid_recheck_outcome.valid && invalid_recheck_outcome.entry_succeeded && invalid_recheck_outcome.directory_recheck_attempted
+    assert !invalid_recheck_outcome.directory_recheck_succeeded && !invalid_recheck_outcome.metadata_returned
+    assert !invalid_recheck_outcome.not_found_skipped && !invalid_recheck_outcome.error_propagated
+}

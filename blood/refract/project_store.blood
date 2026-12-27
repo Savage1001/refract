@@ -354,3 +354,55 @@ priv fn project_tree_visit_directory_depth_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs visit_project_directory
+// per-entry metadata NotFound skip/error gate. Caller-supplied entry metadata
+// outcome (0 success, 1 NotFound, 2 another error), entry-is-dir state, and
+// directory-recheck outcome keep entry.metadata, fs::symlink_metadata, entry.path,
+// filesystem, path evaluation, link checks, visitation, and App effects out.
+// Existing depth, list-entry, thumbnail-removal, and version-recheck projections
+// remain separate. Outcome roles outside 0..=2 are represented by valid as data
+// only. The recheck outcome is ignored when no directory recheck is attempted.
+// directory_recheck_attempted represents the native info.is_dir branch;
+// not_found_skipped represents the native continue branch; error_propagated
+// represents other metadata errors; metadata_returned represents Ok(info) as data
+// only. No filesystem, path, link, visitation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeVisitMetadataProjection {
+    entry_succeeded: bool,
+    directory_recheck_attempted: bool,
+    directory_recheck_succeeded: bool,
+    metadata_returned: bool,
+    not_found_skipped: bool,
+    error_propagated: bool,
+    valid: bool,
+}
+
+priv fn project_tree_visit_metadata_not_found_gate_projection(
+    entry_outcome: u64,
+    entry_is_dir: bool,
+    recheck_outcome: u64
+) -> ProjectTreeVisitMetadataProjection {
+    let entry_valid = entry_outcome <= 2
+    let entry_succeeded = entry_valid && entry_outcome == 0
+    let entry_not_found = entry_valid && entry_outcome == 1
+    let entry_failed = entry_valid && entry_outcome == 2
+    let directory_recheck_attempted = entry_succeeded && entry_is_dir
+    let recheck_valid = !directory_recheck_attempted || recheck_outcome <= 2
+    let valid = entry_valid && recheck_valid
+    let directory_recheck_succeeded = directory_recheck_attempted && recheck_valid && recheck_outcome == 0
+    let recheck_not_found = directory_recheck_attempted && recheck_valid && recheck_outcome == 1
+    let recheck_failed = directory_recheck_attempted && recheck_valid && recheck_outcome == 2
+    let metadata_returned = (entry_succeeded && !entry_is_dir) || directory_recheck_succeeded
+    let not_found_skipped = entry_not_found || recheck_not_found
+    let error_propagated = entry_failed || recheck_failed
+    return ProjectTreeVisitMetadataProjection {
+        entry_succeeded: entry_succeeded,
+        directory_recheck_attempted: directory_recheck_attempted,
+        directory_recheck_succeeded: directory_recheck_succeeded,
+        metadata_returned: metadata_returned,
+        not_found_skipped: not_found_skipped,
+        error_propagated: error_propagated,
+        valid: valid,
+    }
+}
