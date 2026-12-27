@@ -6718,6 +6718,60 @@ priv fn version_archive_legacy_digest_projection(
 }
 
 // Pure data projection of native/src/versions.rs matches_v2_digest
+// digest/layout initialization. Caller-supplied digest/prefix/layout outcomes
+// are data only and keep Sha256::new, hashing, digest.update, serialization,
+// filesystem, ZIP reading, and App effects out.
+// initialization_attempted/digest_initialized represent Sha256::new as data only
+// and remain unconditional; prefix_update_attempted/prefix_updated represent the
+// fixed refract-snapshot-v2: prefix update as data only; layout_update_attempted/
+// layout_updated/iteration_ready represent the layout update and per-file iteration
+// readiness as data only. digest_supplied/prefix_supplied/layout_supplied are
+// caller data and do not gate those native results. Existing per-file iteration,
+// v2 copy/hash, record-serialization, and final digest projections and generic
+// snapshot_project_inner/snapshot_digest_v2 projections remain separate; no
+// hashing, digest update, serialization, filesystem, ZIP reading, or App effect
+// is performed.
+@derive(Copy, std.Eq)
+priv struct VersionArchiveV2InitProjection {
+    digest_supplied: bool,
+    prefix_supplied: bool,
+    layout_supplied: bool,
+    initialization_attempted: bool,
+    digest_initialized: bool,
+    prefix_update_attempted: bool,
+    prefix_updated: bool,
+    layout_update_attempted: bool,
+    layout_updated: bool,
+    iteration_ready: bool,
+}
+
+priv fn version_archive_v2_init_projection(
+    digest_supplied: bool,
+    prefix_supplied: bool,
+    layout_supplied: bool
+) -> VersionArchiveV2InitProjection {
+    let initialization_attempted = true
+    let digest_initialized = initialization_attempted
+    let prefix_update_attempted = digest_initialized
+    let prefix_updated = prefix_update_attempted
+    let layout_update_attempted = prefix_updated
+    let layout_updated = layout_update_attempted
+    let iteration_ready = layout_updated
+    return VersionArchiveV2InitProjection {
+        digest_supplied: digest_supplied,
+        prefix_supplied: prefix_supplied,
+        layout_supplied: layout_supplied,
+        initialization_attempted: initialization_attempted,
+        digest_initialized: digest_initialized,
+        prefix_update_attempted: prefix_update_attempted,
+        prefix_updated: prefix_updated,
+        layout_update_attempted: layout_update_attempted,
+        layout_updated: layout_updated,
+        iteration_ready: iteration_ready,
+    }
+}
+
+// Pure data projection of native/src/versions.rs matches_v2_digest
 // per-file iteration. Caller-supplied tree/name/iteration outcomes are data only
 // and do not gate the infallible iterator/result data; they keep iterator
 // construction, hashing, serialization, filesystem, ZIP reading, and App effects out.

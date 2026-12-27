@@ -3413,6 +3413,39 @@ test "ports version archive-legacy-digest error-gate data projection" {
     assert !mismatch.ok_returned && mismatch.error_returned
 }
 
+test "ports version matches-v2-digest digest/layout initialization data projection" {
+    let ready = version_archive_v2_init_projection(true, true, true)
+    assert ready.digest_supplied && ready.prefix_supplied && ready.layout_supplied
+    assert ready.initialization_attempted && ready.digest_initialized
+    assert ready.prefix_update_attempted && ready.prefix_updated
+    assert ready.layout_update_attempted && ready.layout_updated && ready.iteration_ready
+    let digest_missing = version_archive_v2_init_projection(false, true, true)
+    assert !digest_missing.digest_supplied && digest_missing.prefix_supplied && digest_missing.layout_supplied
+    assert digest_missing.initialization_attempted && digest_missing.digest_initialized
+    assert digest_missing.prefix_update_attempted && digest_missing.prefix_updated
+    assert digest_missing.layout_update_attempted && digest_missing.layout_updated && digest_missing.iteration_ready
+    let prefix_missing = version_archive_v2_init_projection(true, false, true)
+    assert prefix_missing.digest_supplied && !prefix_missing.prefix_supplied && prefix_missing.layout_supplied
+    assert prefix_missing.initialization_attempted && prefix_missing.digest_initialized
+    assert prefix_missing.prefix_update_attempted && prefix_missing.prefix_updated
+    assert prefix_missing.layout_update_attempted && prefix_missing.layout_updated && prefix_missing.iteration_ready
+    let layout_missing = version_archive_v2_init_projection(true, true, false)
+    assert layout_missing.digest_supplied && layout_missing.prefix_supplied && !layout_missing.layout_supplied
+    assert layout_missing.initialization_attempted && layout_missing.digest_initialized
+    assert layout_missing.prefix_update_attempted && layout_missing.prefix_updated
+    assert layout_missing.layout_update_attempted && layout_missing.layout_updated && layout_missing.iteration_ready
+    let digest_prefix_missing = version_archive_v2_init_projection(false, false, true)
+    assert !digest_prefix_missing.digest_supplied && !digest_prefix_missing.prefix_supplied && digest_prefix_missing.layout_supplied
+    assert digest_prefix_missing.initialization_attempted && digest_prefix_missing.digest_initialized
+    assert digest_prefix_missing.prefix_update_attempted && digest_prefix_missing.prefix_updated
+    assert digest_prefix_missing.layout_update_attempted && digest_prefix_missing.layout_updated && digest_prefix_missing.iteration_ready
+    let all_missing = version_archive_v2_init_projection(false, false, false)
+    assert !all_missing.digest_supplied && !all_missing.prefix_supplied && !all_missing.layout_supplied
+    assert all_missing.initialization_attempted && all_missing.digest_initialized
+    assert all_missing.prefix_update_attempted && all_missing.prefix_updated
+    assert all_missing.layout_update_attempted && all_missing.layout_updated && all_missing.iteration_ready
+}
+
 test "ports version matches-v2-digest per-file iteration data projection" {
     let ready = version_archive_v2_iteration_projection(true, true, true)
     assert ready.tree_remaining && ready.name_supplied && ready.name_returned
