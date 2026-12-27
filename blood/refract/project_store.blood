@@ -312,3 +312,45 @@ priv fn project_list_entry_directory_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs visit_project_directory
+// parent-depth limit rejection error gate. Caller-supplied parent-depth/max-depth/
+// read-dir outcomes keep parent.depth, MAX_PROJECT_FILE_DEPTH, root.join(parent),
+// fs::read_dir, entry iteration, filesystem, path evaluation, and App effects out.
+// Existing generic project-path depth checks and list/tree projections remain
+// separate; no directory enumeration or App effect is performed. depth_exceeded
+// and invalid_data_error represent the native InvalidData rejection as data only;
+// read_dir_attempted/read_dir_succeeded represent the subsequent read_dir gate as
+// data only; error_propagated represents depth rejection plus read_dir failure as
+// data only. Entry iteration, visitation, and the final Ok(()) are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeVisitDepthProjection {
+    depth_exceeded: bool,
+    within_limit: bool,
+    invalid_data_error: bool,
+    read_dir_attempted: bool,
+    read_dir_succeeded: bool,
+    error_propagated: bool,
+}
+
+priv fn project_tree_visit_directory_depth_gate_projection(
+    parent_depth: u64,
+    max_depth: u64,
+    read_dir_ok: bool
+) -> ProjectTreeVisitDepthProjection {
+    let depth_exceeded = parent_depth > max_depth
+    let within_limit = !depth_exceeded
+    let invalid_data_error = depth_exceeded
+    let read_dir_attempted = within_limit
+    let read_dir_succeeded = read_dir_attempted && read_dir_ok
+    let read_dir_failed = read_dir_attempted && !read_dir_ok
+    let error_propagated = invalid_data_error || read_dir_failed
+    return ProjectTreeVisitDepthProjection {
+        depth_exceeded: depth_exceeded,
+        within_limit: within_limit,
+        invalid_data_error: invalid_data_error,
+        read_dir_attempted: read_dir_attempted,
+        read_dir_succeeded: read_dir_succeeded,
+        error_propagated: error_propagated,
+    }
+}

@@ -202,3 +202,22 @@ test "ports project list entry directory gate data" {
     assert not_directory.directory_checked && !not_directory.is_directory && !not_directory.metadata_read_attempted
     assert not_directory.skipped && !not_directory.error_propagated
 }
+
+test "ports project-tree visit directory depth-limit rejection data" {
+    let below_limit = project_tree_visit_directory_depth_gate_projection(127, 128, true)
+    assert !below_limit.depth_exceeded && below_limit.within_limit && !below_limit.invalid_data_error
+    assert below_limit.read_dir_attempted && below_limit.read_dir_succeeded && !below_limit.error_propagated
+    let at_limit = project_tree_visit_directory_depth_gate_projection(128, 128, true)
+    assert !at_limit.depth_exceeded && at_limit.within_limit && !at_limit.invalid_data_error
+    assert at_limit.read_dir_attempted && at_limit.read_dir_succeeded && !at_limit.error_propagated
+    let over_limit = project_tree_visit_directory_depth_gate_projection(129, 128, true)
+    assert over_limit.depth_exceeded && !over_limit.within_limit && over_limit.invalid_data_error
+    assert !over_limit.read_dir_attempted && !over_limit.read_dir_succeeded && over_limit.error_propagated
+    let over_limit_ignored_read_dir_failure = project_tree_visit_directory_depth_gate_projection(129, 128, false)
+    assert over_limit_ignored_read_dir_failure.depth_exceeded && !over_limit_ignored_read_dir_failure.within_limit
+    assert over_limit_ignored_read_dir_failure.invalid_data_error && !over_limit_ignored_read_dir_failure.read_dir_attempted
+    assert !over_limit_ignored_read_dir_failure.read_dir_succeeded && over_limit_ignored_read_dir_failure.error_propagated
+    let read_dir_failed = project_tree_visit_directory_depth_gate_projection(128, 128, false)
+    assert !read_dir_failed.depth_exceeded && read_dir_failed.within_limit && !read_dir_failed.invalid_data_error
+    assert read_dir_failed.read_dir_attempted && !read_dir_failed.read_dir_succeeded && read_dir_failed.error_propagated
+}
