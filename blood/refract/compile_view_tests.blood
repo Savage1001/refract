@@ -204,3 +204,12 @@ test "ports compile banner frame and retarget data" {
     let settled = compile_banner_frame_projection(no_slide, false, true, false, true, 0.1)
     assert !settled.banner.visible && settled.fraction == 0.0 && settled.banner.slide.is_none()
 }
+
+test "ports compile build scalar defaults data" {
+    let defaults = compile_build_defaults_projection()
+    assert !defaults.banner.visible && defaults.banner.slide.is_none()
+    assert defaults.queued && !defaults.force_next
+    assert !defaults.outcome_present && defaults.generation == 0
+    assert !defaults.show_error_log && !defaults.sync_error_present
+    assert !defaults.pending_sync_reveal
+}

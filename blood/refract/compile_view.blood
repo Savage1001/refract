@@ -320,3 +320,31 @@ priv fn compile_banner_frame_projection(
     }
     CompileBannerFrameProjection { banner: projected, fraction: fraction }
 }
+
+// Pure data projection of native/src/compile_view.rs WorkspaceBuild::new defaults.
+// Only scalar/banner fields are represented; owner/preview creation, GPUI,
+// and App effects are excluded.
+@derive(Copy, std.Eq)
+priv struct CompileBuildDefaults {
+    banner: CompileBanner,
+    queued: bool,
+    force_next: bool,
+    outcome_present: bool,
+    generation: u64,
+    show_error_log: bool,
+    sync_error_present: bool,
+    pending_sync_reveal: bool,
+}
+
+priv fn compile_build_defaults_projection() -> CompileBuildDefaults {
+    CompileBuildDefaults {
+        banner: CompileBanner { visible: false, slide: .None },
+        queued: true,
+        force_next: false,
+        outcome_present: false,
+        generation: 0,
+        show_error_log: false,
+        sync_error_present: false,
+        pending_sync_reveal: false,
+    }
+}
