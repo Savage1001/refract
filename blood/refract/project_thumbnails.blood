@@ -896,3 +896,30 @@ priv fn project_thumbnail_commit_cache_io(
     persisted = project_thumbnail_persisted_records_disk(entries)
     return true
 }
+
+// The save lock is acquired before the atomic cancellation load and the baseline
+// re-read/save decision. This is the native commit_thumbnails_cache serialization
+// boundary; no UI task, window, painting, or App effect is implied.
+priv fn project_thumbnail_commit_cache_serialized(
+    mut persisted: std.Map<str, ProjectThumbnailCacheRecordDisk>,
+    save_lock: std.sync.Mutex<()>,
+    cancelled: std.sync.Atomic<bool>,
+    cache_dir: str,
+    legacy_path: str,
+    projects: Vec<str>,
+    entries: std.Map<str, ProjectThumbnailCacheEntry>,
+    rewrite_pngs: bool
+) -> bool needs { std.sys.Fs } {
+    let result = save_lock.with { mut _ =>
+        project_thumbnail_commit_cache_io(
+            mut persisted,
+            cache_dir,
+            legacy_path,
+            projects,
+            entries,
+            rewrite_pngs,
+            cancelled.load(std.sync.Ordering.Relaxed)
+        )
+    }
+    return result
+}
