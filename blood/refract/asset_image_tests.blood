@@ -59,3 +59,10 @@ test "asset image animation frame and pixel limits match native" {
         && dimension_rejected.decoded_frames == 1 && !dimension_rejected.frame_limit_reached
         && !dimension_rejected.pixel_budget_exceeded
 }
+
+test "asset image animation thumbnail break decisions match native" {
+    let thumbnail = asset_image_animation_break_projection(true, 1)
+    assert thumbnail.decoded_frames == 1 && thumbnail.break_after_first && !thumbnail.keep_animation
+    let full = asset_image_animation_break_projection(false, 2)
+    assert full.decoded_frames == 2 && !full.break_after_first && full.keep_animation
+}

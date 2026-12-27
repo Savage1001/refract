@@ -105,3 +105,25 @@ priv fn asset_image_animation_step_projection(
         accepted: !rejected,
     }
 }
+
+// Pure projection of native/src/asset_image.rs animation loop break decisions.
+// Caller-supplied thumbnail presence and decoded-frame count keep decoding, rasterization,
+// GPUI images, and App effects out. Thumbnail decoding breaks after the first pushed frame;
+// full-size decoding retains the animation. Empty-frame rejection is a separate checkpoint.
+@derive(Copy, std.Eq)
+priv struct AssetImageAnimationBreakProjection {
+    decoded_frames: u64,
+    break_after_first: bool,
+    keep_animation: bool,
+}
+
+priv fn asset_image_animation_break_projection(
+    thumbnail_side_present: bool,
+    decoded_frames: u64
+) -> AssetImageAnimationBreakProjection {
+    return AssetImageAnimationBreakProjection {
+        decoded_frames: decoded_frames,
+        break_after_first: thumbnail_side_present,
+        keep_animation: !thumbnail_side_present,
+    }
+}
