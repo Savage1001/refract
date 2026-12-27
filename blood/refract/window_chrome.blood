@@ -172,3 +172,43 @@ priv fn window_chrome_caption_snap_projection(
         stroke: window_chrome_caption_snap(1.0, scale_factor),
     }
 }
+
+// Pure data projection of native/src/window_chrome.rs caption hover/pressed colors.
+// Caller-supplied RGB/alpha values keep Hsla, GPUI, painting, and App effects out.
+priv const WINDOW_CHROME_CLOSE_RGB: u32 = 0xe81123
+priv const WINDOW_CHROME_WHITE_RGB: u32 = 0xffffff
+
+@derive(Copy, std.Eq)
+priv struct WindowChromeCaptionStyleProjection {
+    hover_rgb: u32,
+    hover_alpha: f32,
+    pressed_rgb: u32,
+    pressed_alpha: f32,
+    hover_symbol_rgb: u32,
+    hover_symbol_alpha: f32,
+}
+
+priv fn window_chrome_caption_style_projection(
+    button: WindowChromeCaptionButton,
+    highlight_rgb: u32,
+    highlight_alpha: f32,
+    symbol_rgb: u32,
+    symbol_alpha: f32
+) -> WindowChromeCaptionStyleProjection {
+    let close_button = button is .Close
+    let hover_rgb: u32 = if close_button { WINDOW_CHROME_CLOSE_RGB } else { highlight_rgb }
+    let hover_alpha: f32 = if close_button { 1.0 } else { highlight_alpha * (26.0 / 255.0) }
+    let pressed_rgb: u32 = hover_rgb
+    let pressed_alpha: f32 = if close_button { 152.0 / 255.0 }
+        else { highlight_alpha * (51.0 / 255.0) }
+    let hover_symbol_rgb: u32 = if close_button { WINDOW_CHROME_WHITE_RGB } else { symbol_rgb }
+    let hover_symbol_alpha: f32 = if close_button { 1.0 } else { symbol_alpha }
+    return WindowChromeCaptionStyleProjection {
+        hover_rgb: hover_rgb,
+        hover_alpha: hover_alpha,
+        pressed_rgb: pressed_rgb,
+        pressed_alpha: pressed_alpha,
+        hover_symbol_rgb: hover_symbol_rgb,
+        hover_symbol_alpha: hover_symbol_alpha,
+    }
+}

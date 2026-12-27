@@ -70,3 +70,19 @@ test "window chrome caption symbol snapping data matches native" {
     assert scaled_four.origin_x == 0.5 && scaled_four.origin_y == 0.75
         && scaled_four.extent == 10.0 && scaled_four.stroke == 1.0
 }
+
+test "window chrome caption hover and pressed colors match native" {
+    let close = window_chrome_caption_style_projection(.Close, 0x123456, 0.25, 0xabcdef, 0.75)
+    assert close.hover_rgb == 0xe81123 && close.pressed_rgb == 0xe81123
+        && close.hover_alpha == 1.0 && close.pressed_alpha == 152.0 / 255.0
+        && close.hover_symbol_rgb == 0xffffff && close.hover_symbol_alpha == 1.0
+    let minimize = window_chrome_caption_style_projection(.Minimize, 0x123456, 1.0, 0xabcdef, 1.0)
+    assert minimize.hover_rgb == 0x123456 && minimize.pressed_rgb == 0x123456
+        && minimize.hover_alpha == 26.0 / 255.0 && minimize.pressed_alpha == 51.0 / 255.0
+        && minimize.hover_symbol_rgb == 0xabcdef && minimize.hover_symbol_alpha == 1.0
+    let scaled = window_chrome_caption_style_projection(.Restore, 0x123456, 0.5, 0xabcdef, 0.25)
+    assert scaled.hover_rgb == 0x123456 && scaled.pressed_rgb == 0x123456
+        && scaled.hover_alpha == 0.5 * (26.0 / 255.0)
+        && scaled.pressed_alpha == 0.5 * (51.0 / 255.0)
+        && scaled.hover_symbol_rgb == 0xabcdef && scaled.hover_symbol_alpha == 0.25
+}
