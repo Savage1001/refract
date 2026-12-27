@@ -3505,6 +3505,37 @@ test "ports version archive-v2-copy error-gate data projection" {
     assert !size_mismatch.record_serialization_ready && !size_mismatch.error_propagated && size_mismatch.error_returned
 }
 
+test "ports version matches-v2-digest invalid-size error-detail construction data projection" {
+    let ready = version_archive_v2_invalid_size_error_projection(true, true, true, true, 5, 4)
+    assert ready.version_id_supplied && ready.name_supplied && ready.kind_supplied && ready.detail_supplied
+    assert !ready.sizes_equal && ready.size_mismatch
+    assert ready.invalid_data_kind && ready.message_formatted && ready.error_constructed && ready.error_returned
+    let id_missing = version_archive_v2_invalid_size_error_projection(false, true, true, true, 5, 4)
+    assert !id_missing.version_id_supplied && id_missing.name_supplied && id_missing.kind_supplied && id_missing.detail_supplied
+    assert !id_missing.sizes_equal && id_missing.size_mismatch
+    assert id_missing.invalid_data_kind && id_missing.message_formatted && id_missing.error_constructed && id_missing.error_returned
+    let name_missing = version_archive_v2_invalid_size_error_projection(true, false, true, true, 5, 4)
+    assert name_missing.version_id_supplied && !name_missing.name_supplied && name_missing.kind_supplied && name_missing.detail_supplied
+    assert !name_missing.sizes_equal && name_missing.size_mismatch
+    assert name_missing.invalid_data_kind && name_missing.message_formatted && name_missing.error_constructed && name_missing.error_returned
+    let kind_missing = version_archive_v2_invalid_size_error_projection(true, true, false, true, 5, 4)
+    assert kind_missing.version_id_supplied && kind_missing.name_supplied && !kind_missing.kind_supplied && kind_missing.detail_supplied
+    assert !kind_missing.sizes_equal && kind_missing.size_mismatch
+    assert kind_missing.invalid_data_kind && kind_missing.message_formatted && kind_missing.error_constructed && kind_missing.error_returned
+    let detail_missing = version_archive_v2_invalid_size_error_projection(true, true, true, false, 5, 4)
+    assert detail_missing.version_id_supplied && detail_missing.name_supplied && detail_missing.kind_supplied && !detail_missing.detail_supplied
+    assert !detail_missing.sizes_equal && detail_missing.size_mismatch
+    assert detail_missing.invalid_data_kind && detail_missing.message_formatted && detail_missing.error_constructed && detail_missing.error_returned
+    let sizes_equal = version_archive_v2_invalid_size_error_projection(true, true, true, true, 5, 5)
+    assert sizes_equal.version_id_supplied && sizes_equal.name_supplied && sizes_equal.kind_supplied && sizes_equal.detail_supplied
+    assert sizes_equal.sizes_equal && !sizes_equal.size_mismatch
+    assert !sizes_equal.invalid_data_kind && !sizes_equal.message_formatted && !sizes_equal.error_constructed && !sizes_equal.error_returned
+    let all_missing = version_archive_v2_invalid_size_error_projection(false, false, false, false, 5, 4)
+    assert !all_missing.version_id_supplied && !all_missing.name_supplied && !all_missing.kind_supplied && !all_missing.detail_supplied
+    assert !all_missing.sizes_equal && all_missing.size_mismatch
+    assert all_missing.invalid_data_kind && all_missing.message_formatted && all_missing.error_constructed && all_missing.error_returned
+}
+
 test "ports version archive-v2-record error-gate data projection" {
     let serialized = version_archive_v2_record_projection(true)
     assert serialized.record_serialization_attempted && serialized.record_serialization_succeeded && !serialized.record_serialization_failed

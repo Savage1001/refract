@@ -6889,6 +6889,58 @@ priv fn version_archive_v2_copy_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs matches_v2_digest invalid-size
+// error detail. Caller-supplied version-id/name/kind/detail outcomes are data only
+// and do not gate the size-derived native result. They keep format!, integrity_error,
+// io::Error::new, hashing, serialization, filesystem, ZIP reading, v2 copy/hash/
+// record/final gates, generic integrity_error projections, and App effects out.
+// sizes_equal/size_mismatch represent declared_size != actual_size as data only; on
+// mismatch invalid_data_kind/message_formatted/error_constructed/error_returned
+// represent the InvalidData kind, fixed "entry {name} has an invalid size" detail,
+// error construction, and direct Err as data only. No format!, error construction,
+// hashing, serialization, filesystem, ZIP reading, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionArchiveV2InvalidSizeErrorProjection {
+    version_id_supplied: bool,
+    name_supplied: bool,
+    kind_supplied: bool,
+    detail_supplied: bool,
+    sizes_equal: bool,
+    size_mismatch: bool,
+    invalid_data_kind: bool,
+    message_formatted: bool,
+    error_constructed: bool,
+    error_returned: bool,
+}
+
+priv fn version_archive_v2_invalid_size_error_projection(
+    version_id_supplied: bool,
+    name_supplied: bool,
+    kind_supplied: bool,
+    detail_supplied: bool,
+    declared_size: u64,
+    actual_size: u64
+) -> VersionArchiveV2InvalidSizeErrorProjection {
+    let sizes_equal = declared_size == actual_size
+    let size_mismatch = !sizes_equal
+    let invalid_data_kind = size_mismatch
+    let message_formatted = invalid_data_kind
+    let error_constructed = message_formatted
+    let error_returned = error_constructed
+    return VersionArchiveV2InvalidSizeErrorProjection {
+        version_id_supplied: version_id_supplied,
+        name_supplied: name_supplied,
+        kind_supplied: kind_supplied,
+        detail_supplied: detail_supplied,
+        sizes_equal: sizes_equal,
+        size_mismatch: size_mismatch,
+        invalid_data_kind: invalid_data_kind,
+        message_formatted: message_formatted,
+        error_constructed: error_constructed,
+        error_returned: error_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs matches_v2_digest per-file
 // record-serialization error gate. Caller-supplied record-serialization outcome
 // keeps serde_json::to_vec(&(name, size, fingerprint)), digest.update, hashing,
