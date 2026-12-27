@@ -3413,6 +3413,32 @@ test "ports version archive-legacy-digest error-gate data projection" {
     assert !mismatch.ok_returned && mismatch.error_returned
 }
 
+test "ports version matches-v2-digest per-file iteration data projection" {
+    let ready = version_archive_v2_iteration_projection(true, true, true)
+    assert ready.tree_remaining && ready.name_supplied && ready.name_returned
+    assert !ready.tree_exhausted && !ready.loop_exhausted
+    assert ready.iteration_attempted && ready.iteration_succeeded && ready.per_file_completed
+    let iteration_failed = version_archive_v2_iteration_projection(true, true, false)
+    assert iteration_failed.name_returned && !iteration_failed.tree_exhausted
+    assert !iteration_failed.loop_exhausted && iteration_failed.iteration_attempted
+    assert !iteration_failed.iteration_succeeded && !iteration_failed.per_file_completed
+    let name_missing = version_archive_v2_iteration_projection(true, false, true)
+    assert name_missing.tree_remaining && !name_missing.name_supplied && name_missing.name_returned
+    assert !name_missing.tree_exhausted && !name_missing.loop_exhausted
+    assert name_missing.iteration_attempted && name_missing.iteration_succeeded
+    assert name_missing.per_file_completed
+    let tree_exhausted = version_archive_v2_iteration_projection(false, true, true)
+    assert !tree_exhausted.tree_remaining && !tree_exhausted.name_returned
+    assert tree_exhausted.tree_exhausted && tree_exhausted.loop_exhausted
+    assert !tree_exhausted.iteration_attempted && !tree_exhausted.iteration_succeeded
+    assert !tree_exhausted.per_file_completed
+    let tree_exhausted_iteration_failed = version_archive_v2_iteration_projection(false, false, false)
+    assert !tree_exhausted_iteration_failed.tree_remaining && !tree_exhausted_iteration_failed.name_supplied
+    assert !tree_exhausted_iteration_failed.name_returned && tree_exhausted_iteration_failed.tree_exhausted
+    assert tree_exhausted_iteration_failed.loop_exhausted && !tree_exhausted_iteration_failed.iteration_attempted
+    assert !tree_exhausted_iteration_failed.iteration_succeeded && !tree_exhausted_iteration_failed.per_file_completed
+}
+
 test "ports version archive-v2-copy error-gate data projection" {
     let ready = version_archive_v2_copy_projection(true, true, 5, 5)
     assert ready.version_file_attempted && ready.version_file_succeeded && !ready.version_file_failed

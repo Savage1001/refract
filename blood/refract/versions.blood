@@ -6717,6 +6717,53 @@ priv fn version_archive_legacy_digest_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs matches_v2_digest
+// per-file iteration. Caller-supplied tree/name/iteration outcomes are data only
+// and do not gate the infallible iterator/result data; they keep iterator
+// construction, hashing, serialization, filesystem, ZIP reading, and App effects out.
+// name_returned represents version.files.iter().next() yielding a name as data only
+// once tree_remaining; name_supplied is caller-supplied name data and does not gate
+// that infallible yield. tree_exhausted/loop_exhausted represent for-loop exhaustion
+// as data only; iteration_attempted/iteration_succeeded/per_file_completed represent
+// caller-supplied per-file work completion as data only. Existing v2 copy/hash,
+// record-serialization, and final digest projections and generic snapshot/write-archive
+// iteration projections remain separate; no iterator construction, hashing,
+// serialization, filesystem, ZIP reading, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionArchiveV2IterationProjection {
+    tree_remaining: bool,
+    name_supplied: bool,
+    name_returned: bool,
+    tree_exhausted: bool,
+    loop_exhausted: bool,
+    iteration_attempted: bool,
+    iteration_succeeded: bool,
+    per_file_completed: bool,
+}
+
+priv fn version_archive_v2_iteration_projection(
+    tree_remaining: bool,
+    name_supplied: bool,
+    iteration_ok: bool
+) -> VersionArchiveV2IterationProjection {
+    let name_returned = tree_remaining
+    let tree_exhausted = !tree_remaining
+    let loop_exhausted = tree_exhausted
+    let iteration_attempted = name_returned
+    let iteration_succeeded = iteration_attempted && iteration_ok
+    let per_file_completed = iteration_succeeded
+    return VersionArchiveV2IterationProjection {
+        tree_remaining: tree_remaining,
+        name_supplied: name_supplied,
+        name_returned: name_returned,
+        tree_exhausted: tree_exhausted,
+        loop_exhausted: loop_exhausted,
+        iteration_attempted: iteration_attempted,
+        iteration_succeeded: iteration_succeeded,
+        per_file_completed: per_file_completed,
+    }
+}
+
 // Pure data projection of native/src/versions.rs matches_v2_digest per-file
 // version_file/copy-and-hash/size error gates. Caller-supplied version-file,
 // copy-and-hash, declared-size, and actual-size outcomes keep version_file,
