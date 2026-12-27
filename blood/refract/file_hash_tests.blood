@@ -74,3 +74,16 @@ test "file stamp Windows error gate data" {
     assert metadata_failure.metadata_attempted && !metadata_failure.metadata_succeeded && metadata_failure.metadata_failed
     assert !metadata_failure.stamp_returned && metadata_failure.error_propagated
 }
+
+test "file stamp Windows value data" {
+    let stamp_value = file_stamp_value_projection(40, 7, b"0123456789abcdef", 9, 116_444_736_010_000_000, 116_444_736_020_000_000, 116_444_736_030_000_000)
+    assert stamp_value.size == 40
+    assert stamp_value.identity == (7, b"0123456789abcdef", 9)
+    assert stamp_value.times == [116_444_736_010_000_000, 116_444_736_020_000_000, 116_444_736_030_000_000]
+    let zero_stamp = file_stamp_value_projection(0, 0, b"0123456789abcdef", 0, 0, 0, 0)
+    assert zero_stamp.size == 0 && zero_stamp.identity == (0, b"0123456789abcdef", 0)
+    assert zero_stamp.times == [0, 0, 0]
+    let negative_times = file_stamp_value_projection(10, 7, b"0123456789abcdef", 9, -5, -4, -3)
+    assert negative_times.size == 10 && negative_times.identity == (7, b"0123456789abcdef", 9)
+    assert negative_times.times == [-5, -4, -3]
+}

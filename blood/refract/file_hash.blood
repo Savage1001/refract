@@ -125,3 +125,26 @@ priv fn file_stamp_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/file_hash.rs Windows file_stamp value.
+// Caller-supplied basic/id/metadata values keep GetFileInformationByHandleEx,
+// MaybeUninit/assume_init, as_raw_handle, file.metadata, FFI, filesystem, handle,
+// and App effects out. Existing file_stamp_error_gate_projection, file_stamp_latest,
+// and HashMemo projections remain separate. The returned FileStamp represents
+// Ok(FileStamp { size, identity, times }) as data only; no filesystem, FFI, handle,
+// or App effect is performed.
+priv fn file_stamp_value_projection(
+    size: u64,
+    volume_serial: u64,
+    file_identifier: [u8; 16],
+    file_attributes: u32,
+    creation_time: i64,
+    last_write_time: i64,
+    change_time: i64
+) -> FileStamp {
+    return FileStamp {
+        size: size,
+        identity: (volume_serial, file_identifier, file_attributes),
+        times: [creation_time, last_write_time, change_time],
+    }
+}
