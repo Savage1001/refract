@@ -909,3 +909,23 @@ test "ports version snapshot per-file fingerprint error gate data" {
     assert !fingerprint_failed_ignored.serialization_succeeded && !fingerprint_failed_ignored.fingerprint_recorded
     assert fingerprint_failed_ignored.error_propagated
 }
+
+test "ports version snapshot version-record construction data" {
+    let files: Vec<str> = ["main.tex", "sections/a.tex"]
+    let directories: Vec<str> = ["sections"]
+    let projected = version_snapshot_version_record_projection(
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "2026-01-01T00:00:00.000Z",
+        7,
+        "digest-a",
+        files,
+        directories,
+        "main.tex"
+    )
+    assert projected.id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    assert projected.created == "2026-01-01T00:00:00.000Z"
+    assert projected.sequence == 7 && projected.digest == "digest-a"
+    assert projected.files.len() == 2 && projected.files[0] == "main.tex" && projected.files[1] == "sections/a.tex"
+    assert projected.directories is .Some(dirs) && dirs.len() == 1 && dirs[0] == "sections"
+    assert projected.root_file is .Some(root) && root == "main.tex"
+}

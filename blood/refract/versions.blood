@@ -1559,3 +1559,30 @@ priv fn version_snapshot_fingerprint_loop_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// version-record construction. Caller-supplied id/created/sequence/digest/tree/
+// root state keeps Uuid::new_v4, Utc::now, manifest serialization, filesystem,
+// and App effects out. The returned Version and Some directory/root fields
+// represent native data only; no UUID generation, clock reading, serialization,
+// filesystem, or App effect is performed. Existing Version manifest reading and
+// serialization gates remain separate.
+priv fn version_snapshot_version_record_projection(
+    id: str,
+    created: str,
+    sequence: u64,
+    digest: str,
+    files: Vec<str>,
+    directories: Vec<str>,
+    root_file: str
+) -> Version {
+    Version {
+        id: id.clone(),
+        created: created.clone(),
+        sequence: sequence,
+        digest: digest.clone(),
+        files: files.clone(),
+        directories: .Some(directories.clone()),
+        root_file: .Some(root_file.clone()),
+    }
+}
