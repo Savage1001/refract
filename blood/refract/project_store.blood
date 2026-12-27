@@ -952,3 +952,56 @@ priv fn project_save_source_comments_commit_rollback_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs save_source
+// stage_file read-only error gate. Caller-supplied parent/metadata/permissions
+// outcomes keep target.parent, fs::metadata, permissions.readonly,
+// tempfile/Builder, write_all, set_permissions, sync_all, staging, persisting,
+// filesystem, path evaluation, and App effects out. Existing metadata and
+// staging/atomic-write projections remain separate. parent_missing and
+// invalid_parent_error represent the Missing project folder branch as data
+// only; metadata_* represents the short-circuited fs::metadata(...)? gate as
+// data only; readonly_attempted/readonly_error represent the read-only branch
+// as data only; writable represents accepted permissions as data only;
+// error_propagated represents any returned error as data only. No filesystem,
+// path, staging, persisting, or App effect is performed; later stages are not
+// implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceStageFileReadOnlyProjection {
+    parent_missing: bool,
+    invalid_parent_error: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_failed: bool,
+    readonly_attempted: bool,
+    readonly_error: bool,
+    writable: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_stage_file_read_only_gate_projection(
+    parent_present: bool,
+    metadata_ok: bool,
+    readonly: bool
+) -> ProjectSaveSourceStageFileReadOnlyProjection {
+    let parent_missing = !parent_present
+    let invalid_parent_error = parent_missing
+    let metadata_attempted = parent_present
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let readonly_attempted = metadata_succeeded
+    let readonly_error = readonly_attempted && readonly
+    let writable = readonly_attempted && !readonly
+    let error_propagated = invalid_parent_error || metadata_failed || readonly_error
+    return ProjectSaveSourceStageFileReadOnlyProjection {
+        parent_missing: parent_missing,
+        invalid_parent_error: invalid_parent_error,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_failed: metadata_failed,
+        readonly_attempted: readonly_attempted,
+        readonly_error: readonly_error,
+        writable: writable,
+        error_propagated: error_propagated,
+    }
+}

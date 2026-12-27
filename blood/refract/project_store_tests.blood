@@ -539,3 +539,34 @@ test "ports save_source comments commit rollback gate data" {
     assert !commit_success_ignored_failures.original_error_returned && !commit_success_ignored_failures.rollback_failure_error
     assert !commit_success_ignored_failures.error_propagated
 }
+
+test "ports save_source stage_file read-only gate data" {
+    let writable = project_save_source_stage_file_read_only_gate_projection(true, true, false)
+    assert !writable.parent_missing && !writable.invalid_parent_error && writable.metadata_attempted
+    assert writable.metadata_succeeded && !writable.metadata_failed && writable.readonly_attempted
+    assert !writable.readonly_error && writable.writable && !writable.error_propagated
+    let readonly = project_save_source_stage_file_read_only_gate_projection(true, true, true)
+    assert !readonly.parent_missing && !readonly.invalid_parent_error && readonly.metadata_attempted
+    assert readonly.metadata_succeeded && !readonly.metadata_failed && readonly.readonly_attempted
+    assert readonly.readonly_error && !readonly.writable && readonly.error_propagated
+    let metadata_failure = project_save_source_stage_file_read_only_gate_projection(true, false, false)
+    assert !metadata_failure.parent_missing && !metadata_failure.invalid_parent_error && metadata_failure.metadata_attempted
+    assert !metadata_failure.metadata_succeeded && metadata_failure.metadata_failed && !metadata_failure.readonly_attempted
+    assert !metadata_failure.readonly_error && !metadata_failure.writable && metadata_failure.error_propagated
+    let metadata_failure_ignored_readonly = project_save_source_stage_file_read_only_gate_projection(true, false, true)
+    assert !metadata_failure_ignored_readonly.parent_missing && !metadata_failure_ignored_readonly.invalid_parent_error
+    assert metadata_failure_ignored_readonly.metadata_attempted && !metadata_failure_ignored_readonly.metadata_succeeded
+    assert metadata_failure_ignored_readonly.metadata_failed && !metadata_failure_ignored_readonly.readonly_attempted
+    assert !metadata_failure_ignored_readonly.readonly_error && !metadata_failure_ignored_readonly.writable
+    assert metadata_failure_ignored_readonly.error_propagated
+    let missing_parent = project_save_source_stage_file_read_only_gate_projection(false, true, false)
+    assert missing_parent.parent_missing && missing_parent.invalid_parent_error && !missing_parent.metadata_attempted
+    assert !missing_parent.metadata_succeeded && !missing_parent.metadata_failed && !missing_parent.readonly_attempted
+    assert !missing_parent.readonly_error && !missing_parent.writable && missing_parent.error_propagated
+    let missing_parent_ignored_metadata_and_readonly = project_save_source_stage_file_read_only_gate_projection(false, false, true)
+    assert missing_parent_ignored_metadata_and_readonly.parent_missing && missing_parent_ignored_metadata_and_readonly.invalid_parent_error
+    assert !missing_parent_ignored_metadata_and_readonly.metadata_attempted && !missing_parent_ignored_metadata_and_readonly.metadata_succeeded
+    assert !missing_parent_ignored_metadata_and_readonly.metadata_failed && !missing_parent_ignored_metadata_and_readonly.readonly_attempted
+    assert !missing_parent_ignored_metadata_and_readonly.readonly_error && !missing_parent_ignored_metadata_and_readonly.writable
+    assert missing_parent_ignored_metadata_and_readonly.error_propagated
+}
