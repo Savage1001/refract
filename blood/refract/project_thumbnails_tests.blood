@@ -609,6 +609,65 @@ test "ports project thumbnail PNG deflate length and distance extra-bit data" {
     assert !distance_32.valid && distance_32.base == 0 && distance_32.extra_bits == 0
 }
 
+test "ports project thumbnail PNG deflate length and distance value ranges" {
+    let length_257 = project_thumbnail_png_deflate_length_value_range_projection(257)
+    assert length_257.valid && length_257.minimum == 3 && length_257.maximum == 3
+    let length_265 = project_thumbnail_png_deflate_length_value_range_projection(265)
+    assert length_265.valid && length_265.minimum == 11 && length_265.maximum == 12
+    let length_269 = project_thumbnail_png_deflate_length_value_range_projection(269)
+    assert length_269.valid && length_269.minimum == 19 && length_269.maximum == 22
+    let length_273 = project_thumbnail_png_deflate_length_value_range_projection(273)
+    assert length_273.valid && length_273.minimum == 35 && length_273.maximum == 42
+    let length_277 = project_thumbnail_png_deflate_length_value_range_projection(277)
+    assert length_277.valid && length_277.minimum == 67 && length_277.maximum == 82
+    let length_281 = project_thumbnail_png_deflate_length_value_range_projection(281)
+    assert length_281.valid && length_281.minimum == 131 && length_281.maximum == 162
+    let length_284 = project_thumbnail_png_deflate_length_value_range_projection(284)
+    assert length_284.valid && length_284.minimum == 227 && length_284.maximum == 257
+    let length_285 = project_thumbnail_png_deflate_length_value_range_projection(285)
+    assert length_285.valid && length_285.minimum == 258 && length_285.maximum == 258
+    let length_before = project_thumbnail_png_deflate_length_value_range_projection(256)
+    assert !length_before.valid && length_before.minimum == 0 && length_before.maximum == 0
+    let length_after = project_thumbnail_png_deflate_length_value_range_projection(286)
+    assert !length_after.valid && length_after.minimum == 0 && length_after.maximum == 0
+    let distance_0 = project_thumbnail_png_deflate_distance_value_range_projection(0)
+    assert distance_0.valid && distance_0.minimum == 1 && distance_0.maximum == 1
+    let distance_4 = project_thumbnail_png_deflate_distance_value_range_projection(4)
+    assert distance_4.valid && distance_4.minimum == 5 && distance_4.maximum == 6
+    let distance_6 = project_thumbnail_png_deflate_distance_value_range_projection(6)
+    assert distance_6.valid && distance_6.minimum == 9 && distance_6.maximum == 12
+    let distance_8 = project_thumbnail_png_deflate_distance_value_range_projection(8)
+    assert distance_8.valid && distance_8.minimum == 17 && distance_8.maximum == 24
+    let distance_10 = project_thumbnail_png_deflate_distance_value_range_projection(10)
+    assert distance_10.valid && distance_10.minimum == 33 && distance_10.maximum == 48
+    let distance_12 = project_thumbnail_png_deflate_distance_value_range_projection(12)
+    assert distance_12.valid && distance_12.minimum == 65 && distance_12.maximum == 96
+    let distance_14 = project_thumbnail_png_deflate_distance_value_range_projection(14)
+    assert distance_14.valid && distance_14.minimum == 129 && distance_14.maximum == 192
+    let distance_16 = project_thumbnail_png_deflate_distance_value_range_projection(16)
+    assert distance_16.valid && distance_16.minimum == 257 && distance_16.maximum == 384
+    let distance_18 = project_thumbnail_png_deflate_distance_value_range_projection(18)
+    assert distance_18.valid && distance_18.minimum == 513 && distance_18.maximum == 768
+    let distance_20 = project_thumbnail_png_deflate_distance_value_range_projection(20)
+    assert distance_20.valid && distance_20.minimum == 1025 && distance_20.maximum == 1536
+    let distance_22 = project_thumbnail_png_deflate_distance_value_range_projection(22)
+    assert distance_22.valid && distance_22.minimum == 2049 && distance_22.maximum == 3072
+    let distance_24 = project_thumbnail_png_deflate_distance_value_range_projection(24)
+    assert distance_24.valid && distance_24.minimum == 4097 && distance_24.maximum == 6144
+    let distance_26 = project_thumbnail_png_deflate_distance_value_range_projection(26)
+    assert distance_26.valid && distance_26.minimum == 8193 && distance_26.maximum == 12288
+    let distance_28 = project_thumbnail_png_deflate_distance_value_range_projection(28)
+    assert distance_28.valid && distance_28.minimum == 16385 && distance_28.maximum == 24576
+    let distance_29 = project_thumbnail_png_deflate_distance_value_range_projection(29)
+    assert distance_29.valid && distance_29.minimum == 24577 && distance_29.maximum == 32768
+    let distance_30 = project_thumbnail_png_deflate_distance_value_range_projection(30)
+    assert !distance_30.valid && distance_30.minimum == 0 && distance_30.maximum == 0
+    let distance_31 = project_thumbnail_png_deflate_distance_value_range_projection(31)
+    assert !distance_31.valid && distance_31.minimum == 0 && distance_31.maximum == 0
+    let distance_32 = project_thumbnail_png_deflate_distance_value_range_projection(32)
+    assert !distance_32.valid && distance_32.minimum == 0 && distance_32.maximum == 0
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
