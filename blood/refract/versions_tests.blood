@@ -660,6 +660,23 @@ test "ports version snapshot hash-memo hit-gate data" {
     assert version_snapshot_hash_memo_hit_gate_projection(.None, false, .None) is .Hash
 }
 
+test "ports version snapshot_fingerprint source-path error data projection" {
+    let ready = version_snapshot_fingerprint_source_path_projection(true, true)
+    assert ready.path_succeeded && !ready.path_failed && ready.path_returned
+    assert ready.error_supplied && !ready.error_propagated && ready.memo_gate_attempted
+    let success_without_error = version_snapshot_fingerprint_source_path_projection(true, false)
+    assert success_without_error.path_succeeded && !success_without_error.path_failed
+    assert success_without_error.path_returned && !success_without_error.error_supplied
+    assert !success_without_error.error_propagated && success_without_error.memo_gate_attempted
+    let path_error = version_snapshot_fingerprint_source_path_projection(false, true)
+    assert !path_error.path_succeeded && path_error.path_failed && !path_error.path_returned
+    assert path_error.error_supplied && path_error.error_propagated && !path_error.memo_gate_attempted
+    let path_error_without_error = version_snapshot_fingerprint_source_path_projection(false, false)
+    assert !path_error_without_error.path_succeeded && path_error_without_error.path_failed
+    assert !path_error_without_error.path_returned && !path_error_without_error.error_supplied
+    assert path_error_without_error.error_propagated && !path_error_without_error.memo_gate_attempted
+}
+
 test "ports version snapshot memo-eligibility gate data" {
     assert version_snapshot_memo_eligibility_gate_projection(true, true) is .Memo
     assert version_snapshot_memo_eligibility_gate_projection(false, true) is .PlainHash

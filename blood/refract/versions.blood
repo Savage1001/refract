@@ -1209,6 +1209,48 @@ priv fn version_snapshot_hash_memo_hit_gate_projection(
 }
 
 // Pure data projection of native/src/versions.rs snapshot_fingerprint
+// source-path error and continuation. Caller-supplied path/error outcomes are
+// data only and do not gate the native direct source_path(...)? Err/? or
+// successful continuation; they keep ProjectFilePath::new, path.is_root/
+// components, project_dir.to_owned, target.push, symlink_metadata/is_link,
+// filesystem, hashing, and App effects out. path_returned represents Ok(target)
+// continuation as data only once path_succeeded; error_propagated represents the
+// direct ? failure as data only once path_failed; error_supplied is
+// caller-supplied error data and does not gate error_propagated.
+// memo_gate_attempted represents continuation to memo eligibility as data only.
+// Existing generic project_store source_path success value, source-path link
+// gates, memo eligibility, and plain/memo hashing projections remain separate;
+// no path construction, link checks, filesystem, hashing, or App effect is
+// performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotFingerprintSourcePathProjection {
+    path_succeeded: bool,
+    path_failed: bool,
+    path_returned: bool,
+    error_supplied: bool,
+    error_propagated: bool,
+    memo_gate_attempted: bool,
+}
+
+priv fn version_snapshot_fingerprint_source_path_projection(
+    path_ok: bool,
+    error_supplied: bool
+) -> VersionSnapshotFingerprintSourcePathProjection {
+    let path_failed = !path_ok
+    let path_returned = path_ok
+    let error_propagated = path_failed
+    let memo_gate_attempted = path_returned
+    return VersionSnapshotFingerprintSourcePathProjection {
+        path_succeeded: path_ok,
+        path_failed: path_failed,
+        path_returned: path_returned,
+        error_supplied: error_supplied,
+        error_propagated: error_propagated,
+        memo_gate_attempted: memo_gate_attempted,
+    }
+}
+
+// Pure data projection of native/src/versions.rs snapshot_fingerprint
 // memo-eligibility gate. Caller-supplied use-memo/eligible state keeps
 // metadata, canonical-path, filesystem, and App effects out.
 // Memo represents the memo path as data only; PlainHash represents the
