@@ -591,6 +591,57 @@ priv fn project_thumbnail_load_cache_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs cache_dir_for path selection.
+// Parent roles 0/1/2 are absent, present nonempty, and present empty; stem roles
+// 0/1/2/3 are absent, present UTF-8 nonempty, present empty, and non-UTF-8.
+// Caller-supplied components and role gates keep path decoding, filesystem I/O,
+// window, painting, PDF/rasterization, and App effects out of this projection.
+@derive(std.Eq)
+priv struct ProjectThumbnailCacheDirSelectionProjection {
+    parent_gate: bool,
+    stem_gate: bool,
+    parent_default: bool,
+    stem_default: bool,
+    join_attempted: bool,
+    cache_dir: str,
+    valid: bool,
+}
+
+priv fn project_thumbnail_cache_dir_selection_projection(
+    parent_role: u64,
+    parent: str,
+    stem_role: u64,
+    stem: str
+) -> ProjectThumbnailCacheDirSelectionProjection {
+    let parent_absent = parent_role == 0
+    let parent_present = parent_role == 1
+    let parent_empty = parent_role == 2
+    let parent_valid = parent_absent || parent_present || parent_empty
+    let stem_absent = stem_role == 0
+    let stem_present = stem_role == 1
+    let stem_empty = stem_role == 2
+    let stem_non_utf8 = stem_role == 3
+    let stem_valid = stem_absent || stem_present || stem_empty || stem_non_utf8
+    let valid = parent_valid && stem_valid
+    let parent_gate = valid && parent_present
+    let stem_gate = valid && stem_present
+    let parent_default = valid && (parent_absent || parent_empty)
+    let stem_default = valid && (stem_absent || stem_empty || stem_non_utf8)
+    let join_attempted = valid
+    let selected_parent = if parent_gate { parent.clone() } else { "." }
+    let selected_stem = if stem_gate { stem.clone() } else { "thumbnails" }
+    let cache_dir = if valid { std.path.join(selected_parent, selected_stem) } else { "" }
+    return ProjectThumbnailCacheDirSelectionProjection {
+        parent_gate: parent_gate,
+        stem_gate: stem_gate,
+        parent_default: parent_default,
+        stem_default: stem_default,
+        join_attempted: join_attempted,
+        cache_dir: cache_dir,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs thumbnail_from_png acceptance.
 // Caller-supplied digest and decode gates keep hashing, PNG decoding, image framing,
 // cache I/O, window, painting, and App effects out of this projection.

@@ -303,6 +303,32 @@ test "ports project thumbnail cache record and legacy migration data" {
     assert !empty.split_reused && empty.legacy_fallback && !empty.migrated_from_legacy
 }
 
+test "ports project thumbnail cache dir path selection data" {
+    let nested = project_thumbnail_cache_dir_selection_projection(1, "profile", 1, "stem")
+    assert nested.valid && nested.parent_gate && nested.stem_gate
+        && !nested.parent_default && !nested.stem_default && nested.join_attempted
+        && nested.cache_dir == std.path.join("profile", "stem")
+    let absent = project_thumbnail_cache_dir_selection_projection(0, "", 0, "")
+    assert absent.valid && !absent.parent_gate && !absent.stem_gate
+        && absent.parent_default && absent.stem_default && absent.join_attempted
+        && absent.cache_dir == std.path.join(".", "thumbnails")
+    let empty = project_thumbnail_cache_dir_selection_projection(2, "", 2, "")
+    assert empty.valid && empty.parent_default && empty.stem_default
+        && empty.join_attempted && empty.cache_dir == std.path.join(".", "thumbnails")
+    let non_utf8 = project_thumbnail_cache_dir_selection_projection(1, "profile", 3, "")
+    assert non_utf8.valid && non_utf8.parent_gate && !non_utf8.stem_gate
+        && !non_utf8.parent_default && non_utf8.stem_default && non_utf8.join_attempted
+        && non_utf8.cache_dir == std.path.join("profile", "thumbnails")
+    let invalid_parent = project_thumbnail_cache_dir_selection_projection(3, "profile", 1, "stem")
+    assert !invalid_parent.valid && !invalid_parent.parent_gate && !invalid_parent.stem_gate
+        && !invalid_parent.parent_default && !invalid_parent.stem_default
+        && !invalid_parent.join_attempted && invalid_parent.cache_dir.is_empty()
+    let invalid_stem = project_thumbnail_cache_dir_selection_projection(1, "profile", 99, "stem")
+    assert !invalid_stem.valid && !invalid_stem.parent_gate && !invalid_stem.stem_gate
+        && !invalid_stem.parent_default && !invalid_stem.stem_default
+        && !invalid_stem.join_attempted && invalid_stem.cache_dir.is_empty()
+}
+
 test "ports project thumbnail PNG acceptance data" {
     let accepted = project_thumbnail_png_accept_projection(true, true)
     assert accepted.digest_match && accepted.decode_gate && accepted.accepted
