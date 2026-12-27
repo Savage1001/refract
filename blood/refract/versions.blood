@@ -2233,6 +2233,47 @@ priv fn version_snapshot_fingerprint_record_serialization_gate_projection(
 }
 
 // Pure data projection of native/src/versions.rs snapshot_project_inner
+// digest-prefix update. Caller-supplied prefix/update outcomes are data only
+// and keep Sha256::new, digest.update, serde_json::to_vec(layout), fingerprint
+// scanning, filesystem, and App effects out. update_attempted/prefix_updated/
+// layout_update_ready represent the infallible refract-snapshot-v2: prefix update
+// and layout-update continuation as data only and remain unconditional;
+// update_succeeded/update_failed are caller-supplied outcomes and do not gate
+// those native data results; prefix_supplied is caller-supplied prefix data.
+// Existing layout serialization error gate, fingerprint-record serialization
+// gate, and generic snapshot_digest_v2 projections remain separate; no hashing,
+// digest update, serialization, fingerprint scanning, filesystem, or App effect
+// is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotInnerDigestPrefixProjection {
+    prefix_supplied: bool,
+    update_attempted: bool,
+    update_succeeded: bool,
+    update_failed: bool,
+    prefix_updated: bool,
+    layout_update_ready: bool,
+}
+
+priv fn version_snapshot_inner_digest_prefix_projection(
+    prefix_supplied: bool,
+    update_ok: bool
+) -> VersionSnapshotInnerDigestPrefixProjection {
+    let update_attempted = true
+    let update_succeeded = update_ok
+    let update_failed = !update_ok
+    let prefix_updated = update_attempted
+    let layout_update_ready = prefix_updated
+    return VersionSnapshotInnerDigestPrefixProjection {
+        prefix_supplied: prefix_supplied,
+        update_attempted: update_attempted,
+        update_succeeded: update_succeeded,
+        update_failed: update_failed,
+        prefix_updated: prefix_updated,
+        layout_update_ready: layout_update_ready,
+    }
+}
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
 // layout serialization error gate. Caller-supplied serialization outcome keeps
 // serde_json::to_vec, digest prefix/layout updates, fingerprint scanning,
 // filesystem, and App effects out. Existing snapshot_layout_json,

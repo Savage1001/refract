@@ -1226,6 +1226,24 @@ test "ports version snapshot fingerprint-record serialization error gate data" {
     assert !serialization_failed.fingerprint_recorded && serialization_failed.error_propagated
 }
 
+test "ports version snapshot_project_inner digest-prefix update data projection" {
+    let ready = version_snapshot_inner_digest_prefix_projection(true, true)
+    assert ready.prefix_supplied && ready.update_attempted && ready.update_succeeded
+    assert !ready.update_failed && ready.prefix_updated && ready.layout_update_ready
+    let prefix_missing = version_snapshot_inner_digest_prefix_projection(false, true)
+    assert !prefix_missing.prefix_supplied && prefix_missing.update_attempted
+    assert prefix_missing.update_succeeded && !prefix_missing.update_failed
+    assert prefix_missing.prefix_updated && prefix_missing.layout_update_ready
+    let update_failed = version_snapshot_inner_digest_prefix_projection(true, false)
+    assert update_failed.prefix_supplied && update_failed.update_attempted
+    assert !update_failed.update_succeeded && update_failed.update_failed
+    assert update_failed.prefix_updated && update_failed.layout_update_ready
+    let update_failed_without_prefix = version_snapshot_inner_digest_prefix_projection(false, false)
+    assert !update_failed_without_prefix.prefix_supplied && update_failed_without_prefix.update_attempted
+    assert !update_failed_without_prefix.update_succeeded && update_failed_without_prefix.update_failed
+    assert update_failed_without_prefix.prefix_updated && update_failed_without_prefix.layout_update_ready
+}
+
 test "ports version snapshot layout serialization error gate data" {
     let serialization_succeeded = version_snapshot_layout_serialization_gate_projection(true)
     assert serialization_succeeded.serialization_succeeded && serialization_succeeded.digest_update_attempted
