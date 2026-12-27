@@ -1698,3 +1698,48 @@ priv fn version_manifest_read_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs list_project_versions
+// directory-enumeration error gate. Caller-supplied version-folder/read-dir/
+// entry outcomes keep version_folder, fs::read_dir, per-entry iteration,
+// filesystem, JSON decoding, and App effects out. Existing list_project_versions
+// and manifest-read implementations remain separate; later name filtering,
+// manifest reading, and sorting are not implied. empty_returned represents the
+// native NotFound empty vector as data only; error_propagated represents folder,
+// read-dir, and entry errors as data only; no filesystem or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionListDirectoryProjection {
+    version_folder_succeeded: bool,
+    empty_returned: bool,
+    read_dir_attempted: bool,
+    read_dir_succeeded: bool,
+    entry_attempted: bool,
+    entry_succeeded: bool,
+    error_propagated: bool,
+}
+
+priv fn version_list_directory_error_gate_projection(
+    version_folder_ok: bool,
+    version_folder_not_found: bool,
+    read_dir_ok: bool,
+    entry_ok: bool
+) -> VersionListDirectoryProjection {
+    let empty_returned = !version_folder_ok && version_folder_not_found
+    let folder_error = !version_folder_ok && !version_folder_not_found
+    let read_dir_attempted = version_folder_ok
+    let read_dir_succeeded = read_dir_attempted && read_dir_ok
+    let entry_attempted = read_dir_succeeded
+    let entry_succeeded = entry_attempted && entry_ok
+    let read_dir_failed = read_dir_attempted && !read_dir_ok
+    let entry_failed = entry_attempted && !entry_ok
+    let error_propagated = folder_error || read_dir_failed || entry_failed
+    return VersionListDirectoryProjection {
+        version_folder_succeeded: version_folder_ok,
+        empty_returned: empty_returned,
+        read_dir_attempted: read_dir_attempted,
+        read_dir_succeeded: read_dir_succeeded,
+        entry_attempted: entry_attempted,
+        entry_succeeded: entry_succeeded,
+        error_propagated: error_propagated,
+    }
+}

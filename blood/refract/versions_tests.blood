@@ -973,3 +973,25 @@ test "ports version manifest read/id-mismatch error gate data" {
     assert !metadata_failed.metadata_succeeded && !metadata_failed.regular_file_checked
     assert !metadata_failed.read_attempted && !metadata_failed.manifest_returned && metadata_failed.error_propagated
 }
+
+test "ports version list directory-enumeration error gate data" {
+    let all_succeeded = version_list_directory_error_gate_projection(true, false, true, true)
+    assert all_succeeded.version_folder_succeeded && !all_succeeded.empty_returned
+    assert all_succeeded.read_dir_attempted && all_succeeded.read_dir_succeeded
+    assert all_succeeded.entry_attempted && all_succeeded.entry_succeeded
+    assert !all_succeeded.error_propagated
+    let not_found = version_list_directory_error_gate_projection(false, true, true, true)
+    assert !not_found.version_folder_succeeded && not_found.empty_returned
+    assert !not_found.read_dir_attempted && !not_found.read_dir_succeeded
+    assert !not_found.entry_attempted && !not_found.entry_succeeded && !not_found.error_propagated
+    let folder_failed = version_list_directory_error_gate_projection(false, false, true, true)
+    assert !folder_failed.version_folder_succeeded && !folder_failed.empty_returned
+    assert !folder_failed.read_dir_attempted && folder_failed.error_propagated
+    let read_dir_failed = version_list_directory_error_gate_projection(true, false, false, true)
+    assert read_dir_failed.version_folder_succeeded && !read_dir_failed.empty_returned
+    assert read_dir_failed.read_dir_attempted && !read_dir_failed.read_dir_succeeded
+    assert !read_dir_failed.entry_attempted && !read_dir_failed.entry_succeeded && read_dir_failed.error_propagated
+    let entry_failed = version_list_directory_error_gate_projection(true, false, true, false)
+    assert entry_failed.read_dir_attempted && entry_failed.read_dir_succeeded
+    assert entry_failed.entry_attempted && !entry_failed.entry_succeeded && entry_failed.error_propagated
+}
