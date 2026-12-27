@@ -259,3 +259,48 @@ priv fn unix_hash_memo_get_projection(
     if age < 0 || age < STABLE_STAMP_AGE.ns { return .None }
     .Some(hash)
 }
+
+// Pure data projection of native/src/file_hash.rs Unix HashMemo::insert.
+// Caller-supplied stamp/hash/recorded-at/existing/order-length/capacity keep
+// HashMap/path storage, order mutation, filesystem, path, and App effects out.
+// Existing Windows FileStamp/HashMemo/MemoEntry projections remain separate.
+// entry represents MemoEntry construction; updated_existing represents replacement
+// and early return; evicted_oldest represents the FIFO pop/remove gate; inserted
+// represents the order-push/entries-insert branch as data only. No memo mutation,
+// filesystem, path, or App effect is performed.
+priv struct UnixMemoEntry {
+    stamp: UnixFileStamp,
+    hash: [u8; 32],
+    recorded_at: std.time.Timestamp,
+}
+
+priv struct UnixHashMemoInsertProjection {
+    entry: UnixMemoEntry,
+    updated_existing: bool,
+    evicted_oldest: bool,
+    inserted: bool,
+}
+
+priv fn unix_hash_memo_insert_projection(
+    stamp: UnixFileStamp,
+    hash: [u8; 32],
+    recorded_at: std.time.Timestamp,
+    existing: bool,
+    order_len: u64,
+    capacity: u64
+) -> UnixHashMemoInsertProjection requires capacity > 0 {
+    let entry = UnixMemoEntry {
+        stamp: stamp,
+        hash: hash,
+        recorded_at: recorded_at,
+    }
+    let updated_existing = existing
+    let evicted_oldest = !existing && order_len == capacity
+    let inserted = !existing
+    return UnixHashMemoInsertProjection {
+        entry: entry,
+        updated_existing: updated_existing,
+        evicted_oldest: evicted_oldest,
+        inserted: inserted,
+    }
+}

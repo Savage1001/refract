@@ -142,3 +142,18 @@ test "file stamp Unix memo get data" {
     let before_latest = unix_hash_memo_get_projection(true, entry_stamp, query_stamp, std.time.Timestamp { ns: 9_000_000_000 }, hash)
     assert before_latest.is_none()
 }
+
+test "file stamp Unix memo insert data" {
+    let stamp = unix_file_stamp_value_projection(40, 7, 8, 9, 10, 0, 9, 0)
+    let hash = std.hash.blake3("cached")
+    let recorded_at = std.time.Timestamp { ns: 12_000_000_000 }
+    let existing = unix_hash_memo_insert_projection(stamp, hash, recorded_at, true, 1, 2)
+    assert existing.updated_existing && !existing.evicted_oldest && !existing.inserted
+    assert existing.entry.stamp == stamp && existing.entry.hash == hash && existing.entry.recorded_at.ns == recorded_at.ns
+    let eviction = unix_hash_memo_insert_projection(stamp, hash, recorded_at, false, 2, 2)
+    assert !eviction.updated_existing && eviction.evicted_oldest && eviction.inserted
+    assert eviction.entry.stamp == stamp && eviction.entry.hash == hash
+    let ordinary = unix_hash_memo_insert_projection(stamp, hash, recorded_at, false, 1, 2)
+    assert !ordinary.updated_existing && !ordinary.evicted_oldest && ordinary.inserted
+    assert ordinary.entry.recorded_at.ns == recorded_at.ns
+}
