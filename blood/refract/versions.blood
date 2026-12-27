@@ -1311,6 +1311,65 @@ priv fn version_snapshot_large_file_gate_projection(expected_size: u64) -> bool 
     expected_size >= 4_294_967_295
 }
 
+// Pure data projection of native/src/versions.rs snapshot_file_options
+// extension extraction. Caller-supplied path/extension outcomes are data only
+// and keep path construction, extension extraction, UTF-8 decoding, filesystem,
+// ZIP writing, and App effects out.
+// path_constructed represents Path::new(path) as data only and remains
+// unconditional; extension_attempted/extension_present/utf8_attempted represent
+// Path::extension() readiness as data only; utf8_succeeded/utf8_failed represent
+// ext.to_str() outcomes; some_returned/none_returned represent the and_then
+// Option result as data only. path_supplied/extension_supplied are caller data
+// and do not gate those native results. The existing compression-option
+// selection, generic file_preview extension helpers, ZIP writing, and project
+// path projections remain separate; no path construction, extension extraction,
+// UTF-8 decoding, filesystem, ZIP writing, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotExtensionProjection {
+    path_supplied: bool,
+    extension_present_ok: bool,
+    utf8_ok: bool,
+    extension_supplied: bool,
+    path_constructed: bool,
+    extension_attempted: bool,
+    extension_present: bool,
+    utf8_attempted: bool,
+    utf8_succeeded: bool,
+    utf8_failed: bool,
+    some_returned: bool,
+    none_returned: bool,
+}
+
+priv fn version_snapshot_file_options_extension_projection(
+    path_supplied: bool,
+    extension_present_ok: bool,
+    utf8_ok: bool,
+    extension_supplied: bool
+) -> VersionSnapshotExtensionProjection {
+    let path_constructed = true
+    let extension_attempted = path_constructed
+    let extension_present = extension_attempted && extension_present_ok
+    let utf8_attempted = extension_present
+    let utf8_succeeded = utf8_attempted && utf8_ok
+    let utf8_failed = utf8_attempted && !utf8_ok
+    let some_returned = utf8_succeeded
+    let none_returned = !extension_present || utf8_failed
+    return VersionSnapshotExtensionProjection {
+        path_supplied: path_supplied,
+        extension_present_ok: extension_present_ok,
+        utf8_ok: utf8_ok,
+        extension_supplied: extension_supplied,
+        path_constructed: path_constructed,
+        extension_attempted: extension_attempted,
+        extension_present: extension_present,
+        utf8_attempted: utf8_attempted,
+        utf8_succeeded: utf8_succeeded,
+        utf8_failed: utf8_failed,
+        some_returned: some_returned,
+        none_returned: none_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs snapshot_file_options.
 // Caller-supplied extension state represents Path::extension().and_then(to_str);
 // ZIP options, filesystem, and App effects remain out.

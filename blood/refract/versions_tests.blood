@@ -693,6 +693,35 @@ test "ports version snapshot large-file option gate data" {
     assert version_snapshot_large_file_gate_projection(4_294_967_296)
 }
 
+test "ports version snapshot file-options extension-extraction data projection" {
+    let ready = version_snapshot_file_options_extension_projection(true, true, true, true)
+    assert ready.path_supplied && ready.extension_present_ok && ready.utf8_ok && ready.extension_supplied
+    assert ready.path_constructed && ready.extension_attempted && ready.extension_present
+    assert ready.utf8_attempted && ready.utf8_succeeded && !ready.utf8_failed
+    assert ready.some_returned && !ready.none_returned
+    let extension_missing = version_snapshot_file_options_extension_projection(true, false, true, true)
+    assert !extension_missing.extension_present && !extension_missing.utf8_attempted
+    assert !extension_missing.utf8_succeeded && !extension_missing.utf8_failed
+    assert !extension_missing.some_returned && extension_missing.none_returned
+    let utf8_failed = version_snapshot_file_options_extension_projection(true, true, false, true)
+    assert utf8_failed.extension_present && utf8_failed.utf8_attempted
+    assert !utf8_failed.utf8_succeeded && utf8_failed.utf8_failed
+    assert !utf8_failed.some_returned && utf8_failed.none_returned
+    let path_missing = version_snapshot_file_options_extension_projection(false, true, true, true)
+    assert !path_missing.path_supplied && path_missing.extension_supplied
+    assert path_missing.path_constructed && path_missing.extension_present
+    assert path_missing.utf8_succeeded && path_missing.some_returned && !path_missing.none_returned
+    let extension_value_missing = version_snapshot_file_options_extension_projection(true, true, true, false)
+    assert !extension_value_missing.extension_supplied && extension_value_missing.path_supplied
+    assert extension_value_missing.path_constructed && extension_value_missing.extension_present
+    assert extension_value_missing.utf8_succeeded && extension_value_missing.some_returned && !extension_value_missing.none_returned
+    let all_missing = version_snapshot_file_options_extension_projection(false, false, false, false)
+    assert !all_missing.path_supplied && !all_missing.extension_present_ok && !all_missing.utf8_ok && !all_missing.extension_supplied
+    assert all_missing.path_constructed && !all_missing.extension_present && !all_missing.utf8_attempted
+    assert !all_missing.utf8_succeeded && !all_missing.utf8_failed
+    assert !all_missing.some_returned && all_missing.none_returned
+}
+
 test "ports version snapshot compression-option data" {
     assert version_snapshot_compression_option_projection(.Some("png")) is .Stored
     assert version_snapshot_compression_option_projection(.Some("jpg")) is .Stored
