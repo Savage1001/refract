@@ -856,3 +856,22 @@ priv fn version_snapshot_hash_memo_hit_gate_projection(
     if stamp.is_some() && memo_lock_ok && memo_fingerprint.is_some() { return .Reuse }
     .Hash
 }
+
+// Pure data projection of native/src/versions.rs snapshot_fingerprint
+// memo-eligibility gate. Caller-supplied use-memo/eligible state keeps
+// metadata, canonical-path, filesystem, and App effects out.
+// Memo represents the memo path as data only; PlainHash represents the
+// fallback hashing path as data only.
+@derive(Copy, std.Eq)
+priv enum VersionSnapshotMemoGate {
+    PlainHash,
+    Memo,
+}
+
+priv fn version_snapshot_memo_eligibility_gate_projection(
+    use_memo: bool,
+    eligible: bool
+) -> VersionSnapshotMemoGate {
+    if use_memo && eligible { return .Memo }
+    .PlainHash
+}

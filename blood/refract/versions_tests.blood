@@ -526,3 +526,10 @@ test "ports version snapshot hash-memo hit-gate data" {
     assert version_snapshot_hash_memo_hit_gate_projection(.Some(expected), true, .None) is .Hash
     assert version_snapshot_hash_memo_hit_gate_projection(.None, false, .None) is .Hash
 }
+
+test "ports version snapshot memo-eligibility gate data" {
+    assert version_snapshot_memo_eligibility_gate_projection(true, true) is .Memo
+    assert version_snapshot_memo_eligibility_gate_projection(false, true) is .PlainHash
+    assert version_snapshot_memo_eligibility_gate_projection(true, false) is .PlainHash
+    assert version_snapshot_memo_eligibility_gate_projection(false, false) is .PlainHash
+}
