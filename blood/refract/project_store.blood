@@ -753,6 +753,55 @@ priv fn project_source_path_value_projection(target: str) -> str {
     target.clone()
 }
 
+// Pure data projection of native/src/project_store.rs save_lock_for.
+// Caller-supplied canonicalize/key/map/weak/lock outcomes keep SAVE_LOCKS,
+// get_or_init, fs::canonicalize, target.to_path_buf, Mutex::lock,
+// poisoned.into_inner, HashMap::retain/get/insert, Weak::upgrade, Arc::new,
+// Arc::downgrade, filesystem, canonicalization, lock-map mutation, lock
+// acquisition, and App effects out. Existing project-thumbnail save-lock
+// serialization/cancellation projections remain separate. canonical_key and
+// fallback_key represent canonicalize unwrap_or_else key selection as data only;
+// poison_recovered represents lock poison recovery as data only; dead_entry_removed
+// represents retain's weak.upgrade().is_some() filtering as data only;
+// existing_lock_reused and new_lock_inserted represent get/upgrade reuse versus
+// Arc::new plus insert as data only; lock_returned represents the returned Arc as
+// data only. No filesystem, canonicalization, lock-map mutation, lock acquisition,
+// or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveLockForProjection {
+    canonical_key: bool,
+    fallback_key: bool,
+    poison_recovered: bool,
+    dead_entry_removed: bool,
+    existing_lock_reused: bool,
+    new_lock_inserted: bool,
+    lock_returned: bool,
+}
+
+priv fn project_save_lock_for_data_projection(
+    canonicalized: bool,
+    poisoned: bool,
+    dead_entry: bool,
+    existing_live: bool
+) -> ProjectSaveLockForProjection {
+    let canonical_key = canonicalized
+    let fallback_key = !canonicalized
+    let poison_recovered = poisoned
+    let dead_entry_removed = dead_entry
+    let existing_lock_reused = existing_live
+    let new_lock_inserted = !existing_live
+    let lock_returned = true
+    return ProjectSaveLockForProjection {
+        canonical_key: canonical_key,
+        fallback_key: fallback_key,
+        poison_recovered: poison_recovered,
+        dead_entry_removed: dead_entry_removed,
+        existing_lock_reused: existing_lock_reused,
+        new_lock_inserted: new_lock_inserted,
+        lock_returned: lock_returned,
+    }
+}
+
 // Pure data projection of native/src/project_store.rs save_source
 // initial expected-content conflict and no-op gate. Caller-supplied read/content/
 // expected-edited outcomes keep project_directory, source_path, save_lock_for,

@@ -453,6 +453,25 @@ test "ports source_path success value data" {
     assert project_source_path_value_projection("résumé/✓.tex") == "résumé/✓.tex"
 }
 
+test "ports save_lock_for data projection" {
+    let reused = project_save_lock_for_data_projection(true, false, false, true)
+    assert reused.canonical_key && !reused.fallback_key
+    assert !reused.poison_recovered && !reused.dead_entry_removed
+    assert reused.existing_lock_reused && !reused.new_lock_inserted && reused.lock_returned
+    let fallback_poisoned = project_save_lock_for_data_projection(false, true, true, false)
+    assert !fallback_poisoned.canonical_key && fallback_poisoned.fallback_key
+    assert fallback_poisoned.poison_recovered && fallback_poisoned.dead_entry_removed
+    assert !fallback_poisoned.existing_lock_reused && fallback_poisoned.new_lock_inserted && fallback_poisoned.lock_returned
+    let new_lock = project_save_lock_for_data_projection(true, false, false, false)
+    assert new_lock.canonical_key && !new_lock.fallback_key
+    assert !new_lock.poison_recovered && !new_lock.dead_entry_removed
+    assert !new_lock.existing_lock_reused && new_lock.new_lock_inserted && new_lock.lock_returned
+    let fallback_reused = project_save_lock_for_data_projection(false, false, false, true)
+    assert !fallback_reused.canonical_key && fallback_reused.fallback_key
+    assert !fallback_reused.poison_recovered && !fallback_reused.dead_entry_removed
+    assert fallback_reused.existing_lock_reused && !fallback_reused.new_lock_inserted && fallback_reused.lock_returned
+}
+
 test "ports save_source initial gate data" {
     let noop_success = project_save_source_initial_gate_projection(true, true, true)
     assert noop_success.read_succeeded && !noop_success.read_failed && noop_success.content_match
