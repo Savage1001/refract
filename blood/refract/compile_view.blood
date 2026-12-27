@@ -179,3 +179,29 @@ priv fn compile_preview_error_projection(log: str, tree: Option<Vec<ProjectTreeN
         show_output: show_error_log,
     }
 }
+
+// Pure data projection of native/src/compile_view.rs CompileBanner::fraction.
+// Caller-supplied numeric slide state and sample time keep GPUI, window, painting,
+// PDF, and App effects out.
+@derive(Copy, std.Eq)
+priv struct CompileBannerSlide {
+    start: f32,
+    from: f32,
+}
+
+@derive(Copy, std.Eq)
+priv struct CompileBanner {
+    visible: bool,
+    slide: Option<CompileBannerSlide>,
+}
+
+priv fn compile_banner_fraction(banner: CompileBanner, now: f32) -> Option<f32> {
+    if banner.slide is .Some(slide) {
+        let target: f32 = if banner.visible { 1.0 } else { 0.0 }
+        let progress = workspace_layout_progress(slide.start, now)
+        if progress is .Some(progress) {
+            return .Some(workspace_motion_mix(slide.from, target, progress))
+        }
+    }
+    .None
+}

@@ -88,3 +88,25 @@ test "ports compile preview source links and error projection" {
     assert projection.source_label is .Some(label) && label == "Go to line 12 in main.tex"
     assert projection.output_label == "View build output" && projection.show_output
 }
+
+test "ports compile banner fraction data" {
+    let absent = CompileBanner { visible: true, slide: .None }
+    assert compile_banner_fraction(absent, 0.0).is_none()
+    let visible = CompileBanner {
+        visible: true,
+        slide: .Some(CompileBannerSlide { start: 0.0, from: 0.25 }),
+    }
+    let initial = compile_banner_fraction(visible, 0.0)
+    assert initial is .Some(fraction) && fraction == 0.25
+    let middle = compile_banner_fraction(visible, 0.1)
+    assert middle is .Some(fraction) && std.f32.abs(fraction - 0.947) < 0.001
+    assert compile_banner_fraction(visible, 0.2).is_none()
+    let hidden = CompileBanner {
+        visible: false,
+        slide: .Some(CompileBannerSlide { start: 0.0, from: 0.75 }),
+    }
+    let hidden_initial = compile_banner_fraction(hidden, 0.0)
+    assert hidden_initial is .Some(fraction) && fraction == 0.75
+    let hidden_middle = compile_banner_fraction(hidden, 0.1)
+    assert hidden_middle is .Some(fraction) && std.f32.abs(fraction - 0.053) < 0.001
+}
