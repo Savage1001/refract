@@ -571,3 +571,12 @@ test "ports version snapshot source-path link-gate data" {
     assert version_snapshot_source_path_link_gate_projection(false, true) is .LinkedFile
     assert version_snapshot_source_path_link_gate_projection(true, true) is .LinkedProject
 }
+
+test "ports version snapshot memo read-start timestamp data" {
+    let started = std.time.Timestamp { ns: 42 }
+    let projected = version_snapshot_memo_read_start_projection(started)
+    assert projected.read_started_at == started && projected.recorded_at == started
+    let later = std.time.Timestamp { ns: 43 }
+    let projected_later = version_snapshot_memo_read_start_projection(later)
+    assert projected_later.read_started_at == later && projected_later.recorded_at == later
+}

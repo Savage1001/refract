@@ -955,3 +955,22 @@ priv fn version_snapshot_source_path_link_gate_projection(
     if component_link { return .LinkedFile }
     .Path
 }
+
+// Pure data projection of native/src/versions.rs snapshot_fingerprint read-start
+// timestamp. Caller-supplied timestamp state keeps SystemTime::now, file
+// reading/hashing, memo insertion, filesystem, and App effects out.
+// read_started_at and recorded_at are the same caller-supplied data value.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotMemoReadStartProjection {
+    read_started_at: std.time.Timestamp,
+    recorded_at: std.time.Timestamp,
+}
+
+priv fn version_snapshot_memo_read_start_projection(
+    read_started_at: std.time.Timestamp
+) -> VersionSnapshotMemoReadStartProjection {
+    VersionSnapshotMemoReadStartProjection {
+        read_started_at: read_started_at,
+        recorded_at: read_started_at,
+    }
+}
