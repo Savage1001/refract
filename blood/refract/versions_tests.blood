@@ -1613,6 +1613,28 @@ test "ports version manifest read non-regular-file InvalidData error detail data
     assert !regular_without_outcomes.error_constructed && !regular_without_outcomes.error_returned
 }
 
+test "ports version manifest read manifest-path construction data projection" {
+    let ready = version_manifest_path_construction_projection(true, true, true)
+    assert ready.folder_supplied && ready.id_supplied && ready.path_supplied
+    assert ready.path_constructed && ready.metadata_attempted
+    let folder_missing = version_manifest_path_construction_projection(false, true, true)
+    assert !folder_missing.folder_supplied && folder_missing.id_supplied && folder_missing.path_supplied
+    assert folder_missing.path_constructed && folder_missing.metadata_attempted
+    let id_missing = version_manifest_path_construction_projection(true, false, true)
+    assert id_missing.folder_supplied && !id_missing.id_supplied && id_missing.path_supplied
+    assert id_missing.path_constructed && id_missing.metadata_attempted
+    let path_missing = version_manifest_path_construction_projection(true, true, false)
+    assert path_missing.folder_supplied && path_missing.id_supplied && !path_missing.path_supplied
+    assert path_missing.path_constructed && path_missing.metadata_attempted
+    let folder_and_id_missing = version_manifest_path_construction_projection(false, false, true)
+    assert !folder_and_id_missing.folder_supplied && !folder_and_id_missing.id_supplied
+    assert folder_and_id_missing.path_supplied && folder_and_id_missing.path_constructed
+    assert folder_and_id_missing.metadata_attempted
+    let all_missing = version_manifest_path_construction_projection(false, false, false)
+    assert !all_missing.folder_supplied && !all_missing.id_supplied && !all_missing.path_supplied
+    assert all_missing.path_constructed && all_missing.metadata_attempted
+}
+
 test "ports version snapshot project value projection" {
     let ordinary = VersionSnapshotInnerResult {
         version: sample_version("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "2026-12-27T00:00:00.000Z", 7),

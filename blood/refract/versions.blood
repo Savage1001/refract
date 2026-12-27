@@ -3258,6 +3258,44 @@ priv fn version_manifest_not_regular_error_detail_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs read_manifest
+// manifest-path construction. Caller-supplied folder/id/path outcomes are data
+// only and keep path joining, format! evaluation, metadata reading, file reading,
+// JSON decoding, filesystem, and App effects out.
+// path_constructed represents folder.join(format!("{id}.json")) as data only and
+// remains unconditional; metadata_attempted represents readiness for
+// path.symlink_metadata()? as data only. folder_supplied/id_supplied/path_supplied
+// are caller data and do not gate those native results. The actual
+// read_version_manifest implementation, snapshot persist-target path,
+// open_version_archive path construction, metadata/read/decode/id-check gates,
+// both InvalidData error-detail projections, and manifest result remain separate;
+// no path joining, format! evaluation, metadata check, file reading, JSON decoding,
+// filesystem, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionManifestPathProjection {
+    folder_supplied: bool,
+    id_supplied: bool,
+    path_supplied: bool,
+    path_constructed: bool,
+    metadata_attempted: bool,
+}
+
+priv fn version_manifest_path_construction_projection(
+    folder_supplied: bool,
+    id_supplied: bool,
+    path_supplied: bool
+) -> VersionManifestPathProjection {
+    let path_constructed = true
+    let metadata_attempted = path_constructed
+    return VersionManifestPathProjection {
+        folder_supplied: folder_supplied,
+        id_supplied: id_supplied,
+        path_supplied: path_supplied,
+        path_constructed: path_constructed,
+        metadata_attempted: metadata_attempted,
+    }
+}
+
 // Pure data projection of native/src/versions.rs version_folder create/metadata error gate.
 // Caller-supplied create-requested/create-dir/already-exists/metadata/target-is-dir outcomes are data only and keep
 // folder.join, fs::create_dir, target.symlink_metadata, path validation, filesystem, and App effects out.
