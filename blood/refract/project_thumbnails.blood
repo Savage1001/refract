@@ -333,3 +333,21 @@ priv fn project_thumbnail_png_accept_projection(
         accepted: accepted,
     }
 }
+
+// Pure projection of native/src/project_thumbnails.rs save_cache ordering data.
+// Caller-supplied project order, entry records, PNG-path presence, and the entry cap keep
+// path checks, filesystem writes, decoding, cache I/O, window, painting, and App effects out.
+priv fn project_thumbnail_cache_save_order_projection(
+    projects: Vec<str>,
+    entries: std.Map<str, ProjectThumbnailCacheRecord>,
+    png_path_present: bool
+) -> Vec<str> {
+    let ordered: Vec<str> = []
+    for project in projects {
+        if ordered.len() >= PROJECT_THUMBNAIL_MAX_ENTRIES { break }
+        if png_path_present && entries.contains_str(project) {
+            ordered.push(project.clone())
+        }
+    }
+    return ordered
+}

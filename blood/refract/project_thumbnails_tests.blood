@@ -149,3 +149,31 @@ test "ports project thumbnail PNG acceptance data" {
     let neither = project_thumbnail_png_accept_projection(false, false)
     assert !neither.digest_match && !neither.decode_gate && !neither.accepted
 }
+
+test "ports project thumbnail cache save ordering data" {
+    let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+    let projects: Vec<str> = ["a", "missing", "b", "c"]
+    let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    entries.insert("a", project_thumbnail_test_cache_record("a", stamp, "pdf", "png"))
+    entries.insert("b", project_thumbnail_test_cache_record("b", stamp, "pdf", "png"))
+    entries.insert("c", project_thumbnail_test_cache_record("c", stamp, "pdf", "png"))
+    let ordered = project_thumbnail_cache_save_order_projection(projects, entries, true)
+    assert ordered.len() == 3 && ordered[0] == "a" && ordered[1] == "b" && ordered[2] == "c"
+    let projects: Vec<str> = ["a", "b"]
+    let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    entries.insert("a", project_thumbnail_test_cache_record("a", stamp, "pdf", "png"))
+    entries.insert("b", project_thumbnail_test_cache_record("b", stamp, "pdf", "png"))
+    let no_paths = project_thumbnail_cache_save_order_projection(projects, entries, false)
+    assert no_paths.is_empty()
+    let projects: Vec<str> = []
+    let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    let index: u64 = 0
+    while index <= PROJECT_THUMBNAIL_MAX_ENTRIES {
+        let id = std.text.show(index)
+        projects.push(id.clone())
+        entries.insert(id.clone(), project_thumbnail_test_cache_record(id, stamp, "pdf", "png"))
+        index += 1
+    }
+    let capped = project_thumbnail_cache_save_order_projection(projects, entries, true)
+    assert capped.len() == PROJECT_THUMBNAIL_MAX_ENTRIES
+}
