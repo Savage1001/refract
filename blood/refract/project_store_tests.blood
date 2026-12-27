@@ -606,3 +606,18 @@ test "ports save_source source persist error projection data" {
     let persist_failure = project_save_source_source_persist_error_projection(false)
     assert !persist_failure.persist_succeeded && persist_failure.persist_failed && persist_failure.error_propagated
 }
+
+test "ports save_source initial comments read gate data" {
+    let read_failure = project_save_source_initial_comments_read_gate_projection(false, true)
+    assert !read_failure.read_succeeded && read_failure.read_failed && !read_failure.comments_present
+    assert read_failure.error_propagated
+    let read_failure_ignored_none = project_save_source_initial_comments_read_gate_projection(false, false)
+    assert !read_failure_ignored_none.read_succeeded && read_failure_ignored_none.read_failed
+    assert !read_failure_ignored_none.comments_present && read_failure_ignored_none.error_propagated
+    let read_none = project_save_source_initial_comments_read_gate_projection(true, false)
+    assert read_none.read_succeeded && !read_none.read_failed && !read_none.comments_present
+    assert !read_none.error_propagated
+    let read_some = project_save_source_initial_comments_read_gate_projection(true, true)
+    assert read_some.read_succeeded && !read_some.read_failed && read_some.comments_present
+    assert !read_some.error_propagated
+}

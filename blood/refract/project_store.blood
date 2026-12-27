@@ -1088,3 +1088,37 @@ priv fn project_save_source_source_persist_error_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs save_source
+// initial comments read error gate. Caller-supplied read outcome keeps
+// read_comments_file, folder, original_comments matching, comments::plan_edit,
+// staging, persisting, filesystem, path evaluation, comments, and App effects
+// out. Existing later comments recheck and comments plan projections remain
+// separate. read_succeeded/read_failed represent the native read_comments_file
+// (...)? result as data only; comments_present represents Ok(Some(bytes))
+// versus Ok(None) as data only; error_propagated represents read failure as
+// data only. No filesystem, path, comments, staging, persisting, or App effect
+// is performed; later matching and planning stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceInitialCommentsReadProjection {
+    read_succeeded: bool,
+    read_failed: bool,
+    comments_present: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_initial_comments_read_gate_projection(
+    read_ok: bool,
+    comments_some: bool
+) -> ProjectSaveSourceInitialCommentsReadProjection {
+    let read_succeeded = read_ok
+    let read_failed = !read_ok
+    let comments_present = read_succeeded && comments_some
+    let error_propagated = read_failed
+    return ProjectSaveSourceInitialCommentsReadProjection {
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        comments_present: comments_present,
+        error_propagated: error_propagated,
+    }
+}
