@@ -498,6 +498,24 @@ test "ports project thumbnail PNG compression level and feed-finish gates" {
         && finish_failed.finish_attempted && !finish_failed.completed
 }
 
+test "ports project thumbnail PNG zlib stream and Adler32 data" {
+    let check: Vec<u8> = [49, 50, 51, 52, 53, 54, 55, 56, 57]
+    assert project_thumbnail_png_adler32_projection(check) == 0x091E01DE
+    let empty: Vec<u8> = []
+    assert project_thumbnail_png_adler32_projection(empty) == 1
+    let adler_input: Vec<u8> = [1, 2, 3, 4]
+    assert project_thumbnail_png_adler32_projection(adler_input) == 0x18000B
+    let input: Vec<u8> = [1, 2, 3, 4]
+    let deflate: Vec<u8> = [99, 100, 98, 102, 1, 0]
+    let completed = project_thumbnail_png_zlib_projection(input, deflate, true)
+    let expected: Vec<u8> = [120, 1, 99, 100, 98, 102, 1, 0, 0, 24, 0, 11]
+    assert completed.completed && completed.stream == expected
+    let failed_input: Vec<u8> = [1, 2, 3, 4]
+    let failed_deflate: Vec<u8> = [99, 100, 98, 102, 1, 0]
+    let failed = project_thumbnail_png_zlib_projection(failed_input, failed_deflate, false)
+    assert failed.stream.len() == 0 && !failed.completed
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
