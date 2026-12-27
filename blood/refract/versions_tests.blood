@@ -2538,6 +2538,18 @@ test "ports version archive-v2-final result data projection" {
     assert !fallback.result_value && fallback.ok_result_returned && !fallback.match_returned && fallback.fallback_returned
 }
 
+test "ports version valid-version-path component validation data projection" {
+    let empty = version_path_validation_projection(false, false)
+    assert empty.split_attempted && !empty.component_checked && !empty.component_valid
+    assert !empty.invalid_component_found && empty.all_valid && empty.valid_returned
+    let valid = version_path_validation_projection(true, true)
+    assert valid.split_attempted && valid.component_checked && valid.component_valid
+    assert !valid.invalid_component_found && valid.all_valid && valid.valid_returned
+    let invalid = version_path_validation_projection(true, false)
+    assert invalid.split_attempted && invalid.component_checked && !invalid.component_valid
+    assert invalid.invalid_component_found && !invalid.all_valid && !invalid.valid_returned
+}
+
 test "ports version_file helper error-gate data projection" {
     let file = version_file_helper_projection(true, true)
     assert file.by_name_attempted && file.by_name_succeeded && !file.by_name_failed

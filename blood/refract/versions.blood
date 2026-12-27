@@ -4974,6 +4974,49 @@ priv fn version_archive_v2_final_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs valid_version_path component validation.
+// Caller-supplied components-present/components-valid outcomes are data only and keep name.split,
+// valid_project_component, filesystem, and App effects out. split_attempted represents the infallible
+// name.split(['/', '\\']) as data only and remains unconditional; component_checked represents the split
+// iterator/all gate as data only; component_valid/invalid_component_found represent valid_project_component
+// Ok/Err outcomes as data only; all_valid represents iterator all short-circuiting, including the empty
+// iterator result, as data only; valid_returned represents the boolean result as data only. Existing generic
+// version_file/compare_project/name-filter and valid_project_component projections remain separate; no
+// filesystem or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionPathValidationProjection {
+    components_present: bool,
+    components_valid: bool,
+    split_attempted: bool,
+    component_checked: bool,
+    component_valid: bool,
+    invalid_component_found: bool,
+    all_valid: bool,
+    valid_returned: bool,
+}
+
+priv fn version_path_validation_projection(
+    components_present: bool,
+    components_valid: bool
+) -> VersionPathValidationProjection {
+    let split_attempted = true
+    let component_checked = split_attempted && components_present
+    let component_valid = component_checked && components_valid
+    let invalid_component_found = component_checked && !components_valid
+    let all_valid = !components_present || components_valid
+    let valid_returned = all_valid
+    return VersionPathValidationProjection {
+        components_present: components_present,
+        components_valid: components_valid,
+        split_attempted: split_attempted,
+        component_checked: component_checked,
+        component_valid: component_valid,
+        invalid_component_found: invalid_component_found,
+        all_valid: all_valid,
+        valid_returned: valid_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs version_file helper error gates.
 // Caller-supplied by-name/file-kind outcomes keep archive.by_name, entry.is_file,
 // filesystem, ZIP reading, archive access, archive-verification caller gates,
