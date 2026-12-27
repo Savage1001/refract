@@ -1130,6 +1130,63 @@ priv fn project_thumbnail_png_deflate_fixed_distance_code_length_projection(symb
     return 0
 }
 
+// Pure RFC 1951 fixed-Huffman code-length count data. Counts include
+// construction-only symbols; canonical code generation and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+    length: u64,
+    count: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_fixed_litlen_code_length_count_projection(
+    length: u64
+) -> ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+    if length == 7 {
+        return ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+            length: length,
+            count: 24,
+            valid: true,
+        }
+    }
+    if length == 8 {
+        return ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+            length: length,
+            count: 152,
+            valid: true,
+        }
+    }
+    if length == 9 {
+        return ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+            length: length,
+            count: 112,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+        length: 0,
+        count: 0,
+        valid: false,
+    }
+}
+
+priv fn project_thumbnail_png_deflate_fixed_distance_code_length_count_projection(
+    length: u64
+) -> ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+    if length == 5 {
+        return ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+            length: length,
+            count: 32,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+        length: 0,
+        count: 0,
+        valid: false,
+    }
+}
+
 // Pure RFC 1951 fixed-Huffman canonical code data. Construction-only symbols
 // 286-287 and distance 30-31 are included; bitstream packing, tree generation,
 // compression, and App effects are not implied.

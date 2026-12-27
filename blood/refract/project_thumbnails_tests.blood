@@ -550,6 +550,21 @@ test "ports project thumbnail PNG fixed Huffman code-length data" {
     assert project_thumbnail_png_deflate_fixed_distance_code_length_projection(32) == 0
 }
 
+test "ports project thumbnail PNG fixed Huffman code-length count data" {
+    let seven = project_thumbnail_png_deflate_fixed_litlen_code_length_count_projection(7)
+    assert seven.valid && seven.length == 7 && seven.count == 24
+    let eight = project_thumbnail_png_deflate_fixed_litlen_code_length_count_projection(8)
+    assert eight.valid && eight.length == 8 && eight.count == 152
+    let nine = project_thumbnail_png_deflate_fixed_litlen_code_length_count_projection(9)
+    assert nine.valid && nine.length == 9 && nine.count == 112
+    let invalid = project_thumbnail_png_deflate_fixed_litlen_code_length_count_projection(6)
+    assert !invalid.valid && invalid.length == 0 && invalid.count == 0
+    let distance = project_thumbnail_png_deflate_fixed_distance_code_length_count_projection(5)
+    assert distance.valid && distance.length == 5 && distance.count == 32
+    let distance_invalid = project_thumbnail_png_deflate_fixed_distance_code_length_count_projection(4)
+    assert !distance_invalid.valid && distance_invalid.length == 0 && distance_invalid.count == 0
+}
+
 test "ports project thumbnail PNG fixed Huffman canonical code data" {
     let first = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(0)
     assert first.valid && first.length == 8 && first.code == 0x30
