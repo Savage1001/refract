@@ -1237,3 +1237,33 @@ test "ports version alignment-skip data projection" {
     let overflow = version_alignment_skip_projection(std.u64.MAX, 2)
     assert overflow.product == std.u64.MAX && overflow.skipped_alignment && !overflow.alignment_continuation
 }
+
+test "ports version alignment-side data projection" {
+    let neither = version_alignment_side_projection(false, false, true, true, true, true)
+    assert !neither.previous_present && !neither.current_present
+    assert !neither.previous_side_returned && !neither.current_side_returned
+    assert !neither.previous_changed_indices_mapped && !neither.previous_lines_mapped
+    assert !neither.current_changed_indices_mapped && !neither.current_lines_mapped
+    let previous_only = version_alignment_side_projection(true, false, true, true, true, true)
+    assert previous_only.previous_present && !previous_only.current_present
+    assert previous_only.previous_side_returned && !previous_only.current_side_returned
+    assert previous_only.previous_changed_indices_mapped && previous_only.previous_lines_mapped
+    assert !previous_only.current_changed_indices_mapped && !previous_only.current_lines_mapped
+    let current_only = version_alignment_side_projection(false, true, true, true, true, true)
+    assert !current_only.previous_present && current_only.current_present
+    assert !current_only.previous_side_returned && current_only.current_side_returned
+    assert !current_only.previous_changed_indices_mapped && !current_only.previous_lines_mapped
+    assert current_only.current_changed_indices_mapped && current_only.current_lines_mapped
+    let both = version_alignment_side_projection(true, true, true, true, true, true)
+    assert both.previous_side_returned && both.current_side_returned
+    assert both.previous_changed_indices_mapped && both.previous_lines_mapped
+    assert both.current_changed_indices_mapped && both.current_lines_mapped
+    let previous_incomplete = version_alignment_side_projection(true, true, false, true, true, true)
+    assert !previous_incomplete.previous_side_returned && previous_incomplete.current_side_returned
+    assert !previous_incomplete.previous_changed_indices_mapped && !previous_incomplete.previous_lines_mapped
+    assert previous_incomplete.current_changed_indices_mapped && previous_incomplete.current_lines_mapped
+    let current_incomplete = version_alignment_side_projection(true, true, true, true, true, false)
+    assert current_incomplete.previous_side_returned && !current_incomplete.current_side_returned
+    assert current_incomplete.previous_changed_indices_mapped && current_incomplete.previous_lines_mapped
+    assert !current_incomplete.current_changed_indices_mapped && !current_incomplete.current_lines_mapped
+}

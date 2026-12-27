@@ -2297,3 +2297,51 @@ priv fn version_alignment_skip_projection(
         alignment_continuation: alignment_continuation,
     }
 }
+
+// Pure data projection of native/src/versions.rs align_lines ComparisonSide
+// mapping. Caller-supplied previous/now presence/line/changed outcomes keep
+// the side closure, Option.map, changed_indices/lines construction,
+// skipped-alignment, dynamic programming, version_line_list_projection,
+// comparison tasks, filesystem, GPUI, and App effects out.
+// previous_side_returned/current_side_returned represent previous.map/now.map
+// as data only; *_changed_indices_mapped/*_lines_mapped represent side
+// construction as data only. No ComparisonSide struct construction,
+// filesystem, comparison task, GPUI, dynamic-programming, or App effect is
+// performed.
+@derive(Copy, std.Eq)
+priv struct VersionAlignmentSideProjection {
+    previous_present: bool,
+    current_present: bool,
+    previous_side_returned: bool,
+    current_side_returned: bool,
+    previous_changed_indices_mapped: bool,
+    previous_lines_mapped: bool,
+    current_changed_indices_mapped: bool,
+    current_lines_mapped: bool,
+}
+
+priv fn version_alignment_side_projection(
+    previous_present: bool,
+    current_present: bool,
+    previous_lines_ok: bool,
+    previous_changed_ok: bool,
+    current_lines_ok: bool,
+    current_changed_ok: bool
+) -> VersionAlignmentSideProjection {
+    let previous_side_returned = previous_present && previous_lines_ok && previous_changed_ok
+    let current_side_returned = current_present && current_lines_ok && current_changed_ok
+    let previous_changed_indices_mapped = previous_side_returned
+    let previous_lines_mapped = previous_side_returned
+    let current_changed_indices_mapped = current_side_returned
+    let current_lines_mapped = current_side_returned
+    return VersionAlignmentSideProjection {
+        previous_present: previous_present,
+        current_present: current_present,
+        previous_side_returned: previous_side_returned,
+        current_side_returned: current_side_returned,
+        previous_changed_indices_mapped: previous_changed_indices_mapped,
+        previous_lines_mapped: previous_lines_mapped,
+        current_changed_indices_mapped: current_changed_indices_mapped,
+        current_lines_mapped: current_lines_mapped,
+    }
+}
