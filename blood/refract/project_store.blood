@@ -80,3 +80,64 @@ priv fn list_projects(projects_dir: str) -> Vec<Project> needs { std.sys.Fs } {
     projects.sort_by({ (left: Project, right: Project) -> std.Ordering => compare_projects(left, right) })
     projects
 }
+
+// Pure data projection of native/src/project_store.rs read_local_file
+// bounded-read size-limit rejection error gate. Caller-supplied open/metadata/
+// read/length outcomes and limit keep open_local_file, canonicalization,
+// symlink_metadata/metadata, File::open, file.metadata, take/read_to_end,
+// filesystem, JSON decoding, and App effects out. Existing project_store
+// filesystem readers and thumbnail-specific size-skip/preview projections remain
+// separate. bytes_returned represents Ok(bytes) as data only; too_large_error
+// represents Err(too_large()) as data only; error_propagated represents open,
+// metadata, and read failures plus size-limit rejection as data only; no
+// filesystem or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct LocalFileBoundedReadProjection {
+    open_succeeded: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_within_limit: bool,
+    read_attempted: bool,
+    read_succeeded: bool,
+    read_within_limit: bool,
+    bytes_returned: bool,
+    too_large_error: bool,
+    error_propagated: bool,
+}
+
+priv fn local_file_bounded_read_error_gate_projection(
+    open_ok: bool,
+    metadata_ok: bool,
+    metadata_len: u64,
+    read_ok: bool,
+    read_len: u64,
+    limit: u64
+) -> LocalFileBoundedReadProjection {
+    let open_succeeded = open_ok
+    let metadata_attempted = open_succeeded
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let metadata_within_limit = metadata_succeeded && metadata_len <= limit
+    let read_attempted = metadata_within_limit
+    let read_succeeded = read_attempted && read_ok
+    let read_within_limit = read_succeeded && read_len <= limit
+    let bytes_returned = read_within_limit
+    let open_failed = !open_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let read_failed = read_attempted && !read_ok
+    let metadata_too_large = metadata_succeeded && metadata_len > limit
+    let read_too_large = read_succeeded && read_len > limit
+    let too_large_error = metadata_too_large || read_too_large
+    let error_propagated = open_failed || metadata_failed || read_failed || too_large_error
+    return LocalFileBoundedReadProjection {
+        open_succeeded: open_succeeded,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_within_limit: metadata_within_limit,
+        read_attempted: read_attempted,
+        read_succeeded: read_succeeded,
+        read_within_limit: read_within_limit,
+        bytes_returned: bytes_returned,
+        too_large_error: too_large_error,
+        error_propagated: error_propagated,
+    }
+}

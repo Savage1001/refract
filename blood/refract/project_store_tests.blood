@@ -94,3 +94,32 @@ test "uses default and validated root document paths" {
     let invalid = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","rootFile":"../evil.tex"}"#)?
     assert project_root_path(invalid).is_none()
 }
+
+test "ports local-file bounded-read size-limit rejection error gate data" {
+    let all_succeeded = local_file_bounded_read_error_gate_projection(true, true, 10, true, 10, 10)
+    assert all_succeeded.open_succeeded && all_succeeded.metadata_attempted && all_succeeded.metadata_succeeded
+    assert all_succeeded.metadata_within_limit && all_succeeded.read_attempted && all_succeeded.read_succeeded
+    assert all_succeeded.read_within_limit && all_succeeded.bytes_returned
+    assert !all_succeeded.too_large_error && !all_succeeded.error_propagated
+    let open_failed = local_file_bounded_read_error_gate_projection(false, true, 0, true, 0, 10)
+    assert !open_failed.open_succeeded && !open_failed.metadata_attempted && !open_failed.metadata_succeeded
+    assert !open_failed.read_attempted && !open_failed.bytes_returned
+    assert !open_failed.too_large_error && open_failed.error_propagated
+    let metadata_failed = local_file_bounded_read_error_gate_projection(true, false, 0, true, 0, 10)
+    assert metadata_failed.open_succeeded && metadata_failed.metadata_attempted && !metadata_failed.metadata_succeeded
+    assert !metadata_failed.metadata_within_limit && !metadata_failed.read_attempted && !metadata_failed.bytes_returned
+    assert !metadata_failed.too_large_error && metadata_failed.error_propagated
+    let metadata_too_large = local_file_bounded_read_error_gate_projection(true, true, 11, true, 0, 10)
+    assert metadata_too_large.metadata_succeeded && !metadata_too_large.metadata_within_limit
+    assert !metadata_too_large.read_attempted && !metadata_too_large.bytes_returned
+    assert metadata_too_large.too_large_error && metadata_too_large.error_propagated
+    let read_failed = local_file_bounded_read_error_gate_projection(true, true, 10, false, 0, 10)
+    assert read_failed.read_attempted && !read_failed.read_succeeded && !read_failed.read_within_limit
+    assert !read_failed.bytes_returned && !read_failed.too_large_error && read_failed.error_propagated
+    let read_too_large = local_file_bounded_read_error_gate_projection(true, true, 10, true, 11, 10)
+    assert read_too_large.read_succeeded && !read_too_large.read_within_limit && !read_too_large.bytes_returned
+    assert read_too_large.too_large_error && read_too_large.error_propagated
+    let zero_limit = local_file_bounded_read_error_gate_projection(true, true, 0, true, 0, 0)
+    assert zero_limit.read_within_limit && zero_limit.bytes_returned
+    assert !zero_limit.too_large_error && !zero_limit.error_propagated
+}
