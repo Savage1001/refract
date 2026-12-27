@@ -1,0 +1,21 @@
+namespace refract
+
+// Pure data projections of native/src/window_chrome.rs fullscreen gates.
+// Caller-supplied fullscreen state keeps GPUI, native-window, painting, and App effects out.
+priv const WINDOW_CHROME_CONTROLS_WIDTH: f32 = 137.0
+
+@derive(Copy, std.Eq)
+priv struct WindowChromeFullscreenProjection {
+    controls_width: f32,
+    overlay_present: bool,
+}
+
+priv fn window_chrome_fullscreen_projection(
+    fullscreen: bool
+) -> WindowChromeFullscreenProjection {
+    let controls_width: f32 = if fullscreen { 0.0 } else { WINDOW_CHROME_CONTROLS_WIDTH }
+    return WindowChromeFullscreenProjection {
+        controls_width: controls_width,
+        overlay_present: !fullscreen,
+    }
+}

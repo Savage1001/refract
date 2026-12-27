@@ -1,0 +1,8 @@
+namespace refract
+
+test "window chrome fullscreen gates match native" {
+    let normal = window_chrome_fullscreen_projection(false)
+    assert normal.controls_width == 137.0 && normal.overlay_present
+    let fullscreen = window_chrome_fullscreen_projection(true)
+    assert fullscreen.controls_width == 0.0 && !fullscreen.overlay_present
+}
