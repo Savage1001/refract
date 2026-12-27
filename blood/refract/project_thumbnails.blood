@@ -1152,6 +1152,39 @@ priv fn project_thumbnail_atomic_parent_decision_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs write_file_atomically staging/persist paths.
+// Builds on the existing parent-selection projection. Target role 0 is absent and role 1 is
+// present; other roles are invalid. The selected parent gates staging, while a present target
+// gates persist. Caller-supplied role gates keep directory creation, tempfile creation,
+// writing, syncing, persisting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailAtomicStagingPersistPathProjection {
+    staging_parent_gate: bool,
+    persist_target_gate: bool,
+    default_parent: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_atomic_staging_persist_path_projection(
+    parent_role: u64,
+    target_role: u64
+) -> ProjectThumbnailAtomicStagingPersistPathProjection {
+    let parent = project_thumbnail_atomic_parent_decision_projection(parent_role)
+    let target_absent = target_role == 0
+    let target_present = target_role == 1
+    let target_valid = target_absent || target_present
+    let valid = parent.valid && target_valid
+    let staging_parent_gate = valid && (parent.parent_gate || parent.use_default)
+    let persist_target_gate = valid && target_present
+    let default_parent = valid && parent.use_default
+    return ProjectThumbnailAtomicStagingPersistPathProjection {
+        staging_parent_gate: staging_parent_gate,
+        persist_target_gate: persist_target_gate,
+        default_parent: default_parent,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs atomic-write early-step errors.
 // Role 0 is success; roles 1-4 are create-dir, stage, write, and flush errors;
 // other roles are invalid. Caller-supplied role gates keep directory creation,

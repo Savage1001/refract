@@ -638,6 +638,30 @@ test "ports project thumbnail atomic write parent selection decision data" {
     assert !other_invalid.parent_gate && !other_invalid.use_default && !other_invalid.valid
 }
 
+test "ports project thumbnail atomic write staging persist path data" {
+    let nested = project_thumbnail_atomic_staging_persist_path_projection(1, 1)
+    assert nested.valid && nested.staging_parent_gate && nested.persist_target_gate
+        && !nested.default_parent
+    let absent = project_thumbnail_atomic_staging_persist_path_projection(0, 1)
+    assert absent.valid && absent.staging_parent_gate && absent.persist_target_gate
+        && absent.default_parent
+    let empty = project_thumbnail_atomic_staging_persist_path_projection(2, 1)
+    assert empty.valid && empty.staging_parent_gate && empty.persist_target_gate
+        && empty.default_parent
+    let no_target = project_thumbnail_atomic_staging_persist_path_projection(1, 0)
+    assert no_target.valid && no_target.staging_parent_gate && !no_target.persist_target_gate
+        && !no_target.default_parent
+    let invalid_parent = project_thumbnail_atomic_staging_persist_path_projection(3, 1)
+    assert !invalid_parent.valid && !invalid_parent.staging_parent_gate
+        && !invalid_parent.persist_target_gate && !invalid_parent.default_parent
+    let invalid_target = project_thumbnail_atomic_staging_persist_path_projection(1, 2)
+    assert !invalid_target.valid && !invalid_target.staging_parent_gate
+        && !invalid_target.persist_target_gate && !invalid_target.default_parent
+    let other_invalid = project_thumbnail_atomic_staging_persist_path_projection(99, 99)
+    assert !other_invalid.valid && !other_invalid.staging_parent_gate
+        && !other_invalid.persist_target_gate && !other_invalid.default_parent
+}
+
 test "ports project thumbnail atomic write early step error data" {
     let succeeded = project_thumbnail_atomic_early_step_projection(0)
     assert succeeded.valid && !succeeded.error_propagated && !succeeded.later_steps_blocked
