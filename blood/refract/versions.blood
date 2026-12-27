@@ -1481,6 +1481,53 @@ priv fn version_snapshot_hash_memo_insert_result_projection(
     )
 }
 
+// Pure data projection of native/src/versions.rs snapshot_fingerprint
+// memo-miss final result. Caller-supplied size/fingerprint/hex/insertion
+// outcomes are data only and keep file reading, hashing, hex encoding, memo
+// insertion, filesystem, and App effects out. hash_succeeded represents the
+// caller-supplied copy/hash outcome for the preceding ? gate;
+// result_returned/result_size/result_hex represent native
+// Ok((size, sha256_hex(...))) as data only once hash_succeeded.
+// insertion_supplied is caller-supplied memo insertion data and does not gate
+// the final result. Existing plain-hashing fallback result, hash-memo hit
+// result, memo-miss hash error gate, memo insertion result, copy_and_hash
+// wrapper, and generic hex_digest projections remain separate; no file
+// reading, hashing, hex encoding, memo insertion, filesystem, or App effect is
+// performed.
+@derive(std.Eq)
+priv struct VersionSnapshotMemoMissFinalResultProjection {
+    hash_succeeded: bool,
+    insertion_supplied: bool,
+    size: u64,
+    fingerprint: [u8; 32],
+    hex: str,
+    result_returned: bool,
+    result_size: u64,
+    result_hex: str,
+}
+
+priv fn version_snapshot_memo_miss_final_result_projection(
+    hash_ok: bool,
+    insertion_supplied: bool,
+    size: u64,
+    fingerprint: [u8; 32],
+    hex: str
+) -> VersionSnapshotMemoMissFinalResultProjection {
+    let result_returned = hash_ok
+    let result_size = if result_returned { size } else { 0 }
+    let result_hex = if result_returned { hex.clone() } else { "" }
+    return VersionSnapshotMemoMissFinalResultProjection {
+        hash_succeeded: hash_ok,
+        insertion_supplied: insertion_supplied,
+        size: size,
+        fingerprint: fingerprint,
+        hex: hex.clone(),
+        result_returned: result_returned,
+        result_size: result_size,
+        result_hex: result_hex,
+    }
+}
+
 // Pure data projection of native/src/versions.rs snapshot_project_inner
 // manifest size-limit gate. Caller-supplied record-size state keeps manifest
 // serialization/writing, filesystem, and App effects out. True represents

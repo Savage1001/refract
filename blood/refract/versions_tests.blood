@@ -816,6 +816,50 @@ test "ports version snapshot hash-memo insertion result data" {
     assert projected_larger.1.recorded_at == later
 }
 
+test "ports version snapshot_fingerprint memo-miss final result data projection" {
+    let ready = version_snapshot_memo_miss_final_result_projection(
+        true,
+        true,
+        7,
+        b"0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    )
+    assert ready.hash_succeeded && ready.insertion_supplied && ready.result_returned
+    assert ready.result_size == 7
+    assert ready.result_hex == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert ready.hex == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert ready.fingerprint == b"0123456789abcdef0123456789abcdef"
+    let success_without_insertion = version_snapshot_memo_miss_final_result_projection(
+        true,
+        false,
+        7,
+        b"0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    )
+    assert success_without_insertion.hash_succeeded && !success_without_insertion.insertion_supplied
+    assert success_without_insertion.result_returned && success_without_insertion.result_size == 7
+    assert success_without_insertion.result_hex == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let hash_error = version_snapshot_memo_miss_final_result_projection(
+        false,
+        true,
+        7,
+        b"0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    )
+    assert !hash_error.hash_succeeded && hash_error.insertion_supplied && !hash_error.result_returned
+    assert hash_error.result_size == 0 && hash_error.result_hex == ""
+    let hash_error_without_insertion = version_snapshot_memo_miss_final_result_projection(
+        false,
+        false,
+        7,
+        b"0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    )
+    assert !hash_error_without_insertion.hash_succeeded && !hash_error_without_insertion.insertion_supplied
+    assert !hash_error_without_insertion.result_returned && hash_error_without_insertion.result_size == 0
+    assert hash_error_without_insertion.result_hex == ""
+}
+
 test "ports version snapshot manifest size-limit gate data" {
     assert version_snapshot_manifest_size_limit_gate_projection(0)
     assert version_snapshot_manifest_size_limit_gate_projection(4_194_303)
