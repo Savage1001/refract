@@ -547,3 +547,47 @@ priv fn project_directory_validation_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs read_project_entries
+// per-entry child-read error gate. Caller-supplied directory/child-read outcomes
+// keep path.name, read_project_entries, visit_project_directory, entry pushing,
+// thumbnail_stamp, sorting, filesystem, path evaluation, and App effects out.
+// Existing version snapshot tree-read and thumbnail-stamp projections remain
+// separate. child_read_attempted represents directory.then; child_read_succeeded
+// and children_present represent Ok(Some(children)) as data only; children_none
+// and child_read_skipped represent Ok(None) for a non-directory as data only;
+// error_propagated represents the native transpose()? failure as data only.
+// No child read, visitation, thumbnail, path, filesystem, sorting, or App effect
+// is performed; later entry and tree stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeChildReadProjection {
+    directory: bool,
+    child_read_attempted: bool,
+    child_read_succeeded: bool,
+    children_present: bool,
+    children_none: bool,
+    child_read_skipped: bool,
+    error_propagated: bool,
+}
+
+priv fn project_tree_child_read_error_gate_projection(
+    directory: bool,
+    child_read_ok: bool
+) -> ProjectTreeChildReadProjection {
+    let child_read_attempted = directory
+    let child_read_succeeded = child_read_attempted && child_read_ok
+    let children_present = child_read_succeeded
+    let children_none = !directory
+    let child_read_skipped = !directory
+    let child_read_failed = child_read_attempted && !child_read_ok
+    let error_propagated = child_read_failed
+    return ProjectTreeChildReadProjection {
+        directory: directory,
+        child_read_attempted: child_read_attempted,
+        child_read_succeeded: child_read_succeeded,
+        children_present: children_present,
+        children_none: children_none,
+        child_read_skipped: child_read_skipped,
+        error_propagated: error_propagated,
+    }
+}

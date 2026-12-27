@@ -339,3 +339,22 @@ test "ports project-directory validation error gate data" {
     assert not_directory.invalid_folder_error && !not_directory.project_dir_returned && not_directory.error_propagated
     assert !not_directory.invalid_id_error
 }
+
+test "ports project-tree child-read error gate data" {
+    let directory_success = project_tree_child_read_error_gate_projection(true, true)
+    assert directory_success.directory && directory_success.child_read_attempted && directory_success.child_read_succeeded
+    assert directory_success.children_present && !directory_success.children_none && !directory_success.child_read_skipped
+    assert !directory_success.error_propagated
+    let directory_failure = project_tree_child_read_error_gate_projection(true, false)
+    assert directory_failure.directory && directory_failure.child_read_attempted && !directory_failure.child_read_succeeded
+    assert !directory_failure.children_present && !directory_failure.children_none && !directory_failure.child_read_skipped
+    assert directory_failure.error_propagated
+    let file_success = project_tree_child_read_error_gate_projection(false, true)
+    assert !file_success.directory && !file_success.child_read_attempted && !file_success.child_read_succeeded
+    assert !file_success.children_present && file_success.children_none && file_success.child_read_skipped
+    assert !file_success.error_propagated
+    let file_ignored_failure = project_tree_child_read_error_gate_projection(false, false)
+    assert !file_ignored_failure.directory && !file_ignored_failure.child_read_attempted && !file_ignored_failure.child_read_succeeded
+    assert !file_ignored_failure.children_present && file_ignored_failure.children_none && file_ignored_failure.child_read_skipped
+    assert !file_ignored_failure.error_propagated
+}
