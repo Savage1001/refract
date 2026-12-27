@@ -3417,6 +3417,77 @@ priv fn version_restore_comment_update_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file comment-update error detail and
+// orphan-journal-finish error gate. Caller-supplied update-error/orphaned-result/journal-presence/
+// journal-finish outcomes are data only and keep orphan_live_comment_file, journal.finish, error formatting,
+// filesystem, and App effects out. error_attempted represents if let Err(error) = update as data only;
+// orphaned_attempted represents the orphan call inside that branch as data only; orphan_succeeded/orphan_failed
+// represent the match &orphaned Ok/Err branches as data only; detail_unavailable/detail_recovery represent
+// the two detail strings as data only without formatting; finish_attempted represents the combined
+// orphaned.is_ok() && let Some(mut journal) condition as data only; finish_succeeded/finish_failed represent
+// journal.finish Ok/Err as data only; error_propagated represents journal.finish? as data only;
+// formatted_error_returned represents the direct return Err(io::Error::other(format!)) as data only;
+// error_returned combines both returned-error outcomes. Existing comment-update recheck/persist gate, generic
+// orphan_live_comment_file/write_lane/RestoreJournal projections, and snapshot-restore backup gate remain
+// separate; no filesystem, orphan file, journal finish, error formatting, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreCommentUpdateErrorProjection {
+    update_error: bool,
+    orphaned_ok: bool,
+    journal_present: bool,
+    journal_finish_ok: bool,
+    error_attempted: bool,
+    orphaned_attempted: bool,
+    orphan_succeeded: bool,
+    orphan_failed: bool,
+    detail_unavailable: bool,
+    detail_recovery: bool,
+    finish_attempted: bool,
+    finish_succeeded: bool,
+    finish_failed: bool,
+    error_propagated: bool,
+    formatted_error_returned: bool,
+    error_returned: bool,
+}
+
+priv fn version_restore_comment_update_error_projection(
+    update_error: bool,
+    orphaned_ok: bool,
+    journal_present: bool,
+    journal_finish_ok: bool
+) -> VersionRestoreCommentUpdateErrorProjection {
+    let error_attempted = update_error
+    let orphaned_attempted = error_attempted
+    let orphan_succeeded = orphaned_attempted && orphaned_ok
+    let orphan_failed = orphaned_attempted && !orphaned_ok
+    let detail_unavailable = orphan_succeeded
+    let detail_recovery = orphan_failed
+    let finish_attempted = orphan_succeeded && journal_present
+    let finish_succeeded = finish_attempted && journal_finish_ok
+    let finish_failed = finish_attempted && !journal_finish_ok
+    let error_propagated = finish_failed
+    let formatted_error_returned = error_attempted && !finish_failed
+    let error_returned = error_propagated || formatted_error_returned
+    return VersionRestoreCommentUpdateErrorProjection {
+        update_error: update_error,
+        orphaned_ok: orphaned_ok,
+        journal_present: journal_present,
+        journal_finish_ok: journal_finish_ok,
+        error_attempted: error_attempted,
+        orphaned_attempted: orphaned_attempted,
+        orphan_succeeded: orphan_succeeded,
+        orphan_failed: orphan_failed,
+        detail_unavailable: detail_unavailable,
+        detail_recovery: detail_recovery,
+        finish_attempted: finish_attempted,
+        finish_succeeded: finish_succeeded,
+        finish_failed: finish_failed,
+        error_propagated: error_propagated,
+        formatted_error_returned: formatted_error_returned,
+        error_returned: error_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs restore_version_file snapshot-restore backup error gate.
 // Caller-supplied snapshot-restore outcome is data only and keeps snapshot_restore_backup,
 // snapshot_project_inner, filesystem, snapshot creation, error formatting, journal.finish, and App

@@ -1802,6 +1802,39 @@ test "ports version restore-file comment-update recheck/persist data projection"
     assert persist_failed.error_returned && !persist_failed.later_continue
 }
 
+test "ports version restore-file comment-update error detail and orphan-journal-finish data projection" {
+    let no_update = version_restore_comment_update_error_projection(false, false, false, false)
+    assert !no_update.error_attempted && !no_update.orphaned_attempted
+    assert !no_update.orphan_succeeded && !no_update.orphan_failed
+    assert !no_update.detail_unavailable && !no_update.detail_recovery
+    assert !no_update.finish_attempted && !no_update.finish_succeeded && !no_update.finish_failed
+    assert !no_update.error_propagated && !no_update.formatted_error_returned && !no_update.error_returned
+    let orphan_ready = version_restore_comment_update_error_projection(true, true, true, true)
+    assert orphan_ready.error_attempted && orphan_ready.orphaned_attempted
+    assert orphan_ready.orphan_succeeded && !orphan_ready.orphan_failed
+    assert orphan_ready.detail_unavailable && !orphan_ready.detail_recovery
+    assert orphan_ready.finish_attempted && orphan_ready.finish_succeeded && !orphan_ready.finish_failed
+    assert !orphan_ready.error_propagated && orphan_ready.formatted_error_returned && orphan_ready.error_returned
+    let orphan_failed = version_restore_comment_update_error_projection(true, false, true, true)
+    assert orphan_failed.error_attempted && orphan_failed.orphaned_attempted
+    assert !orphan_failed.orphan_succeeded && orphan_failed.orphan_failed
+    assert !orphan_failed.detail_unavailable && orphan_failed.detail_recovery
+    assert !orphan_failed.finish_attempted && !orphan_failed.finish_succeeded && !orphan_failed.finish_failed
+    assert !orphan_failed.error_propagated && orphan_failed.formatted_error_returned && orphan_failed.error_returned
+    let finish_failed = version_restore_comment_update_error_projection(true, true, true, false)
+    assert finish_failed.error_attempted && finish_failed.orphaned_attempted
+    assert finish_failed.orphan_succeeded && !finish_failed.orphan_failed
+    assert finish_failed.detail_unavailable && !finish_failed.detail_recovery
+    assert finish_failed.finish_attempted && !finish_failed.finish_succeeded && finish_failed.finish_failed
+    assert finish_failed.error_propagated && !finish_failed.formatted_error_returned && finish_failed.error_returned
+    let no_journal = version_restore_comment_update_error_projection(true, true, false, false)
+    assert no_journal.error_attempted && no_journal.orphaned_attempted
+    assert no_journal.orphan_succeeded && !no_journal.orphan_failed
+    assert no_journal.detail_unavailable && !no_journal.detail_recovery
+    assert !no_journal.finish_attempted && !no_journal.finish_succeeded && !no_journal.finish_failed
+    assert !no_journal.error_propagated && no_journal.formatted_error_returned && no_journal.error_returned
+}
+
 test "ports version restore-file snapshot-restore backup error data projection" {
     let ready = version_restore_snapshot_backup_projection(true)
     assert ready.snapshot_restored && !ready.snapshot_restore_error
