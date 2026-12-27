@@ -225,6 +225,52 @@ priv fn comments_search_matches(comment: Comment, folded_query: str) -> bool {
     build_log_lowercase(text).contains(folded_query)
 }
 
+// Pure data projection of native/src/comments.rs read_comments initial error gate.
+// Caller-supplied project-directory/read-file outcomes keep project_directory,
+// read_comments_file, folder.join, serde_json::from_slice, filesystem, path
+// evaluation, comments-file reading, JSON decoding, comments codec/planning, and
+// App effects out. Existing project-directory validation, project_store
+// read_comments_file gates, comments_read_value_projection, and comments
+// codec/planning projections remain separate. directory_*/read_* represent the
+// native project_directory(...)? and read_comments_file(...)? outcomes as data
+// only; read_attempted preserves directory-error short-circuiting, and
+// error_propagated represents either initial ? failure as data only. A successful
+// initial gate does not imply JSON decoding or a comments value. No filesystem,
+// path, project-directory, comments-file reading, JSON decoding, or App effect is
+// performed.
+@derive(Copy, std.Eq)
+priv struct CommentsReadInitialErrorProjection {
+    directory_attempted: bool,
+    directory_succeeded: bool,
+    directory_failed: bool,
+    read_attempted: bool,
+    read_succeeded: bool,
+    read_failed: bool,
+    error_propagated: bool,
+}
+
+priv fn comments_read_initial_error_gate_projection(
+    directory_ok: bool,
+    read_ok: bool
+) -> CommentsReadInitialErrorProjection {
+    let directory_attempted = true
+    let directory_succeeded = directory_ok
+    let directory_failed = !directory_ok
+    let read_attempted = directory_succeeded
+    let read_succeeded = read_attempted && read_ok
+    let read_failed = read_attempted && !read_ok
+    let error_propagated = directory_failed || read_failed
+    return CommentsReadInitialErrorProjection {
+        directory_attempted: directory_attempted,
+        directory_succeeded: directory_succeeded,
+        directory_failed: directory_failed,
+        read_attempted: read_attempted,
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        error_propagated: error_propagated,
+    }
+}
+
 // Pure data projection of native/src/comments.rs read_comments success value.
 // Caller-supplied decoded-comments/present outcomes keep project_directory,
 // read_comments_file, serde_json::from_slice, filesystem, path evaluation,

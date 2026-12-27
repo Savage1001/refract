@@ -161,3 +161,22 @@ test "ports read_comments success value data" {
     let none = comments_read_value_projection(decoded, false)
     assert none.len() == 0
 }
+
+test "ports read_comments initial error gate data" {
+    let both_succeeded = comments_read_initial_error_gate_projection(true, true)
+    assert both_succeeded.directory_attempted && both_succeeded.directory_succeeded && !both_succeeded.directory_failed
+    assert both_succeeded.read_attempted && both_succeeded.read_succeeded && !both_succeeded.read_failed
+    assert !both_succeeded.error_propagated
+    let read_failure = comments_read_initial_error_gate_projection(true, false)
+    assert read_failure.directory_attempted && read_failure.directory_succeeded && !read_failure.directory_failed
+    assert read_failure.read_attempted && !read_failure.read_succeeded && read_failure.read_failed
+    assert read_failure.error_propagated
+    let directory_failure = comments_read_initial_error_gate_projection(false, true)
+    assert directory_failure.directory_attempted && !directory_failure.directory_succeeded && directory_failure.directory_failed
+    assert !directory_failure.read_attempted && !directory_failure.read_succeeded && !directory_failure.read_failed
+    assert directory_failure.error_propagated
+    let directory_failure_read_failure = comments_read_initial_error_gate_projection(false, false)
+    assert directory_failure_read_failure.directory_attempted && !directory_failure_read_failure.directory_succeeded && directory_failure_read_failure.directory_failed
+    assert !directory_failure_read_failure.read_attempted && !directory_failure_read_failure.read_succeeded && !directory_failure_read_failure.read_failed
+    assert directory_failure_read_failure.error_propagated
+}
