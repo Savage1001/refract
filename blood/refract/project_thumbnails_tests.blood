@@ -389,3 +389,87 @@ test "split thumbnail save preserves unchanged PNGs and removes stale valid IDs"
         assert (std.sys.Fs.exists(invalid_path)?? false)
     }
 }
+
+priv fn project_thumbnail_test_legacy_record(id: str, png: str) -> ProjectThumbnailLegacyRecordDisk {
+    return ProjectThumbnailLegacyRecordDisk {
+        id: id.clone(),
+        digest: project_thumbnail_bytes_to_vec(std.hash.blake3("pdf")),
+        png: png.clone(),
+    }
+}
+
+test "legacy thumbnail cache decodes strict base64 and applies per-record gates" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let legacy_path = home.join("legacy.json")?
+        let decoded = project_thumbnail_legacy_png_decode("iVBORw0KGgo=")
+        assert decoded is .Some(bytes) && bytes == [137, 80, 78, 71, 13, 10, 26, 10]
+        assert project_thumbnail_legacy_png_decode("not base64").is_none()
+        assert project_thumbnail_legacy_png_decode("iVBORw0KGgo").is_none()
+        let records: Vec<ProjectThumbnailLegacyRecordDisk> = []
+        records.push(project_thumbnail_test_legacy_record("a", "iVBORw0KGgo="))
+        records.push(project_thumbnail_test_legacy_record("bad id", "iVBORw0KGgo="))
+        records.push(project_thumbnail_test_legacy_record("b", "not base64"))
+        std.sys.write_text(
+            legacy_path,
+            std.json.encode<Vec<ProjectThumbnailLegacyRecordDisk>>(records)
+        )?
+        let decode_gates = std.Map<str, bool>.new()
+        decode_gates.insert("a", true)
+        decode_gates.insert("bad id", true)
+        decode_gates.insert("b", true)
+        let loaded = project_thumbnail_load_legacy_cache(legacy_path, decode_gates)
+        assert loaded.len() == 1 && loaded.contains_str("a")
+        let found = loaded.lookup_str("a")
+        assert found is .Some(entry) && entry.png == [137, 80, 78, 71, 13, 10, 26, 10]
+            && entry.record.mtime_secs == 0 && entry.record.mtime_nanos == 0
+            && entry.record.byte_len == 0
+        let filtered_gates = std.Map<str, bool>.new()
+        filtered_gates.insert("a", false)
+        let filtered = project_thumbnail_load_legacy_cache(legacy_path, filtered_gates)
+        assert filtered.len() == 0
+        std.sys.write_text(legacy_path, "{")?
+        let malformed = project_thumbnail_load_legacy_cache(legacy_path, decode_gates)
+        assert malformed.len() == 0
+        std.sys.write_text(
+            legacy_path,
+            std.text.repeat("x", PROJECT_THUMBNAIL_CACHE_BYTES + 1)
+        )?
+        let bounded = project_thumbnail_load_legacy_cache(legacy_path, decode_gates)
+        assert bounded.len() == 0
+    }
+}
+
+test "split thumbnail cache wins over legacy fallback and tracks migration presence" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let cache_dir = home.join("cache")?
+        let legacy_path = home.join("legacy.json")?
+        let decode_gates = std.Map<str, bool>.new()
+        decode_gates.insert("a", true)
+        let records: Vec<ProjectThumbnailLegacyRecordDisk> = []
+        records.push(project_thumbnail_test_legacy_record("a", "iVBORw0KGgo="))
+        std.sys.write_text(
+            legacy_path,
+            std.json.encode<Vec<ProjectThumbnailLegacyRecordDisk>>(records)
+        )?
+        let fallback = project_thumbnail_load_cache_io(cache_dir, legacy_path, decode_gates)
+        assert fallback.legacy_fallback && fallback.migrated_from_legacy
+            && !fallback.split_reused && fallback.entries.len() == 1
+        std.sys.Fs.remove(legacy_path)?
+        let absent = project_thumbnail_load_cache_io(cache_dir, legacy_path, decode_gates)
+        assert absent.legacy_fallback && !absent.migrated_from_legacy
+            && !absent.split_reused && absent.entries.len() == 0
+        let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        let entries = std.Map<str, ProjectThumbnailCacheEntry>.new()
+        entries.insert("a", project_thumbnail_test_entry("a", stamp, "pdf", png))
+        let previous = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+        project_thumbnail_save_split_cache(cache_dir, legacy_path, ["a"], entries, previous, false)?
+        let split = project_thumbnail_load_cache_io(cache_dir, legacy_path, decode_gates)
+        assert split.split_reused && !split.legacy_fallback && !split.migrated_from_legacy
+            && split.entries.len() == 1 && split.entries.contains_str("a")
+    }
+}

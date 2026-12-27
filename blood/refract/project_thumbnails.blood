@@ -730,3 +730,100 @@ priv fn project_thumbnail_save_split_cache(
     project_thumbnail_remove_stale_pngs(cache_dir, current)
     project_thumbnail_remove_legacy(legacy_path, index)?
 }
+
+// Legacy monolithic records inline standard-base64 PNG data. The JSON and decoded
+// PNG remain bounded by the native cache limits; image decoding stays a caller gate.
+@derive(std.Json, std.Eq)
+priv struct ProjectThumbnailLegacyRecordDisk {
+    id: str,
+    digest: Vec<u8>,
+    png: str,
+}
+
+priv fn project_thumbnail_legacy_png_decode(encoded: str) -> Option<Vec<u8>> {
+    let decoded: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec_with(
+            encoded,
+            std.enc.Base64.Standard,
+            std.enc.Base64Mode.Strict
+        )?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    return decoded
+}
+
+// Pure filesystem projection of native/src/project_thumbnails.rs load_legacy_cache.
+// Caller-supplied decode gates accept records without implying PNG rasterization,
+// image framing, GPUI images, window effects, or App effects.
+priv fn project_thumbnail_load_legacy_cache(
+    legacy_path: str,
+    decode_gates: std.Map<str, bool>
+) -> std.Map<str, ProjectThumbnailCacheEntry> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(
+        legacy_path, PROJECT_THUMBNAIL_CACHE_BYTES
+    )?? std.bytes.Bytes.new()
+    let decoded: Option<Vec<ProjectThumbnailLegacyRecordDisk>> = try {
+        .Some(std.json.decode_bytes<Vec<ProjectThumbnailLegacyRecordDisk>>(bytes.view_of())?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(records) = decoded else { return std.Map<str, ProjectThumbnailCacheEntry>.new() }
+    let entries = std.Map<str, ProjectThumbnailCacheEntry>.new()
+    let record_index: u64 = 0
+    for record in records {
+        if record_index >= PROJECT_THUMBNAIL_MAX_ENTRIES { break }
+        record_index += 1
+        if record.digest.len() != 32 { return std.Map<str, ProjectThumbnailCacheEntry>.new() }
+        if !project_thumbnail_cache_id_valid(record.id) { continue }
+        let .Some(png) = project_thumbnail_legacy_png_decode(record.png) else { continue }
+        if !project_thumbnail_decode_gate(decode_gates, record.id) { continue }
+        let actual = std.hash.blake3(png)
+        let disk = ProjectThumbnailCacheRecordDisk {
+            id: record.id.clone(),
+            digest: record.digest.clone(),
+            mtime_secs: 0,
+            mtime_nanos: 0,
+            byte_len: 0,
+            png_digest: project_thumbnail_bytes_to_vec(actual),
+        }
+        entries.insert(
+            record.id.clone(),
+            ProjectThumbnailCacheEntry { record: disk, png: png }
+        )
+    }
+    return entries
+}
+
+priv struct ProjectThumbnailLoadedCache {
+    entries: std.Map<str, ProjectThumbnailCacheEntry>,
+    split_reused: bool,
+    legacy_fallback: bool,
+    migrated_from_legacy: bool,
+}
+
+// Pure filesystem projection of native/src/project_thumbnails.rs load_cache:
+// a usable split index wins; otherwise the legacy file is migrated in memory and
+// its presence drives the subsequent save gate. No window or painting effect is implied.
+priv fn project_thumbnail_load_cache_io(
+    cache_dir: str,
+    legacy_path: str,
+    decode_gates: std.Map<str, bool>
+) -> ProjectThumbnailLoadedCache needs { std.sys.Fs } {
+    let split = project_thumbnail_load_split_cache(cache_dir, decode_gates)
+    if split is .Some(entries) {
+        return ProjectThumbnailLoadedCache {
+            entries: entries,
+            split_reused: true,
+            legacy_fallback: false,
+            migrated_from_legacy: false,
+        }
+    }
+    let legacy_present = std.sys.Fs.exists(legacy_path)?? false
+    return ProjectThumbnailLoadedCache {
+        entries: project_thumbnail_load_legacy_cache(legacy_path, decode_gates),
+        split_reused: false,
+        legacy_fallback: true,
+        migrated_from_legacy: legacy_present,
+    }
+}
