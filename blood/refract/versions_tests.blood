@@ -2686,6 +2686,21 @@ test "ports version integrity-error helper data projection" {
     assert both_unsupplied.error_constructed && both_unsupplied.error_returned
 }
 
+test "ports version project-changed error-detail data projection" {
+    let ready = version_project_changed_error_projection(true, true)
+    assert ready.kind_supplied && ready.detail_supplied && ready.interrupted_kind
+    assert ready.detail_matched && ready.error_returned
+    let kind_unsupplied = version_project_changed_error_projection(false, true)
+    assert !kind_unsupplied.kind_supplied && kind_unsupplied.detail_supplied
+    assert kind_unsupplied.interrupted_kind && kind_unsupplied.detail_matched && kind_unsupplied.error_returned
+    let detail_unsupplied = version_project_changed_error_projection(true, false)
+    assert detail_unsupplied.kind_supplied && !detail_unsupplied.detail_supplied
+    assert detail_unsupplied.interrupted_kind && detail_unsupplied.detail_matched && detail_unsupplied.error_returned
+    let both_unsupplied = version_project_changed_error_projection(false, false)
+    assert !both_unsupplied.kind_supplied && !both_unsupplied.detail_supplied
+    assert both_unsupplied.interrupted_kind && both_unsupplied.detail_matched && both_unsupplied.error_returned
+}
+
 test "ports version compare file-name ordering data projection" {
     let ready = version_compare_file_names_projection(true, true)
     assert ready.union_supplied && ready.sorted_names_supplied

@@ -5417,6 +5417,39 @@ priv fn version_integrity_error_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs project_changed error detail.
+// Caller-supplied error-kind/detail outcomes are data only and do not gate the
+// infallible native error result. They keep io::Error::new, ErrorKind::Interrupted
+// construction, filesystem, snapshot writing, generic error projections, and App
+// effects out. interrupted_kind/detail_matched/error_returned represent the native
+// Interrupted kind, fixed detail, and direct error value as data only; no error
+// construction or detail formatting is performed. Existing write_snapshot_archive
+// pass-2 project-changed rejection and generic error projections remain separate.
+@derive(Copy, std.Eq)
+priv struct VersionProjectChangedErrorProjection {
+    kind_supplied: bool,
+    detail_supplied: bool,
+    interrupted_kind: bool,
+    detail_matched: bool,
+    error_returned: bool,
+}
+
+priv fn version_project_changed_error_projection(
+    kind_supplied: bool,
+    detail_supplied: bool
+) -> VersionProjectChangedErrorProjection {
+    let interrupted_kind = true
+    let detail_matched = true
+    let error_returned = true
+    return VersionProjectChangedErrorProjection {
+        kind_supplied: kind_supplied,
+        detail_supplied: detail_supplied,
+        interrupted_kind: interrupted_kind,
+        detail_matched: detail_matched,
+        error_returned: error_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file-name
 // union/encode_utf16 ordering. Caller-supplied union/sorted-name outcomes are data
 // only and do not gate the infallible native union/sort result. They keep HashSet
