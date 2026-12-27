@@ -447,6 +447,34 @@ test "ports version retention-pass gate data" {
     assert version_retention_pass_gate_projection(true, false, false) is .Skip
 }
 
+test "ports version retention-pass outcome data projection" {
+    let journal_skip = version_retention_pass_outcome_projection(true, false, false, 5, 6)
+    assert journal_skip.journal_checked && journal_skip.outcome_returned
+    assert journal_skip.early_zero_returned && !journal_skip.entry_gate_passed
+    assert !journal_skip.referenced_read_attempted && !journal_skip.versions_read_attempted
+    assert !journal_skip.prune_attempted && !journal_skip.collect_attempted
+    assert journal_skip.pruned_versions == 0 && journal_skip.removed_orphan_archives == 0
+    let referenced_error = version_retention_pass_outcome_projection(false, false, true, 5, 6)
+    assert referenced_error.referenced_read_attempted && !referenced_error.referenced_read_succeeded && referenced_error.referenced_read_failed
+    assert !referenced_error.versions_read_attempted && referenced_error.early_zero_returned
+    assert !referenced_error.prune_attempted && !referenced_error.collect_attempted
+    assert referenced_error.pruned_versions == 0 && referenced_error.removed_orphan_archives == 0
+    let versions_error = version_retention_pass_outcome_projection(false, true, false, 5, 6)
+    assert versions_error.referenced_read_succeeded && versions_error.versions_read_attempted
+    assert !versions_error.versions_read_succeeded && versions_error.versions_read_failed
+    assert versions_error.early_zero_returned && !versions_error.entry_gate_passed
+    assert !versions_error.prune_attempted && !versions_error.collect_attempted
+    assert versions_error.pruned_versions == 0 && versions_error.removed_orphan_archives == 0
+    let retained = version_retention_pass_outcome_projection(false, true, true, 2, 3)
+    assert !retained.early_zero_returned && retained.entry_gate_passed && retained.outcome_returned
+    assert retained.prune_attempted && retained.collect_attempted
+    assert retained.pruned_versions == 2 && retained.removed_orphan_archives == 3
+    let zero_retained = version_retention_pass_outcome_projection(false, true, true, 0, 0)
+    assert !zero_retained.early_zero_returned && zero_retained.entry_gate_passed
+    assert zero_retained.prune_attempted && zero_retained.collect_attempted
+    assert zero_retained.pruned_versions == 0 && zero_retained.removed_orphan_archives == 0
+}
+
 test "ports version prune-excess single-step data projection" {
     let folder_error = version_prune_excess_step_projection(false, 0, 0, false, false)
     assert folder_error.early_zero_returned && !folder_error.indexed

@@ -737,6 +737,86 @@ priv fn version_retention_pass_gate_projection(
     .Pass
 }
 
+// Pure data projection of native/src/versions.rs retention_pass outcome.
+// Caller-supplied journal/reference-read/version-list/prune/collect outcomes are data only and keep
+// folder.join, symlink_metadata, restore_referenced_version_ids, list_project_versions,
+// prune_excess_versions, collect_orphan_archives, filesystem removal, and App effects out.
+// journal_checked represents the infallible journal gate as data only;
+// referenced_read_attempted/succeeded/failed and versions_read_attempted/succeeded/failed represent
+// the match error short-circuit gates as data only; entry_gate_passed represents continuation;
+// early_zero_returned represents default RetentionOutcome early returns as data only;
+// prune_attempted/collect_attempted and pruned_versions/removed_orphan_archives represent the final
+// caller-supplied counts and outcome as data only; outcome_returned is unconditional and infallible.
+// Existing generic retention_pass entry-gate, retention_prune_list, prune_excess_versions,
+// collect_orphan_archives, and snapshot retention-outcome projections remain separate;
+// no filesystem, metadata, pruning, collection, removal, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRetentionPassOutcomeProjection {
+    journal_present: bool,
+    referenced_read_ok: bool,
+    versions_read_ok: bool,
+    prune_count: u64,
+    collect_count: u64,
+    journal_checked: bool,
+    referenced_read_attempted: bool,
+    referenced_read_succeeded: bool,
+    referenced_read_failed: bool,
+    versions_read_attempted: bool,
+    versions_read_succeeded: bool,
+    versions_read_failed: bool,
+    entry_gate_passed: bool,
+    early_zero_returned: bool,
+    prune_attempted: bool,
+    collect_attempted: bool,
+    pruned_versions: u64,
+    removed_orphan_archives: u64,
+    outcome_returned: bool,
+}
+
+priv fn version_retention_pass_outcome_projection(
+    journal_present: bool,
+    referenced_read_ok: bool,
+    versions_read_ok: bool,
+    prune_count: u64,
+    collect_count: u64
+) -> VersionRetentionPassOutcomeProjection {
+    let journal_checked = true
+    let referenced_read_attempted = !journal_present
+    let referenced_read_succeeded = referenced_read_attempted && referenced_read_ok
+    let referenced_read_failed = referenced_read_attempted && !referenced_read_ok
+    let versions_read_attempted = referenced_read_succeeded
+    let versions_read_succeeded = versions_read_attempted && versions_read_ok
+    let versions_read_failed = versions_read_attempted && !versions_read_ok
+    let entry_gate_passed = versions_read_succeeded
+    let early_zero_returned = journal_present || referenced_read_failed || versions_read_failed
+    let prune_attempted = entry_gate_passed
+    let collect_attempted = entry_gate_passed
+    let pruned_versions = if prune_attempted { prune_count } else { 0 }
+    let removed_orphan_archives = if collect_attempted { collect_count } else { 0 }
+    let outcome_returned = true
+    return VersionRetentionPassOutcomeProjection {
+        journal_present: journal_present,
+        referenced_read_ok: referenced_read_ok,
+        versions_read_ok: versions_read_ok,
+        prune_count: prune_count,
+        collect_count: collect_count,
+        journal_checked: journal_checked,
+        referenced_read_attempted: referenced_read_attempted,
+        referenced_read_succeeded: referenced_read_succeeded,
+        referenced_read_failed: referenced_read_failed,
+        versions_read_attempted: versions_read_attempted,
+        versions_read_succeeded: versions_read_succeeded,
+        versions_read_failed: versions_read_failed,
+        entry_gate_passed: entry_gate_passed,
+        early_zero_returned: early_zero_returned,
+        prune_attempted: prune_attempted,
+        collect_attempted: collect_attempted,
+        pruned_versions: pruned_versions,
+        removed_orphan_archives: removed_orphan_archives,
+        outcome_returned: outcome_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs prune_excess_versions single step.
 // Caller-supplied version-folder/limit/index/referenced/remove outcomes are data only and keep
 // version_folder, versions.iter().enumerate, referenced.contains, remove_version_pair,
