@@ -91,6 +91,19 @@ priv fn project_thumbnail_scan_accept(
     }
 }
 
+// Pure projection of native Scan::drop and ProjectThumbnails::is_current_scan.
+// Caller-supplied presence and identity gates keep tasks, channels, windows, and App effects out.
+priv fn project_thumbnail_scan_drop_projection(scan_present: bool) -> bool {
+    return scan_present
+}
+
+priv fn project_thumbnail_is_current_scan_projection(
+    scan_present: bool,
+    same_cancel: bool
+) -> bool {
+    return scan_present && same_cancel
+}
+
 // Pure PdfStamp/ThumbnailRecord projections; metadata, hashing, PNG, and cache I/O are not implied.
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailStamp {

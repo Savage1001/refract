@@ -40,6 +40,15 @@ test "ports project thumbnail scan acceptance prefix and cap" {
     assert capped.pending.len() == 0
 }
 
+test "ports project thumbnail scan drop and current-scan identity data" {
+    assert project_thumbnail_scan_drop_projection(true)
+    assert !project_thumbnail_scan_drop_projection(false)
+    assert project_thumbnail_is_current_scan_projection(true, true)
+    assert !project_thumbnail_is_current_scan_projection(false, true)
+    assert !project_thumbnail_is_current_scan_projection(true, false)
+    assert !project_thumbnail_is_current_scan_projection(false, false)
+}
+
 test "ports project thumbnail stamp normalization and reuse" {
     let current = project_thumbnail_stamp_from_modified(false, 1_700_000_000, 123, 456)
     assert current.mtime_secs == 1_700_000_000 && current.mtime_nanos == 123 && current.byte_len == 456
