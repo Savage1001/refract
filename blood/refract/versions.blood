@@ -1061,3 +1061,31 @@ priv fn version_snapshot_manifest_persist_cleanup_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// retention-outcome selection. Caller-supplied verify-existing/retention-count
+// state keeps retention_pass, pruning/collection, filesystem, and App effects
+// out. verify_existing selects zero/default counts as data only; otherwise the
+// caller-supplied counts are returned as data only; no retention ran.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotRetentionOutcomeProjection {
+    pruned_versions: u64,
+    removed_orphan_archives: u64,
+}
+
+priv fn version_snapshot_retention_outcome_projection(
+    verify_existing: bool,
+    retention_pruned: u64,
+    retention_orphans: u64
+) -> VersionSnapshotRetentionOutcomeProjection {
+    if verify_existing {
+        return VersionSnapshotRetentionOutcomeProjection {
+            pruned_versions: 0,
+            removed_orphan_archives: 0,
+        }
+    }
+    return VersionSnapshotRetentionOutcomeProjection {
+        pruned_versions: retention_pruned,
+        removed_orphan_archives: retention_orphans,
+    }
+}

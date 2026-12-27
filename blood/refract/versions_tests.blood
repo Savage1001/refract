@@ -669,3 +669,14 @@ test "ports version snapshot manifest persist-failure cleanup gate data" {
     assert !archive_failed_ignored.manifest_persisted && !archive_failed_ignored.cleanup_attempted
     assert archive_failed_ignored.error_propagated
 }
+
+test "ports version snapshot retention-outcome selection data" {
+    let backup = version_snapshot_retention_outcome_projection(true, 7, 11)
+    assert backup.pruned_versions == 0 && backup.removed_orphan_archives == 0
+    let ordinary = version_snapshot_retention_outcome_projection(false, 2, 3)
+    assert ordinary.pruned_versions == 2 && ordinary.removed_orphan_archives == 3
+    let ordinary_zero = version_snapshot_retention_outcome_projection(false, 0, 0)
+    assert ordinary_zero.pruned_versions == 0 && ordinary_zero.removed_orphan_archives == 0
+    let backup_zero = version_snapshot_retention_outcome_projection(true, 0, 0)
+    assert backup_zero.pruned_versions == 0 && backup_zero.removed_orphan_archives == 0
+}
