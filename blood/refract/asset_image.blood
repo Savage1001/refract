@@ -307,3 +307,21 @@ priv fn asset_image_svg_parse_error_projection(
         other_error: parse_rejected,
     }
 }
+
+// Pure projection of native/src/asset_image.rs render_svg image-href resolver.
+// Caller-supplied href presence keeps font loading, SVG parsing, rasterization, GPUI
+// images, and App effects out. The resolver returns no image href for either input.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgImageHrefProjection {
+    href_present: bool,
+    href_resolved: bool,
+}
+
+priv fn asset_image_svg_image_href_projection(
+    href_present: bool
+) -> AssetImageSvgImageHrefProjection {
+    return AssetImageSvgImageHrefProjection {
+        href_present: href_present,
+        href_resolved: false,
+    }
+}

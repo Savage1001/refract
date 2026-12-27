@@ -145,3 +145,10 @@ test "asset image SVG parse error kinds match native" {
     let accepted = asset_image_svg_parse_error_projection(true)
     assert !accepted.parse_rejected && !accepted.other_error
 }
+
+test "asset image SVG image href resolver gates match native" {
+    let present = asset_image_svg_image_href_projection(true)
+    assert present.href_present && !present.href_resolved
+    let absent = asset_image_svg_image_href_projection(false)
+    assert !absent.href_present && !absent.href_resolved
+}
