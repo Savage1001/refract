@@ -867,3 +867,26 @@ test "ports version snapshot layout serialization error gate data" {
     assert !serialization_failed.serialization_succeeded && !serialization_failed.digest_update_attempted
     assert !serialization_failed.fingerprint_scan_attempted && serialization_failed.error_propagated
 }
+
+test "ports version snapshot project-input error gate data" {
+    let all_succeeded = version_snapshot_project_input_error_gate_projection(true, true, true)
+    assert all_succeeded.project_dir_succeeded && all_succeeded.versions_read_attempted
+    assert all_succeeded.versions_read_succeeded && all_succeeded.tree_read_attempted
+    assert all_succeeded.tree_read_succeeded && all_succeeded.layout_serialization_attempted
+    assert !all_succeeded.error_propagated
+    let tree_failed = version_snapshot_project_input_error_gate_projection(true, true, false)
+    assert tree_failed.project_dir_succeeded && tree_failed.versions_read_attempted
+    assert tree_failed.versions_read_succeeded && tree_failed.tree_read_attempted
+    assert !tree_failed.tree_read_succeeded && !tree_failed.layout_serialization_attempted
+    assert tree_failed.error_propagated
+    let versions_failed = version_snapshot_project_input_error_gate_projection(true, false, true)
+    assert versions_failed.project_dir_succeeded && versions_failed.versions_read_attempted
+    assert !versions_failed.versions_read_succeeded && !versions_failed.tree_read_attempted
+    assert !versions_failed.tree_read_succeeded && !versions_failed.layout_serialization_attempted
+    assert versions_failed.error_propagated
+    let project_dir_failed = version_snapshot_project_input_error_gate_projection(false, true, true)
+    assert !project_dir_failed.project_dir_succeeded && !project_dir_failed.versions_read_attempted
+    assert !project_dir_failed.versions_read_succeeded && !project_dir_failed.tree_read_attempted
+    assert !project_dir_failed.tree_read_succeeded && !project_dir_failed.layout_serialization_attempted
+    assert project_dir_failed.error_propagated
+}

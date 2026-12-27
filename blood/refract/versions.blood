@@ -1484,3 +1484,44 @@ priv fn version_snapshot_layout_serialization_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// initial project-directory/list-versions/tree-read error gate. Caller-supplied
+// outcomes keep project_directory, list_project_versions, VersionTree::from_project,
+// layout serialization, filesystem, and App effects out. Existing source-path,
+// list_project_versions filesystem, layout-serialization, and post-archive
+// tree-change gates remain separate. layout_serialization_attempted does not
+// imply layout serialization acceptance; error_propagated is data only; no
+// project-directory/list/tree/layout/filesystem/App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotProjectInputProjection {
+    project_dir_succeeded: bool,
+    versions_read_attempted: bool,
+    versions_read_succeeded: bool,
+    tree_read_attempted: bool,
+    tree_read_succeeded: bool,
+    layout_serialization_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_project_input_error_gate_projection(
+    project_dir_ok: bool,
+    versions_ok: bool,
+    tree_ok: bool
+) -> VersionSnapshotProjectInputProjection {
+    let versions_read_attempted = project_dir_ok
+    let versions_read_succeeded = versions_read_attempted && versions_ok
+    let tree_read_attempted = versions_read_succeeded
+    let tree_read_succeeded = tree_read_attempted && tree_ok
+    let layout_serialization_attempted = tree_read_succeeded
+    let error_propagated = !project_dir_ok || (versions_read_attempted && !versions_ok) || (tree_read_attempted && !tree_ok)
+    return VersionSnapshotProjectInputProjection {
+        project_dir_succeeded: project_dir_ok,
+        versions_read_attempted: versions_read_attempted,
+        versions_read_succeeded: versions_read_succeeded,
+        tree_read_attempted: tree_read_attempted,
+        tree_read_succeeded: tree_read_succeeded,
+        layout_serialization_attempted: layout_serialization_attempted,
+        error_propagated: error_propagated,
+    }
+}
