@@ -1450,3 +1450,30 @@ test "ports version read-anchor-text result data projection" {
     assert nul_decode_ignored.nul_present && !nul_decode_ignored.decode_attempted
     assert nul_decode_ignored.none_returned && !nul_decode_ignored.error_propagated
 }
+
+test "ports version orphan-comment-file wrapper data projection" {
+    let success = version_orphan_comment_file_projection(true, true, true)
+    assert success.single_file_attempted && success.single_file_owned
+    assert success.set_attempted && success.set_constructed
+    assert success.project_restore_attempted && success.result_forwarded
+    assert success.unit_returned && !success.error_returned
+    let call_error = version_orphan_comment_file_projection(true, true, false)
+    assert call_error.single_file_owned && call_error.set_constructed
+    assert call_error.project_restore_attempted && call_error.result_forwarded
+    assert !call_error.unit_returned && call_error.error_returned
+    let owned_failure = version_orphan_comment_file_projection(false, true, true)
+    assert owned_failure.single_file_attempted && !owned_failure.single_file_owned
+    assert !owned_failure.set_attempted && !owned_failure.set_constructed
+    assert !owned_failure.project_restore_attempted && !owned_failure.result_forwarded
+    assert !owned_failure.unit_returned && !owned_failure.error_returned
+    let owned_failure_ignored = version_orphan_comment_file_projection(false, false, false)
+    assert !owned_failure_ignored.single_file_owned && !owned_failure_ignored.set_attempted
+    assert !owned_failure_ignored.result_forwarded && !owned_failure_ignored.error_returned
+    let set_failure = version_orphan_comment_file_projection(true, false, true)
+    assert set_failure.single_file_owned && set_failure.set_attempted
+    assert !set_failure.set_constructed && !set_failure.project_restore_attempted
+    assert !set_failure.result_forwarded && !set_failure.unit_returned && !set_failure.error_returned
+    let set_failure_ignored = version_orphan_comment_file_projection(true, false, false)
+    assert set_failure_ignored.single_file_owned && !set_failure_ignored.set_constructed
+    assert !set_failure_ignored.result_forwarded && !set_failure_ignored.error_returned
+}

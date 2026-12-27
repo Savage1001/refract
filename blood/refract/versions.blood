@@ -2796,3 +2796,48 @@ priv fn version_anchor_text_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs orphan_live_comment_file wrapper.
+// Caller-supplied single-file/set/project-restore outcomes keep file.to_owned,
+// BTreeSet::from, orphan_live_comment_files, filesystem, set construction, and
+// App effects out. Existing project_restore orphan_live_comment_files and
+// comments orphan_file_anchors projections remain separate. result_forwarded
+// represents the native tail return; unit_returned/error_returned represent
+// Ok(())/Err as data only. No filesystem, set construction, or App effect is
+// performed.
+@derive(Copy, std.Eq)
+priv struct VersionOrphanCommentFileProjection {
+    single_file_attempted: bool,
+    single_file_owned: bool,
+    set_attempted: bool,
+    set_constructed: bool,
+    project_restore_attempted: bool,
+    result_forwarded: bool,
+    unit_returned: bool,
+    error_returned: bool,
+}
+
+priv fn version_orphan_comment_file_projection(
+    file_owned_ok: bool,
+    set_ok: bool,
+    project_restore_ok: bool
+) -> VersionOrphanCommentFileProjection {
+    let single_file_attempted = true
+    let single_file_owned = single_file_attempted && file_owned_ok
+    let set_attempted = single_file_owned
+    let set_constructed = set_attempted && set_ok
+    let project_restore_attempted = set_constructed
+    let result_forwarded = project_restore_attempted
+    let unit_returned = result_forwarded && project_restore_ok
+    let error_returned = result_forwarded && !project_restore_ok
+    return VersionOrphanCommentFileProjection {
+        single_file_attempted: single_file_attempted,
+        single_file_owned: single_file_owned,
+        set_attempted: set_attempted,
+        set_constructed: set_constructed,
+        project_restore_attempted: project_restore_attempted,
+        result_forwarded: result_forwarded,
+        unit_returned: unit_returned,
+        error_returned: error_returned,
+    }
+}
