@@ -33,3 +33,29 @@ test "asset image thumbnail no-upscale decisions match native" {
     let both_over = asset_image_thumbnail_decision_projection(128, 128, 64)
     assert !both_over.keep_original && both_over.resize_gate
 }
+
+test "asset image animation frame and pixel limits match native" {
+    let small_frame = asset_image_check_dimensions_projection(10, 20)
+    let first = asset_image_animation_step_projection(0, 0, small_frame)
+    assert first.total_bytes == 800 && first.decoded_frames == 1
+        && first.accepted && !first.rejected
+    let exact_frame = asset_image_check_dimensions_projection(4096, 4096)
+    let exact = asset_image_animation_step_projection(0, 0, exact_frame)
+    assert exact.total_bytes == 67_108_864 && exact.decoded_frames == 1
+        && exact.accepted && !exact.pixel_budget_exceeded && !exact.frame_limit_reached
+    let pixel_over = asset_image_animation_step_projection(67_108_864, 1, small_frame)
+    assert pixel_over.total_bytes == 67_109_664 && pixel_over.pixel_budget_exceeded
+        && pixel_over.rejected && !pixel_over.accepted && pixel_over.decoded_frames == 1
+    let frame_limit = asset_image_animation_step_projection(0, 2000, small_frame)
+    assert frame_limit.frame_limit_reached && frame_limit.rejected && !frame_limit.accepted
+        && frame_limit.total_bytes == 800 && frame_limit.decoded_frames == 2000
+    let cap_reached = asset_image_animation_step_projection(0, 1999, small_frame)
+    assert cap_reached.accepted && !cap_reached.frame_limit_reached
+        && cap_reached.decoded_frames == 2000 && cap_reached.total_bytes == 800
+    let bad_frame = asset_image_check_dimensions_projection(0, 10)
+    let dimension_rejected = asset_image_animation_step_projection(800, 1, bad_frame)
+    assert dimension_rejected.dimensions_rejected && dimension_rejected.rejected
+        && !dimension_rejected.accepted && dimension_rejected.total_bytes == 800
+        && dimension_rejected.decoded_frames == 1 && !dimension_rejected.frame_limit_reached
+        && !dimension_rejected.pixel_budget_exceeded
+}

@@ -4,6 +4,7 @@ namespace refract
 // Caller-supplied dimensions keep decoding, rasterization, GPUI images, and App effects out.
 priv const ASSET_IMAGE_MAX_IMAGE_SIDE: u32 = 8192
 priv const ASSET_IMAGE_MAX_PIXEL_BYTES: u64 = 67_108_864
+priv const ASSET_IMAGE_MAX_ANIMATION_FRAMES: u64 = 2000
 
 @derive(Copy, std.Eq)
 priv struct AssetImageDecodeLimitsProjection {
@@ -65,5 +66,42 @@ priv fn asset_image_thumbnail_decision_projection(
     return AssetImageThumbnailDecisionProjection {
         keep_original: fits,
         resize_gate: !fits,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs animation frame accumulation and limits.
+// Builds on the existing per-frame dimension projection. Caller-supplied prior totals and
+// frame counts keep decoding, rasterization, GPUI images, and App effects out. The checked
+// frame byte length is added before the accumulated pixel-budget and 2000-frame gates.
+@derive(Copy, std.Eq)
+priv struct AssetImageAnimationStepProjection {
+    total_bytes: u64,
+    decoded_frames: u64,
+    dimensions_rejected: bool,
+    frame_limit_reached: bool,
+    pixel_budget_exceeded: bool,
+    rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_animation_step_projection(
+    prior_total: u64,
+    prior_frames: u64,
+    frame: AssetImageDimensionsProjection
+) -> AssetImageAnimationStepProjection requires prior_total <= ASSET_IMAGE_MAX_PIXEL_BYTES && prior_frames <= ASSET_IMAGE_MAX_ANIMATION_FRAMES {
+    let dimensions_rejected = frame.rejected
+    let total_bytes: u64 = if dimensions_rejected { prior_total } else { prior_total + frame.byte_len }
+    let frame_limit_reached = !dimensions_rejected && prior_frames == ASSET_IMAGE_MAX_ANIMATION_FRAMES
+    let pixel_budget_exceeded = !dimensions_rejected && total_bytes > ASSET_IMAGE_MAX_PIXEL_BYTES
+    let rejected = dimensions_rejected || frame_limit_reached || pixel_budget_exceeded
+    let decoded_frames: u64 = if rejected { prior_frames } else { prior_frames + 1 }
+    return AssetImageAnimationStepProjection {
+        total_bytes: total_bytes,
+        decoded_frames: decoded_frames,
+        dimensions_rejected: dimensions_rejected,
+        frame_limit_reached: frame_limit_reached,
+        pixel_budget_exceeded: pixel_budget_exceeded,
+        rejected: rejected,
+        accepted: !rejected,
     }
 }
