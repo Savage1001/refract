@@ -591,3 +591,53 @@ priv fn project_tree_child_read_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs visit_project_directory
+// per-entry component-name skip and path-join error gate. Caller-supplied
+// UTF-8/component/join outcomes keep entry.file_name, to_str,
+// valid_project_component, parent.join_component, filesystem, path evaluation,
+// metadata, link checks, visitation, and App effects out. Existing project_path
+// component/join helpers and the earlier visit depth/metadata/link/file gates
+// remain separate. component_checked represents the filter predicate as data
+// only; component_accepted and component_skipped represent the Some/else
+// branches as data only; join_attempted/join_succeeded/path_returned represent
+// join_component and Ok(path) as data only; error_propagated represents the
+// native ? failure as data only. No filesystem, path, visitation, or App effect
+// is performed; later metadata and visitation stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeVisitComponentProjection {
+    utf8_present: bool,
+    component_checked: bool,
+    component_accepted: bool,
+    component_skipped: bool,
+    join_attempted: bool,
+    join_succeeded: bool,
+    path_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn project_tree_visit_component_gate_projection(
+    utf8_ok: bool,
+    component_ok: bool,
+    join_ok: bool
+) -> ProjectTreeVisitComponentProjection {
+    let utf8_present = utf8_ok
+    let component_checked = utf8_present
+    let component_accepted = component_checked && component_ok
+    let component_skipped = !component_accepted
+    let join_attempted = component_accepted
+    let join_succeeded = join_attempted && join_ok
+    let path_returned = join_succeeded
+    let join_failed = join_attempted && !join_ok
+    let error_propagated = join_failed
+    return ProjectTreeVisitComponentProjection {
+        utf8_present: utf8_present,
+        component_checked: component_checked,
+        component_accepted: component_accepted,
+        component_skipped: component_skipped,
+        join_attempted: join_attempted,
+        join_succeeded: join_succeeded,
+        path_returned: path_returned,
+        error_propagated: error_propagated,
+    }
+}

@@ -358,3 +358,30 @@ test "ports project-tree child-read error gate data" {
     assert !file_ignored_failure.children_present && file_ignored_failure.children_none && file_ignored_failure.child_read_skipped
     assert !file_ignored_failure.error_propagated
 }
+
+test "ports project-tree visit component gate data" {
+    let accepted_join_success = project_tree_visit_component_gate_projection(true, true, true)
+    assert accepted_join_success.utf8_present && accepted_join_success.component_checked && accepted_join_success.component_accepted
+    assert !accepted_join_success.component_skipped && accepted_join_success.join_attempted && accepted_join_success.join_succeeded
+    assert accepted_join_success.path_returned && !accepted_join_success.error_propagated
+    let accepted_join_failure = project_tree_visit_component_gate_projection(true, true, false)
+    assert accepted_join_failure.utf8_present && accepted_join_failure.component_checked && accepted_join_failure.component_accepted
+    assert !accepted_join_failure.component_skipped && accepted_join_failure.join_attempted && !accepted_join_failure.join_succeeded
+    assert !accepted_join_failure.path_returned && accepted_join_failure.error_propagated
+    let invalid_component = project_tree_visit_component_gate_projection(true, false, true)
+    assert invalid_component.utf8_present && invalid_component.component_checked && !invalid_component.component_accepted
+    assert invalid_component.component_skipped && !invalid_component.join_attempted && !invalid_component.join_succeeded
+    assert !invalid_component.path_returned && !invalid_component.error_propagated
+    let invalid_component_ignored_join_failure = project_tree_visit_component_gate_projection(true, false, false)
+    assert invalid_component_ignored_join_failure.utf8_present && invalid_component_ignored_join_failure.component_checked
+    assert !invalid_component_ignored_join_failure.component_accepted && invalid_component_ignored_join_failure.component_skipped
+    assert !invalid_component_ignored_join_failure.join_attempted && !invalid_component_ignored_join_failure.error_propagated
+    let non_utf8 = project_tree_visit_component_gate_projection(false, true, true)
+    assert !non_utf8.utf8_present && !non_utf8.component_checked && !non_utf8.component_accepted
+    assert non_utf8.component_skipped && !non_utf8.join_attempted && !non_utf8.join_succeeded
+    assert !non_utf8.path_returned && !non_utf8.error_propagated
+    let non_utf8_ignored_component_and_join = project_tree_visit_component_gate_projection(false, false, false)
+    assert !non_utf8_ignored_component_and_join.utf8_present && !non_utf8_ignored_component_and_join.component_checked
+    assert !non_utf8_ignored_component_and_join.component_accepted && non_utf8_ignored_component_and_join.component_skipped
+    assert !non_utf8_ignored_component_and_join.join_attempted && !non_utf8_ignored_component_and_join.error_propagated
+}
