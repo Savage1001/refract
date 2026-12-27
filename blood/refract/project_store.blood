@@ -892,3 +892,63 @@ priv fn project_save_source_source_recheck_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs save_source
+// comments commit rollback error gate. Caller-supplied commit/recheck/rollback
+// outcomes keep commit_comments, read_comments_file, staged_comments.persist,
+// source_path, read_local_file, edited.as_bytes comparison, rollback.persist,
+// staging, persisting, filesystem, path evaluation, comments, and App effects
+// out. Existing comments recheck, source recheck, and staging/atomic-write
+// projections remain separate. commit_failed represents the native
+// commit_comments Err branch as data only; source_recheck_* represents the
+// short-circuited source verification as data only; rollback_* represents
+// rollback.persist as data only; original_error_returned/rollback_failure_error
+// represent the two Err branches as data only; error_propagated represents any
+// returned error as data only. No filesystem, path, comments, staging,
+// persisting, or App effect is performed; later stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceCommentsCommitRollbackProjection {
+    commit_succeeded: bool,
+    commit_failed: bool,
+    source_recheck_attempted: bool,
+    source_recheck_succeeded: bool,
+    source_recheck_failed: bool,
+    source_verified: bool,
+    rollback_attempted: bool,
+    rollback_succeeded: bool,
+    original_error_returned: bool,
+    rollback_failure_error: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_comments_commit_rollback_gate_projection(
+    commit_ok: bool,
+    source_recheck_ok: bool,
+    source_matches_edited: bool,
+    rollback_ok: bool
+) -> ProjectSaveSourceCommentsCommitRollbackProjection {
+    let commit_succeeded = commit_ok
+    let commit_failed = !commit_ok
+    let source_recheck_attempted = commit_failed
+    let source_recheck_succeeded = source_recheck_attempted && source_recheck_ok
+    let source_recheck_failed = source_recheck_attempted && !source_recheck_ok
+    let source_verified = source_recheck_succeeded && source_matches_edited
+    let rollback_attempted = source_verified
+    let rollback_succeeded = rollback_attempted && rollback_ok
+    let original_error_returned = rollback_succeeded
+    let rollback_failure_error = commit_failed && !rollback_succeeded
+    let error_propagated = commit_failed
+    return ProjectSaveSourceCommentsCommitRollbackProjection {
+        commit_succeeded: commit_succeeded,
+        commit_failed: commit_failed,
+        source_recheck_attempted: source_recheck_attempted,
+        source_recheck_succeeded: source_recheck_succeeded,
+        source_recheck_failed: source_recheck_failed,
+        source_verified: source_verified,
+        rollback_attempted: rollback_attempted,
+        rollback_succeeded: rollback_succeeded,
+        original_error_returned: original_error_returned,
+        rollback_failure_error: rollback_failure_error,
+        error_propagated: error_propagated,
+    }
+}

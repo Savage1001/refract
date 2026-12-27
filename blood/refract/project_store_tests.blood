@@ -504,3 +504,38 @@ test "ports save_source source recheck gate data" {
     assert !recheck_failure_ignored_mismatch.source_content_match && !recheck_failure_ignored_mismatch.source_conflict_error
     assert recheck_failure_ignored_mismatch.error_propagated
 }
+
+test "ports save_source comments commit rollback gate data" {
+    let commit_success = project_save_source_comments_commit_rollback_gate_projection(true, true, true, true)
+    assert commit_success.commit_succeeded && !commit_success.commit_failed && !commit_success.source_recheck_attempted
+    assert !commit_success.source_recheck_succeeded && !commit_success.source_recheck_failed && !commit_success.source_verified
+    assert !commit_success.rollback_attempted && !commit_success.rollback_succeeded && !commit_success.original_error_returned
+    assert !commit_success.rollback_failure_error && !commit_success.error_propagated
+    let original_error = project_save_source_comments_commit_rollback_gate_projection(false, true, true, true)
+    assert !original_error.commit_succeeded && original_error.commit_failed && original_error.source_recheck_attempted
+    assert original_error.source_recheck_succeeded && !original_error.source_recheck_failed && original_error.source_verified
+    assert original_error.rollback_attempted && original_error.rollback_succeeded && original_error.original_error_returned
+    assert !original_error.rollback_failure_error && original_error.error_propagated
+    let source_recheck_failure = project_save_source_comments_commit_rollback_gate_projection(false, false, true, true)
+    assert !source_recheck_failure.commit_succeeded && source_recheck_failure.commit_failed && source_recheck_failure.source_recheck_attempted
+    assert !source_recheck_failure.source_recheck_succeeded && source_recheck_failure.source_recheck_failed && !source_recheck_failure.source_verified
+    assert !source_recheck_failure.rollback_attempted && !source_recheck_failure.rollback_succeeded && !source_recheck_failure.original_error_returned
+    assert source_recheck_failure.rollback_failure_error && source_recheck_failure.error_propagated
+    let content_mismatch = project_save_source_comments_commit_rollback_gate_projection(false, true, false, true)
+    assert !content_mismatch.commit_succeeded && content_mismatch.commit_failed && content_mismatch.source_recheck_attempted
+    assert content_mismatch.source_recheck_succeeded && !content_mismatch.source_recheck_failed && !content_mismatch.source_verified
+    assert !content_mismatch.rollback_attempted && !content_mismatch.rollback_succeeded && !content_mismatch.original_error_returned
+    assert content_mismatch.rollback_failure_error && content_mismatch.error_propagated
+    let rollback_failure = project_save_source_comments_commit_rollback_gate_projection(false, true, true, false)
+    assert !rollback_failure.commit_succeeded && rollback_failure.commit_failed && rollback_failure.source_recheck_attempted
+    assert rollback_failure.source_recheck_succeeded && !rollback_failure.source_recheck_failed && rollback_failure.source_verified
+    assert rollback_failure.rollback_attempted && !rollback_failure.rollback_succeeded && !rollback_failure.original_error_returned
+    assert rollback_failure.rollback_failure_error && rollback_failure.error_propagated
+    let commit_success_ignored_failures = project_save_source_comments_commit_rollback_gate_projection(true, false, false, false)
+    assert commit_success_ignored_failures.commit_succeeded && !commit_success_ignored_failures.commit_failed
+    assert !commit_success_ignored_failures.source_recheck_attempted && !commit_success_ignored_failures.source_recheck_succeeded
+    assert !commit_success_ignored_failures.source_recheck_failed && !commit_success_ignored_failures.source_verified
+    assert !commit_success_ignored_failures.rollback_attempted && !commit_success_ignored_failures.rollback_succeeded
+    assert !commit_success_ignored_failures.original_error_returned && !commit_success_ignored_failures.rollback_failure_error
+    assert !commit_success_ignored_failures.error_propagated
+}
