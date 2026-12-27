@@ -1253,6 +1253,51 @@ priv fn project_thumbnail_png_deflate_distance_value_range_projection(
     }
 }
 
+// Pure RFC 1951 dynamic code-length repeat data. Bitstream reading/writing,
+// dynamic Huffman generation, LZ77, compression, and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateCodeLengthRepeatProjection {
+    minimum: u64,
+    maximum: u64,
+    extra_bits: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_code_length_repeat_projection(
+    symbol: u64
+) -> ProjectThumbnailPngDeflateCodeLengthRepeatProjection {
+    if symbol == 16 {
+        return ProjectThumbnailPngDeflateCodeLengthRepeatProjection {
+            minimum: 3,
+            maximum: 6,
+            extra_bits: 2,
+            valid: true,
+        }
+    }
+    if symbol == 17 {
+        return ProjectThumbnailPngDeflateCodeLengthRepeatProjection {
+            minimum: 3,
+            maximum: 10,
+            extra_bits: 3,
+            valid: true,
+        }
+    }
+    if symbol == 18 {
+        return ProjectThumbnailPngDeflateCodeLengthRepeatProjection {
+            minimum: 11,
+            maximum: 138,
+            extra_bits: 7,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateCodeLengthRepeatProjection {
+        minimum: 0,
+        maximum: 0,
+        extra_bits: 0,
+        valid: false,
+    }
+}
+
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailPngDeflateBitsProjection {
     byte: u64,

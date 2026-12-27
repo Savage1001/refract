@@ -668,6 +668,19 @@ test "ports project thumbnail PNG deflate length and distance value ranges" {
     assert !distance_32.valid && distance_32.minimum == 0 && distance_32.maximum == 0
 }
 
+test "ports project thumbnail PNG dynamic code-length repeat data" {
+    let repeat_16 = project_thumbnail_png_deflate_code_length_repeat_projection(16)
+    assert repeat_16.valid && repeat_16.minimum == 3 && repeat_16.maximum == 6 && repeat_16.extra_bits == 2
+    let repeat_17 = project_thumbnail_png_deflate_code_length_repeat_projection(17)
+    assert repeat_17.valid && repeat_17.minimum == 3 && repeat_17.maximum == 10 && repeat_17.extra_bits == 3
+    let repeat_18 = project_thumbnail_png_deflate_code_length_repeat_projection(18)
+    assert repeat_18.valid && repeat_18.minimum == 11 && repeat_18.maximum == 138 && repeat_18.extra_bits == 7
+    let direct = project_thumbnail_png_deflate_code_length_repeat_projection(15)
+    assert !direct.valid && direct.minimum == 0 && direct.maximum == 0 && direct.extra_bits == 0
+    let reserved = project_thumbnail_png_deflate_code_length_repeat_projection(19)
+    assert !reserved.valid && reserved.minimum == 0 && reserved.maximum == 0 && reserved.extra_bits == 0
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
