@@ -303,6 +303,27 @@ test "ports project thumbnail cache record and legacy migration data" {
     assert !empty.split_reused && empty.legacy_fallback && !empty.migrated_from_legacy
 }
 
+test "ports project thumbnail legacy cache record filter and PNG decode error data" {
+    let decoded = project_thumbnail_legacy_record_filter_projection(true, 0)
+    assert decoded.valid && decoded.id_gate && decoded.decode_attempted
+        && decoded.decode_succeeded && !decoded.decode_failed
+    let invalid_id = project_thumbnail_legacy_record_filter_projection(false, 0)
+    assert invalid_id.valid && !invalid_id.id_gate && !invalid_id.decode_attempted
+        && !invalid_id.decode_succeeded && !invalid_id.decode_failed
+    let decode_failed = project_thumbnail_legacy_record_filter_projection(true, 1)
+    assert decode_failed.valid && decode_failed.id_gate && decode_failed.decode_attempted
+        && !decode_failed.decode_succeeded && decode_failed.decode_failed
+    let invalid_id_decode_failed = project_thumbnail_legacy_record_filter_projection(false, 1)
+    assert invalid_id_decode_failed.valid && !invalid_id_decode_failed.id_gate
+        && !invalid_id_decode_failed.decode_attempted && !invalid_id_decode_failed.decode_failed
+    let invalid_role = project_thumbnail_legacy_record_filter_projection(true, 2)
+    assert !invalid_role.valid && !invalid_role.id_gate && !invalid_role.decode_attempted
+        && !invalid_role.decode_succeeded && !invalid_role.decode_failed
+    let other_invalid = project_thumbnail_legacy_record_filter_projection(false, 99)
+    assert !other_invalid.valid && !other_invalid.id_gate && !other_invalid.decode_attempted
+        && !other_invalid.decode_succeeded && !other_invalid.decode_failed
+}
+
 test "ports project thumbnail legacy cache open decode fallback data" {
     let succeeded = project_thumbnail_legacy_open_decode_fallback_projection(0, 0)
     assert succeeded.valid && succeeded.open_attempted && succeeded.open_succeeded

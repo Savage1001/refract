@@ -591,6 +591,40 @@ priv fn project_thumbnail_load_cache_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs load_legacy_cache record filtering.
+// Decode role 0 is success and role 1 is a base64 error; other roles are invalid.
+// An invalid ID skips decoding, while a decode error skips the record. Caller-supplied
+// gates keep filesystem, base64, image decoding, rasterization, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailLegacyRecordFilterProjection {
+    id_gate: bool,
+    decode_attempted: bool,
+    decode_succeeded: bool,
+    decode_failed: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_legacy_record_filter_projection(
+    id_valid: bool,
+    decode_role: u64
+) -> ProjectThumbnailLegacyRecordFilterProjection {
+    let decode_succeeded = decode_role == 0
+    let decode_failed = decode_role == 1
+    let decode_valid = decode_succeeded || decode_failed
+    let valid = decode_valid
+    let id_gate = valid && id_valid
+    let decode_attempted = valid && id_valid
+    let decode_ok = decode_attempted && decode_succeeded
+    let decode_error = decode_attempted && decode_failed
+    return ProjectThumbnailLegacyRecordFilterProjection {
+        id_gate: id_gate,
+        decode_attempted: decode_attempted,
+        decode_succeeded: decode_ok,
+        decode_failed: decode_error,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs load_legacy_cache open/decode fallback.
 // Role 0 is success and role 1 is failure for each stage; other roles are invalid.
 // A failed open skips decoding; a failed decode defaults to an empty record list.
