@@ -2233,6 +2233,42 @@ priv fn version_snapshot_fingerprint_record_serialization_gate_projection(
 }
 
 // Pure data projection of native/src/versions.rs snapshot_project_inner
+// digest initialization. Caller-supplied digest/prefix outcomes are data only
+// and keep Sha256::new, hashing, digest.update, serde_json::to_vec(layout),
+// fingerprint scanning, filesystem, and App effects out.
+// initialization_attempted/digest_initialized/prefix_update_ready represent
+// Sha256::new and prefix-update readiness as data only and remain unconditional;
+// digest_supplied/prefix_supplied are caller-supplied data and do not gate those
+// native results. Existing digest-prefix update, layout serialization error gate,
+// fingerprint-record serialization gate, and generic snapshot_digest_v2
+// projections remain separate; no hashing, Sha256 construction, digest update,
+// serialization, fingerprint scanning, filesystem, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotInnerDigestInitProjection {
+    digest_supplied: bool,
+    prefix_supplied: bool,
+    initialization_attempted: bool,
+    digest_initialized: bool,
+    prefix_update_ready: bool,
+}
+
+priv fn version_snapshot_inner_digest_init_projection(
+    digest_supplied: bool,
+    prefix_supplied: bool
+) -> VersionSnapshotInnerDigestInitProjection {
+    let initialization_attempted = true
+    let digest_initialized = initialization_attempted
+    let prefix_update_ready = digest_initialized
+    return VersionSnapshotInnerDigestInitProjection {
+        digest_supplied: digest_supplied,
+        prefix_supplied: prefix_supplied,
+        initialization_attempted: initialization_attempted,
+        digest_initialized: digest_initialized,
+        prefix_update_ready: prefix_update_ready,
+    }
+}
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
 // digest-prefix update. Caller-supplied prefix/update outcomes are data only
 // and keep Sha256::new, digest.update, serde_json::to_vec(layout), fingerprint
 // scanning, filesystem, and App effects out. update_attempted/prefix_updated/
