@@ -924,6 +924,97 @@ priv fn project_thumbnail_png_scanline_count_projection(
     }
 }
 
+// Pure projection of native PNG output-buffer assembly and compression results.
+// Caller-supplied compression success keeps zlib compression and file/output effects out.
+priv fn project_thumbnail_png_append_chunk(
+    mut output: Vec<u8>,
+    kind: [u8; 4],
+    data: Vec<u8>
+) {
+    let chunk = project_thumbnail_png_chunk_projection(kind, data)
+    let index: u64 = 0
+    while index < 4 {
+        output.push(chunk.length_be[index])
+        index += 1
+    }
+    index = 0
+    while index < 4 {
+        output.push(kind[index])
+        index += 1
+    }
+    index = 0
+    while index < data.len() {
+        output.push(data[index])
+        index += 1
+    }
+    index = 0
+    while index < 4 {
+        output.push(chunk.crc_be[index])
+        index += 1
+    }
+}
+
+priv fn project_thumbnail_png_ihdr_data_projection(
+    width: u32,
+    height: u32
+) -> Vec<u8> {
+    let layout = project_thumbnail_png_layout_projection(width, height)
+    let data: Vec<u8> = []
+    let index: u64 = 0
+    while index < 4 {
+        data.push(layout.width_be[index])
+        index += 1
+    }
+    index = 0
+    while index < 4 {
+        data.push(layout.height_be[index])
+        index += 1
+    }
+    data.push(layout.bit_depth)
+    data.push(layout.color_type)
+    data.push(layout.compression)
+    data.push(layout.filter)
+    data.push(layout.interlace)
+    return data
+}
+
+priv struct ProjectThumbnailPngOutputProjection {
+    output: Vec<u8>,
+    completed: bool,
+    compression_gate: bool,
+}
+
+priv fn project_thumbnail_png_output_projection(
+    width: u32,
+    height: u32,
+    compressed: Vec<u8>,
+    compression_succeeded: bool
+) -> ProjectThumbnailPngOutputProjection {
+    if !compression_succeeded {
+        return ProjectThumbnailPngOutputProjection {
+            output: [],
+            completed: false,
+            compression_gate: false,
+        }
+    }
+    let output: Vec<u8> = []
+    let index: u64 = 0
+    while index < 8 {
+        output.push(PROJECT_THUMBNAIL_PNG_SIGNATURE[index])
+        index += 1
+    }
+    let ihdr_data = project_thumbnail_png_ihdr_data_projection(width, height)
+    project_thumbnail_png_append_chunk(mut output, PROJECT_THUMBNAIL_PNG_IHDR_KIND, ihdr_data)
+    project_thumbnail_png_append_chunk(mut output, PROJECT_THUMBNAIL_PNG_IDAT_KIND, compressed)
+    let empty: Vec<u8> = []
+    project_thumbnail_png_append_chunk(mut output, PROJECT_THUMBNAIL_PNG_IEND_KIND, empty)
+    return ProjectThumbnailPngOutputProjection {
+        output: output,
+        completed: true,
+        compression_gate: true,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs set_entries, merge_entries,
 // and finish_scan data. Caller-supplied same-image gates keep GPUI image release,
 // windows, painting, filesystem writes, and App effects out of this projection.

@@ -461,6 +461,28 @@ test "ports project thumbnail PNG scanline row and compression-gate data" {
     assert invalid.complete == 0 && invalid.remainder == 7
 }
 
+test "ports project thumbnail PNG output assembly and compression-result data" {
+    let compressed: Vec<u8> = [170, 187]
+    let completed = project_thumbnail_png_output_projection(
+        0x01020304, 0x05060708, compressed, true
+    )
+    let expected: Vec<u8> = [
+        137, 80, 78, 71, 13, 10, 26, 10,
+        0, 0, 0, 13, 73, 72, 68, 82,
+        1, 2, 3, 4, 5, 6, 7, 8, 8, 6, 0, 0, 0,
+        63, 35, 13, 88,
+        0, 0, 0, 2, 73, 68, 65, 84, 170, 187, 116, 160, 131, 221,
+        0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130
+    ]
+    assert completed.completed && completed.compression_gate
+        && completed.output.len() == 59 && completed.output == expected
+    let failed_bytes: Vec<u8> = [170, 187]
+    let failed = project_thumbnail_png_output_projection(
+        0x01020304, 0x05060708, failed_bytes, false
+    )
+    assert failed.output.len() == 0 && !failed.completed && !failed.compression_gate
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
