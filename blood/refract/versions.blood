@@ -809,3 +809,31 @@ priv fn version_snapshot_dedup_branch_projection(
     if verify_existing && !restore_open_ok { return .Write }
     .Dedup
 }
+
+// Pure data projection of native/src/versions.rs snapshot_fingerprint
+// hash-memo insertion gate. Caller-supplied stamp/size/file-stamp/reopened-stamp
+// state keeps memo mutation, file reopening, filesystem, and App effects out.
+// True represents insertion eligibility as data only.
+priv fn version_snapshot_hash_memo_insert_gate_projection(
+    stamp: Option<FileStamp>,
+    size: u64,
+    file_stamp: Option<FileStamp>,
+    reopened_stamp: Option<FileStamp>
+) -> bool {
+    if stamp is .Some(expected) {
+        if expected.size != size { return false }
+        if file_stamp is .Some(actual) {
+            if actual != expected { return false }
+        } else {
+            return false
+        }
+        if reopened_stamp is .Some(actual) {
+            if actual != expected { return false }
+        } else {
+            return false
+        }
+        true
+    } else {
+        false
+    }
+}

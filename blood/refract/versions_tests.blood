@@ -493,3 +493,22 @@ test "ports version snapshot dedup-branch data" {
     assert version_snapshot_dedup_branch_projection(false, true, false, true, false, false) is .Write
     assert version_snapshot_dedup_branch_projection(true, false, false, true, false, false) is .Write
 }
+
+test "ports version snapshot hash-memo insertion-gate data" {
+    let expected = FileStamp {
+        size: 3,
+        identity: (7, b"0123456789abcdef", 0),
+        times: [1, 1, 1],
+    }
+    let changed = FileStamp {
+        size: 4,
+        ..expected
+    }
+    assert version_snapshot_hash_memo_insert_gate_projection(.Some(expected), 3, .Some(expected), .Some(expected))
+    assert !version_snapshot_hash_memo_insert_gate_projection(.None, 3, .Some(expected), .Some(expected))
+    assert !version_snapshot_hash_memo_insert_gate_projection(.Some(expected), 4, .Some(expected), .Some(expected))
+    assert !version_snapshot_hash_memo_insert_gate_projection(.Some(expected), 3, .Some(changed), .Some(expected))
+    assert !version_snapshot_hash_memo_insert_gate_projection(.Some(expected), 3, .Some(expected), .Some(changed))
+    assert !version_snapshot_hash_memo_insert_gate_projection(.Some(expected), 3, .None, .Some(expected))
+    assert !version_snapshot_hash_memo_insert_gate_projection(.Some(expected), 3, .Some(expected), .None)
+}
