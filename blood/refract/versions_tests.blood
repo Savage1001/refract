@@ -1622,3 +1622,44 @@ test "ports version compare-lines source-reading error-gate data projection" {
     assert !neither.metadata_attempted && !neither.now_read_attempted
     assert neither.sources_ready && !neither.error_propagated
 }
+
+test "ports version open-version validation error-gate data projection" {
+    let ready = version_open_validation_projection(true, true, true, true, true)
+    assert ready.id_checked && ready.id_valid && !ready.invalid_id_error
+    assert ready.folder_attempted && ready.folder_succeeded && !ready.folder_failed
+    assert ready.manifest_attempted && ready.manifest_succeeded && !ready.manifest_failed
+    assert ready.files_checked && ready.files_valid && !ready.files_rejected
+    assert ready.folders_root_checked && ready.folders_root_valid && !ready.folders_root_rejected
+    assert ready.validation_ready && !ready.error_propagated && !ready.validation_error
+    let invalid_id = version_open_validation_projection(false, true, true, true, true)
+    assert invalid_id.id_checked && !invalid_id.id_valid && invalid_id.invalid_id_error
+    assert !invalid_id.folder_attempted && !invalid_id.manifest_attempted
+    assert !invalid_id.files_checked && !invalid_id.folders_root_checked
+    assert !invalid_id.validation_ready && !invalid_id.error_propagated && invalid_id.validation_error
+    let folder_error = version_open_validation_projection(true, false, true, true, true)
+    assert folder_error.id_valid && folder_error.folder_attempted
+    assert !folder_error.folder_succeeded && folder_error.folder_failed
+    assert !folder_error.manifest_attempted && !folder_error.files_checked && !folder_error.folders_root_checked
+    assert !folder_error.validation_ready && folder_error.error_propagated && !folder_error.validation_error
+    let folder_error_ignored = version_open_validation_projection(true, false, false, false, false)
+    assert folder_error_ignored.folder_failed && !folder_error_ignored.manifest_attempted
+    assert folder_error_ignored.error_propagated && !folder_error_ignored.validation_error
+    let manifest_error = version_open_validation_projection(true, true, false, true, true)
+    assert manifest_error.folder_succeeded && manifest_error.manifest_attempted
+    assert !manifest_error.manifest_succeeded && manifest_error.manifest_failed
+    assert !manifest_error.files_checked && !manifest_error.folders_root_checked
+    assert !manifest_error.validation_ready && manifest_error.error_propagated && !manifest_error.validation_error
+    let files_rejected = version_open_validation_projection(true, true, true, false, true)
+    assert files_rejected.manifest_succeeded && files_rejected.files_checked
+    assert !files_rejected.files_valid && files_rejected.files_rejected
+    assert !files_rejected.folders_root_checked && !files_rejected.validation_ready
+    assert !files_rejected.error_propagated && files_rejected.validation_error
+    let files_rejected_ignored_root = version_open_validation_projection(true, true, true, false, false)
+    assert files_rejected_ignored_root.files_rejected && !files_rejected_ignored_root.folders_root_checked
+    assert !files_rejected_ignored_root.error_propagated && files_rejected_ignored_root.validation_error
+    let folders_root_rejected = version_open_validation_projection(true, true, true, true, false)
+    assert folders_root_rejected.files_valid && folders_root_rejected.folders_root_checked
+    assert !folders_root_rejected.folders_root_valid && folders_root_rejected.folders_root_rejected
+    assert !folders_root_rejected.validation_ready && !folders_root_rejected.error_propagated
+    assert folders_root_rejected.validation_error
+}

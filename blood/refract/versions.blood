@@ -3125,3 +3125,83 @@ priv fn version_compare_lines_source_error_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs open_version validation error gates.
+// Caller-supplied aggregate is-project-id/version-folder/read-manifest/file/folder/root
+// outcomes keep is_project_id, version_folder, read_manifest, valid_version_path,
+// HashSet/lowercase insertion, directory/root iteration, filesystem, manifest reading,
+// set construction, open_version_archive, verify_version_archive, ZIP reading, and App
+// effects out. Existing open_version pair-result and starter record-acceptance
+// projections remain separate. invalid_id_error/files_rejected/folders_root_rejected
+// represent direct validation Err branches as data only; folder_failed/manifest_failed
+// and error_propagated represent native ? outcomes; validation_ready represents
+// completion before archive opening without performing it. No filesystem, manifest
+// reading, set construction, ZIP reading, or App effect is performed.
+@derive(Copy)
+priv struct VersionOpenValidationProjection {
+    id_checked: bool,
+    id_valid: bool,
+    invalid_id_error: bool,
+    folder_attempted: bool,
+    folder_succeeded: bool,
+    folder_failed: bool,
+    manifest_attempted: bool,
+    manifest_succeeded: bool,
+    manifest_failed: bool,
+    files_checked: bool,
+    files_valid: bool,
+    files_rejected: bool,
+    folders_root_checked: bool,
+    folders_root_valid: bool,
+    folders_root_rejected: bool,
+    validation_ready: bool,
+    error_propagated: bool,
+    validation_error: bool,
+}
+
+priv fn version_open_validation_projection(
+    id_ok: bool,
+    folder_ok: bool,
+    manifest_ok: bool,
+    files_ok: bool,
+    folders_root_ok: bool
+) -> VersionOpenValidationProjection {
+    let id_checked = true
+    let id_valid = id_checked && id_ok
+    let invalid_id_error = id_checked && !id_ok
+    let folder_attempted = id_valid
+    let folder_succeeded = folder_attempted && folder_ok
+    let folder_failed = folder_attempted && !folder_ok
+    let manifest_attempted = folder_succeeded
+    let manifest_succeeded = manifest_attempted && manifest_ok
+    let manifest_failed = manifest_attempted && !manifest_ok
+    let files_checked = manifest_succeeded
+    let files_valid = files_checked && files_ok
+    let files_rejected = files_checked && !files_ok
+    let folders_root_checked = files_valid
+    let folders_root_valid = folders_root_checked && folders_root_ok
+    let folders_root_rejected = folders_root_checked && !folders_root_ok
+    let validation_ready = folders_root_valid
+    let error_propagated = folder_failed || manifest_failed
+    let validation_error = invalid_id_error || files_rejected || folders_root_rejected
+    return VersionOpenValidationProjection {
+        id_checked: id_checked,
+        id_valid: id_valid,
+        invalid_id_error: invalid_id_error,
+        folder_attempted: folder_attempted,
+        folder_succeeded: folder_succeeded,
+        folder_failed: folder_failed,
+        manifest_attempted: manifest_attempted,
+        manifest_succeeded: manifest_succeeded,
+        manifest_failed: manifest_failed,
+        files_checked: files_checked,
+        files_valid: files_valid,
+        files_rejected: files_rejected,
+        folders_root_checked: folders_root_checked,
+        folders_root_valid: folders_root_valid,
+        folders_root_rejected: folders_root_rejected,
+        validation_ready: validation_ready,
+        error_propagated: error_propagated,
+        validation_error: validation_error,
+    }
+}
