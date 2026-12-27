@@ -1379,6 +1379,49 @@ test "ports version open pair-result data projection" {
     assert !all_failed.pair_returned && !all_failed.version_returned && !all_failed.archive_returned
 }
 
+test "ports version restore-file initial error-gate data projection" {
+    let ready = version_restore_file_initial_projection(true, true, true, true, true)
+    assert ready.lock_ok && ready.directory_ok && ready.open_ok && ready.member_ok && ready.path_ok
+    assert ready.directory_attempted && ready.open_attempted && ready.membership_checked && ready.path_attempted
+    assert !ready.not_found_returned && !ready.invalid_path_returned
+    assert !ready.error_propagated && !ready.error_returned && ready.target_ready
+    let lock_failed = version_restore_file_initial_projection(false, true, true, true, true)
+    assert !lock_failed.lock_ok && lock_failed.directory_ok && lock_failed.open_ok
+    assert lock_failed.member_ok && lock_failed.path_ok
+    assert !lock_failed.directory_attempted && !lock_failed.open_attempted
+    assert !lock_failed.membership_checked && !lock_failed.path_attempted
+    assert !lock_failed.not_found_returned && !lock_failed.invalid_path_returned
+    assert lock_failed.error_propagated && lock_failed.error_returned && !lock_failed.target_ready
+    let directory_failed = version_restore_file_initial_projection(true, false, true, true, true)
+    assert directory_failed.lock_ok && !directory_failed.directory_ok && directory_failed.open_ok
+    assert directory_failed.member_ok && directory_failed.path_ok
+    assert directory_failed.directory_attempted && !directory_failed.open_attempted
+    assert !directory_failed.membership_checked && !directory_failed.path_attempted
+    assert !directory_failed.not_found_returned && !directory_failed.invalid_path_returned
+    assert directory_failed.error_propagated && directory_failed.error_returned && !directory_failed.target_ready
+    let open_failed = version_restore_file_initial_projection(true, true, false, true, true)
+    assert open_failed.lock_ok && open_failed.directory_ok && !open_failed.open_ok
+    assert open_failed.member_ok && open_failed.path_ok
+    assert open_failed.directory_attempted && open_failed.open_attempted
+    assert !open_failed.membership_checked && !open_failed.path_attempted
+    assert !open_failed.not_found_returned && !open_failed.invalid_path_returned
+    assert open_failed.error_propagated && open_failed.error_returned && !open_failed.target_ready
+    let member_missing = version_restore_file_initial_projection(true, true, true, false, true)
+    assert member_missing.lock_ok && member_missing.directory_ok && member_missing.open_ok
+    assert !member_missing.member_ok && member_missing.path_ok
+    assert member_missing.directory_attempted && member_missing.open_attempted && member_missing.membership_checked
+    assert !member_missing.path_attempted
+    assert member_missing.not_found_returned && !member_missing.invalid_path_returned
+    assert !member_missing.error_propagated && member_missing.error_returned && !member_missing.target_ready
+    let path_invalid = version_restore_file_initial_projection(true, true, true, true, false)
+    assert path_invalid.lock_ok && path_invalid.directory_ok && path_invalid.open_ok && path_invalid.member_ok
+    assert !path_invalid.path_ok
+    assert path_invalid.directory_attempted && path_invalid.open_attempted
+    assert path_invalid.membership_checked && path_invalid.path_attempted
+    assert !path_invalid.not_found_returned && path_invalid.invalid_path_returned
+    assert !path_invalid.error_propagated && path_invalid.error_returned && !path_invalid.target_ready
+}
+
 test "ports version compare-project file classification data projection" {
     let changed_by_size = version_compare_file_projection(true, true, false, true, true)
     assert changed_by_size.size_checked && !changed_by_size.size_matches

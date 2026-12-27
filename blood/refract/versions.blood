@@ -2580,6 +2580,71 @@ priv fn version_open_pair_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file initial error gates.
+// Caller-supplied lock/project-directory/open-version/file-membership/path outcomes are data
+// only and keep lock_version_writes, project_directory, open_version, version.files membership,
+// ProjectFilePath::new/is_root, target construction, open_restore_target, snapshot_restore_backup,
+// filesystem, ZIP reading, archive access, path validation, and App effects out.
+// directory_attempted/open_attempted/membership_checked/path_attempted represent sequential ?
+// continuation as data only; not_found_returned and invalid_path_returned represent direct Err
+// results as data only; error_propagated represents lock/directory/open ? errors as data only;
+// error_returned combines those outcomes; target_ready represents valid-path continuation as
+// data only. Existing lock_version_writes, open_version pair result, open_restore_target,
+// snapshot_restore_backup, and generic restore projections remain separate; no lock acquisition,
+// filesystem, ZIP reading, archive access, path validation, target construction, or App effect
+// is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreFileInitialProjection {
+    lock_ok: bool,
+    directory_ok: bool,
+    open_ok: bool,
+    member_ok: bool,
+    path_ok: bool,
+    directory_attempted: bool,
+    open_attempted: bool,
+    membership_checked: bool,
+    path_attempted: bool,
+    not_found_returned: bool,
+    invalid_path_returned: bool,
+    error_propagated: bool,
+    error_returned: bool,
+    target_ready: bool,
+}
+
+priv fn version_restore_file_initial_projection(
+    lock_ok: bool,
+    directory_ok: bool,
+    open_ok: bool,
+    member_ok: bool,
+    path_ok: bool
+) -> VersionRestoreFileInitialProjection {
+    let directory_attempted = lock_ok
+    let open_attempted = directory_attempted && directory_ok
+    let membership_checked = open_attempted && open_ok
+    let path_attempted = membership_checked && member_ok
+    let not_found_returned = membership_checked && !member_ok
+    let invalid_path_returned = path_attempted && !path_ok
+    let error_propagated = !lock_ok || (directory_attempted && !directory_ok) || (open_attempted && !open_ok)
+    let error_returned = error_propagated || not_found_returned || invalid_path_returned
+    let target_ready = path_attempted && path_ok
+    return VersionRestoreFileInitialProjection {
+        lock_ok: lock_ok,
+        directory_ok: directory_ok,
+        open_ok: open_ok,
+        member_ok: member_ok,
+        path_ok: path_ok,
+        directory_attempted: directory_attempted,
+        open_attempted: open_attempted,
+        membership_checked: membership_checked,
+        path_attempted: path_attempted,
+        not_found_returned: not_found_returned,
+        invalid_path_returned: invalid_path_returned,
+        error_propagated: error_propagated,
+        error_returned: error_returned,
+        target_ready: target_ready,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,
