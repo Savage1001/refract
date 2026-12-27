@@ -2823,6 +2823,128 @@ priv fn version_restore_permissions_sync_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file comment-stage planning.
+// Caller-supplied original-comments/attached-anchors/old-text/new-text/plan-edit/staging
+// outcomes are data only and keep comments::read_comments_file, has_attached_anchors,
+// open_restore_target, read_anchor_text, staged.reopen, comments::plan_edit, stage_file,
+// folder.join, filesystem, comments reading, anchor reading, edit planning, staging, and App
+// effects out. original_read_* represent read_comments_file(...)? as data only;
+// original_metadata_present represents Some(metadata) as data only; attached_* represent
+// has_attached_anchors(...)? and its bool result as data only; old_text_* represent
+// open_restore_target/read_anchor_text/transpose/flatten outcomes as data only; new_text_*
+// represent staged.reopen/read_anchor_text/? outcomes as data only; plan_* and updated_returned
+// represent plan_edit(...)? and Ok(Some(updated)) as data only; staging_* represent stage_file(...)?
+// as data only; updated_bytes_selected/staged_comments_selected represent local staged values as
+// data only; error_propagated combines ? errors and later_continue represents recovery continuation
+// as data only. Existing current-permissions/sync gate, open_restore_target, read_anchor_text,
+// snapshot_restore_backup, generic comments has_attached_anchors/plan_edit and project_store
+// comment projections remain separate; no comments reading, anchor reading, edit planning,
+// staging, filesystem, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreCommentsProjection {
+    original_read_attempted: bool,
+    original_read_succeeded: bool,
+    original_read_failed: bool,
+    original_metadata_present: bool,
+    attached_attempted: bool,
+    attached_succeeded: bool,
+    attached_failed: bool,
+    attached_value: bool,
+    planning_attempted: bool,
+    old_text_attempted: bool,
+    old_text_succeeded: bool,
+    old_text_failed: bool,
+    old_text_value_present: bool,
+    new_text_attempted: bool,
+    new_text_succeeded: bool,
+    new_text_failed: bool,
+    new_text_value_present: bool,
+    plan_attempted: bool,
+    plan_succeeded: bool,
+    plan_failed: bool,
+    updated_returned: bool,
+    staging_attempted: bool,
+    staging_succeeded: bool,
+    staging_failed: bool,
+    updated_bytes_selected: bool,
+    staged_comments_selected: bool,
+    error_propagated: bool,
+    later_continue: bool,
+}
+
+priv fn version_restore_comments_projection(
+    original_present: bool,
+    original_ok: bool,
+    attached_ok: bool,
+    attached: bool,
+    old_text_ok: bool,
+    old_text_present: bool,
+    new_text_ok: bool,
+    new_text_present: bool,
+    plan_ok: bool,
+    plan_present: bool,
+    staging_ok: bool
+) -> VersionRestoreCommentsProjection {
+    let original_read_attempted = true
+    let original_read_succeeded = original_read_attempted && original_ok
+    let original_read_failed = original_read_attempted && !original_ok
+    let original_metadata_present = original_read_succeeded && original_present
+    let attached_attempted = original_metadata_present
+    let attached_succeeded = attached_attempted && attached_ok
+    let attached_failed = attached_attempted && !attached_ok
+    let attached_value = attached_succeeded && attached
+    let planning_attempted = attached_value
+    let old_text_attempted = planning_attempted
+    let old_text_succeeded = old_text_attempted && old_text_ok
+    let old_text_failed = old_text_attempted && !old_text_ok
+    let old_text_value_present = old_text_succeeded && old_text_present
+    let new_text_attempted = old_text_succeeded
+    let new_text_succeeded = new_text_attempted && new_text_ok
+    let new_text_failed = new_text_attempted && !new_text_ok
+    let new_text_value_present = new_text_succeeded && new_text_present
+    let plan_attempted = new_text_succeeded
+    let plan_succeeded = plan_attempted && plan_ok
+    let plan_failed = plan_attempted && !plan_ok
+    let updated_returned = plan_succeeded && plan_present
+    let staging_attempted = updated_returned
+    let staging_succeeded = staging_attempted && staging_ok
+    let staging_failed = staging_attempted && !staging_ok
+    let updated_bytes_selected = updated_returned
+    let staged_comments_selected = staging_succeeded
+    let error_propagated = original_read_failed || attached_failed || old_text_failed || new_text_failed || plan_failed || staging_failed
+    let later_continue = !error_propagated
+    return VersionRestoreCommentsProjection {
+        original_read_attempted: original_read_attempted,
+        original_read_succeeded: original_read_succeeded,
+        original_read_failed: original_read_failed,
+        original_metadata_present: original_metadata_present,
+        attached_attempted: attached_attempted,
+        attached_succeeded: attached_succeeded,
+        attached_failed: attached_failed,
+        attached_value: attached_value,
+        planning_attempted: planning_attempted,
+        old_text_attempted: old_text_attempted,
+        old_text_succeeded: old_text_succeeded,
+        old_text_failed: old_text_failed,
+        old_text_value_present: old_text_value_present,
+        new_text_attempted: new_text_attempted,
+        new_text_succeeded: new_text_succeeded,
+        new_text_failed: new_text_failed,
+        new_text_value_present: new_text_value_present,
+        plan_attempted: plan_attempted,
+        plan_succeeded: plan_succeeded,
+        plan_failed: plan_failed,
+        updated_returned: updated_returned,
+        staging_attempted: staging_attempted,
+        staging_succeeded: staging_succeeded,
+        staging_failed: staging_failed,
+        updated_bytes_selected: updated_bytes_selected,
+        staged_comments_selected: staged_comments_selected,
+        error_propagated: error_propagated,
+        later_continue: later_continue,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,

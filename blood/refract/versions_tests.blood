@@ -1535,6 +1535,59 @@ test "ports version restore-file current-permissions and staged-sync error-gate 
     assert !no_current_sync_failed.later_continue
 }
 
+test "ports version restore-file comment-stage planning data projection" {
+    let no_original = version_restore_comments_projection(false, true, true, false, true, false, true, false, true, false, true)
+    assert no_original.original_read_attempted && no_original.original_read_succeeded && !no_original.original_read_failed
+    assert !no_original.original_metadata_present && !no_original.attached_attempted && !no_original.planning_attempted
+    assert !no_original.old_text_attempted && !no_original.new_text_attempted && !no_original.plan_attempted && !no_original.staging_attempted
+    assert !no_original.error_propagated && no_original.later_continue
+    let original_read_failed = version_restore_comments_projection(true, false, true, true, true, true, true, true, true, true, true)
+    assert original_read_failed.original_read_attempted && !original_read_failed.original_read_succeeded && original_read_failed.original_read_failed
+    assert !original_read_failed.original_metadata_present && !original_read_failed.attached_attempted && !original_read_failed.planning_attempted
+    assert original_read_failed.error_propagated && !original_read_failed.later_continue
+    let no_attached = version_restore_comments_projection(true, true, true, false, true, true, true, true, true, true, true)
+    assert no_attached.original_metadata_present && no_attached.attached_attempted && no_attached.attached_succeeded
+    assert !no_attached.attached_failed && !no_attached.attached_value && !no_attached.planning_attempted
+    assert !no_attached.error_propagated && no_attached.later_continue
+    let attached_failed = version_restore_comments_projection(true, true, false, true, true, true, true, true, true, true, true)
+    assert attached_failed.attached_attempted && !attached_failed.attached_succeeded && attached_failed.attached_failed
+    assert !attached_failed.planning_attempted && attached_failed.error_propagated && !attached_failed.later_continue
+    let old_text_failed = version_restore_comments_projection(true, true, true, true, false, true, true, true, true, true, true)
+    assert old_text_failed.planning_attempted && old_text_failed.old_text_attempted
+    assert !old_text_failed.old_text_succeeded && old_text_failed.old_text_failed
+    assert !old_text_failed.new_text_attempted && !old_text_failed.plan_attempted && !old_text_failed.staging_attempted
+    assert old_text_failed.error_propagated && !old_text_failed.later_continue
+    let new_text_failed = version_restore_comments_projection(true, true, true, true, true, true, false, true, true, true, true)
+    assert new_text_failed.old_text_succeeded && new_text_failed.old_text_value_present
+    assert new_text_failed.new_text_attempted && !new_text_failed.new_text_succeeded && new_text_failed.new_text_failed
+    assert !new_text_failed.plan_attempted && !new_text_failed.staging_attempted
+    assert new_text_failed.error_propagated && !new_text_failed.later_continue
+    let plan_failed = version_restore_comments_projection(true, true, true, true, true, true, true, true, false, true, true)
+    assert plan_failed.plan_attempted && !plan_failed.plan_succeeded && plan_failed.plan_failed
+    assert !plan_failed.updated_returned && !plan_failed.staging_attempted
+    assert plan_failed.error_propagated && !plan_failed.later_continue
+    let plan_none = version_restore_comments_projection(true, true, true, true, true, true, true, true, true, false, true)
+    assert plan_none.plan_succeeded && !plan_none.plan_failed && !plan_none.updated_returned
+    assert !plan_none.staging_attempted && !plan_none.error_propagated && plan_none.later_continue
+    let staging_failed = version_restore_comments_projection(true, true, true, true, true, true, true, true, true, true, false)
+    assert staging_failed.updated_returned && staging_failed.staging_attempted
+    assert !staging_failed.staging_succeeded && staging_failed.staging_failed
+    assert staging_failed.updated_bytes_selected && !staging_failed.staged_comments_selected
+    assert staging_failed.error_propagated && !staging_failed.later_continue
+    let staged = version_restore_comments_projection(true, true, true, true, true, true, true, true, true, true, true)
+    assert staged.plan_succeeded && staged.updated_returned && staged.staging_succeeded
+    assert staged.updated_bytes_selected && staged.staged_comments_selected
+    assert !staged.error_propagated && staged.later_continue
+    let old_text_none = version_restore_comments_projection(true, true, true, true, true, false, true, true, true, true, true)
+    assert old_text_none.old_text_succeeded && !old_text_none.old_text_value_present
+    assert old_text_none.new_text_attempted && old_text_none.new_text_value_present && old_text_none.plan_attempted
+    assert old_text_none.updated_returned && old_text_none.staged_comments_selected && !old_text_none.error_propagated
+    let new_text_none = version_restore_comments_projection(true, true, true, true, true, true, true, false, true, true, true)
+    assert new_text_none.new_text_succeeded && !new_text_none.new_text_value_present
+    assert new_text_none.plan_attempted && new_text_none.updated_returned && new_text_none.staged_comments_selected
+    assert !new_text_none.error_propagated && new_text_none.later_continue
+}
+
 test "ports version compare-project file classification data projection" {
     let changed_by_size = version_compare_file_projection(true, true, false, true, true)
     assert changed_by_size.size_checked && !changed_by_size.size_matches
