@@ -353,6 +353,35 @@ test "ports project thumbnail raster and decode limit data" {
     assert limits.max_width == 320 && limits.max_height == 320 && limits.max_alloc == 409_600
 }
 
+test "ports project thumbnail PNG encode validation and BGRA swap data" {
+    let direct = project_thumbnail_png_encode_projection(2, 3, 24, false, false, false)
+    assert direct.valid && direct.row_len == 8 && direct.expected_len == 24
+        && !direct.swap_gate && direct.direct_gate
+    let swapped = project_thumbnail_png_encode_projection(1, 1, 4, false, false, true)
+    assert swapped.valid && swapped.row_len == 4 && swapped.expected_len == 4
+        && swapped.swap_gate && !swapped.direct_gate
+    let zero_width = project_thumbnail_png_encode_projection(0, 1, 0, false, false, false)
+    assert !zero_width.valid && !zero_width.swap_gate && !zero_width.direct_gate
+    let zero_height = project_thumbnail_png_encode_projection(1, 0, 0, false, false, true)
+    assert !zero_height.valid && !zero_height.swap_gate && !zero_height.direct_gate
+    let row_overflow = project_thumbnail_png_encode_projection(2, 3, 24, true, false, false)
+    assert !row_overflow.valid && row_overflow.row_len == 0 && row_overflow.expected_len == 0
+        && !row_overflow.swap_gate && !row_overflow.direct_gate
+    let expected_overflow = project_thumbnail_png_encode_projection(2, 3, 24, false, true, false)
+    assert !expected_overflow.valid && expected_overflow.row_len == 8
+        && expected_overflow.expected_len == 0 && !expected_overflow.swap_gate
+        && !expected_overflow.direct_gate
+    let mismatch = project_thumbnail_png_encode_projection(2, 3, 23, false, false, false)
+    assert !mismatch.valid && mismatch.row_len == 8 && mismatch.expected_len == 24
+        && !mismatch.swap_gate && !mismatch.direct_gate
+    let swapped_pixel = project_thumbnail_png_pixel_projection(1, 2, 3, 4, true)
+    assert swapped_pixel[0] == 3 && swapped_pixel[1] == 2
+        && swapped_pixel[2] == 1 && swapped_pixel[3] == 4
+    let direct_pixel = project_thumbnail_png_pixel_projection(1, 2, 3, 4, false)
+    assert direct_pixel[0] == 1 && direct_pixel[1] == 2
+        && direct_pixel[2] == 3 && direct_pixel[3] == 4
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()

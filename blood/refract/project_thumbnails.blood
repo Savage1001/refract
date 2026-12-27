@@ -675,6 +675,57 @@ priv fn project_thumbnail_decode_limits_projection() -> ProjectThumbnailDecodeLi
     }
 }
 
+// Pure projection of native encode_thumbnail_png validation and branch data.
+// Caller-supplied overflow gates keep allocation, compression, PNG writing, PDF
+// rasterization, window, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngEncodeProjection {
+    valid: bool,
+    row_len: u64,
+    expected_len: u64,
+    swap_gate: bool,
+    direct_gate: bool,
+}
+
+priv fn project_thumbnail_png_encode_projection(
+    width: u64,
+    height: u64,
+    byte_len: u64,
+    row_len_overflow: bool,
+    expected_len_overflow: bool,
+    swap_red_blue: bool
+) -> ProjectThumbnailPngEncodeProjection {
+    let row_len: u64 = if row_len_overflow { 0 } else { width * 4 }
+    let expected_len: u64 = if row_len_overflow || expected_len_overflow {
+        0
+    } else {
+        row_len * height
+    }
+    let valid = width != 0 && height != 0 && !row_len_overflow
+        && !expected_len_overflow && byte_len == expected_len
+    let swap_gate = valid && swap_red_blue
+    let direct_gate = valid && !swap_red_blue
+    return ProjectThumbnailPngEncodeProjection {
+        valid: valid,
+        row_len: row_len,
+        expected_len: expected_len,
+        swap_gate: swap_gate,
+        direct_gate: direct_gate,
+    }
+}
+
+// Pure BGRA-to-RGBA pixel mapping; no pixel buffer, compression, or PNG effect is implied.
+priv fn project_thumbnail_png_pixel_projection(
+    blue: u8,
+    green: u8,
+    red: u8,
+    alpha: u8,
+    swap_red_blue: bool
+) -> [u8; 4] {
+    if swap_red_blue { return [red, green, blue, alpha] }
+    return [blue, green, red, alpha]
+}
+
 // Pure projection of native/src/project_thumbnails.rs set_entries, merge_entries,
 // and finish_scan data. Caller-supplied same-image gates keep GPUI image release,
 // windows, painting, filesystem writes, and App effects out of this projection.
