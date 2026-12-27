@@ -1731,6 +1731,30 @@ priv fn version_snapshot_project_with_retention_value_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs snapshot_restore_backup no-prune wrapper.
+// Caller-supplied inner version/retention outcomes are data only and keep lock_version_writes,
+// snapshot_project_inner, snapshot creation, pruning, filesystem, path, and App effects out.
+// prune_disabled represents snapshot_project_inner(..., true) as data only; version represents the native
+// map(|(version, _)| version) single-value Ok result as data only; retention_discarded represents the discarded
+// retention outcome as data only. Existing generic snapshot_project/snapshot_project_with_retention/
+// snapshot_project_inner projections remain separate; no lock, snapshot creation, pruning, filesystem, path,
+// or App effect is performed.
+priv struct VersionRestoreSnapshotBackupValueProjection {
+    version: Version,
+    prune_disabled: bool,
+    retention_discarded: bool,
+}
+
+priv fn version_restore_snapshot_backup_value_projection(
+    inner: VersionSnapshotInnerResult
+) -> VersionRestoreSnapshotBackupValueProjection {
+    return VersionRestoreSnapshotBackupValueProjection {
+        version: inner.version.clone(),
+        prune_disabled: true,
+        retention_discarded: true,
+    }
+}
+
 // Pure data projection of native/src/versions.rs read_manifest.
 // Caller-supplied metadata/regular-file/read/decode/id outcomes keep path
 // construction, symlink_metadata, read_local_file, serde_json::from_slice,
