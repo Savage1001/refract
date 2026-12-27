@@ -839,6 +839,40 @@ test "ports version copy-and-hash-bytes value projection" {
     assert projected_reversed.0 == 5 && projected_reversed.1 == reversed
 }
 
+test "ports version copy-and-hash-bytes chunk-loop data projection" {
+    let ready = version_copy_and_hash_bytes_chunk_projection(true, false, true, true, true)
+    assert ready.read_ok && !ready.read_empty && ready.write_ok && ready.digest_supplied && ready.size_supplied
+    assert ready.read_attempted && ready.read_succeeded && !ready.read_failed && !ready.loop_exhausted
+    assert ready.write_attempted && ready.write_succeeded && !ready.write_failed
+    assert ready.digest_update_attempted && ready.digest_updated
+    assert ready.size_accumulation_attempted && ready.size_accumulated && ready.loop_continued
+    assert !ready.error_propagated
+    let exhausted = version_copy_and_hash_bytes_chunk_projection(true, true, true, true, true)
+    assert exhausted.read_succeeded && exhausted.loop_exhausted
+    assert !exhausted.write_attempted && !exhausted.digest_updated && !exhausted.size_accumulated && !exhausted.loop_continued
+    assert !exhausted.error_propagated
+    let read_failed = version_copy_and_hash_bytes_chunk_projection(false, false, true, true, true)
+    assert !read_failed.read_succeeded && read_failed.read_failed
+    assert !read_failed.write_attempted && !read_failed.digest_updated && !read_failed.size_accumulated
+    assert read_failed.error_propagated
+    let write_failed = version_copy_and_hash_bytes_chunk_projection(true, false, false, true, true)
+    assert write_failed.read_succeeded && write_failed.write_attempted && write_failed.write_failed
+    assert !write_failed.digest_updated && !write_failed.size_accumulated && !write_failed.loop_continued
+    assert write_failed.error_propagated
+    let digest_missing = version_copy_and_hash_bytes_chunk_projection(true, false, true, false, true)
+    assert !digest_missing.digest_supplied && digest_missing.size_supplied
+    assert digest_missing.digest_updated && digest_missing.size_accumulated && digest_missing.loop_continued
+    assert !digest_missing.error_propagated
+    let size_missing = version_copy_and_hash_bytes_chunk_projection(true, false, true, true, false)
+    assert size_missing.digest_supplied && !size_missing.size_supplied
+    assert size_missing.digest_updated && size_missing.size_accumulated && size_missing.loop_continued
+    assert !size_missing.error_propagated
+    let both_missing = version_copy_and_hash_bytes_chunk_projection(true, false, true, false, false)
+    assert !both_missing.digest_supplied && !both_missing.size_supplied
+    assert both_missing.digest_updated && both_missing.size_accumulated && both_missing.loop_continued
+    assert !both_missing.error_propagated
+}
+
 test "ports version copy-and-hash wrapper data projection" {
     let failed = version_copy_and_hash_wrapper_projection(false, 7, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     assert failed.copy_attempted && !failed.copy_succeeded && failed.copy_failed

@@ -1578,6 +1578,84 @@ priv fn version_copy_and_hash_bytes_value_projection(
     (size, fingerprint)
 }
 
+// Pure data projection of native/src/versions.rs copy_and_hash_bytes
+// chunk-loop. Caller-supplied read/write/digest/size outcomes are data only and
+// keep input reading, output writing, hashing, chunk allocation, filesystem, ZIP,
+// and App effects out.
+// read_attempted/read_succeeded/read_failed represent input.read(...)? as data only;
+// loop_exhausted represents the read==0 break; write_attempted/write_succeeded/
+// write_failed represent output.write_all(...)? as data only. digest_update_attempted,
+// digest_updated, size_accumulation_attempted, size_accumulated, and loop_continued
+// represent digest.update and size accumulation as infallible data after a successful
+// write; caller digest_supplied/size_supplied do not gate those native results.
+// The copy_and_hash_bytes success value, copy_and_hash wrapper, snapshot plain/memo
+// hashing, verify_version_archive legacy entry-reading loop, and generic digest
+// projections remain separate; no reading, writing, hashing, chunk allocation,
+// filesystem, ZIP, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionCopyHashChunkProjection {
+    read_ok: bool,
+    read_empty: bool,
+    write_ok: bool,
+    digest_supplied: bool,
+    size_supplied: bool,
+    read_attempted: bool,
+    read_succeeded: bool,
+    read_failed: bool,
+    loop_exhausted: bool,
+    write_attempted: bool,
+    write_succeeded: bool,
+    write_failed: bool,
+    digest_update_attempted: bool,
+    digest_updated: bool,
+    size_accumulation_attempted: bool,
+    size_accumulated: bool,
+    loop_continued: bool,
+    error_propagated: bool,
+}
+
+priv fn version_copy_and_hash_bytes_chunk_projection(
+    read_ok: bool,
+    read_empty: bool,
+    write_ok: bool,
+    digest_supplied: bool,
+    size_supplied: bool
+) -> VersionCopyHashChunkProjection {
+    let read_attempted = true
+    let read_succeeded = read_attempted && read_ok
+    let read_failed = read_attempted && !read_ok
+    let loop_exhausted = read_succeeded && read_empty
+    let write_attempted = read_succeeded && !read_empty
+    let write_succeeded = write_attempted && write_ok
+    let write_failed = write_attempted && !write_ok
+    let digest_update_attempted = write_succeeded
+    let digest_updated = digest_update_attempted
+    let size_accumulation_attempted = digest_updated
+    let size_accumulated = size_accumulation_attempted
+    let loop_continued = size_accumulated
+    let error_propagated = read_failed || write_failed
+    return VersionCopyHashChunkProjection {
+        read_ok: read_ok,
+        read_empty: read_empty,
+        write_ok: write_ok,
+        digest_supplied: digest_supplied,
+        size_supplied: size_supplied,
+        read_attempted: read_attempted,
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        loop_exhausted: loop_exhausted,
+        write_attempted: write_attempted,
+        write_succeeded: write_succeeded,
+        write_failed: write_failed,
+        digest_update_attempted: digest_update_attempted,
+        digest_updated: digest_updated,
+        size_accumulation_attempted: size_accumulation_attempted,
+        size_accumulated: size_accumulated,
+        loop_continued: loop_continued,
+        error_propagated: error_propagated,
+    }
+}
+
 // Pure data projection of native/src/versions.rs copy_and_hash wrapper.
 // Caller-supplied copy-ok/size/fingerprint-hex outcomes are data only and keep
 // copy_and_hash_bytes, input.read, output.write_all, Sha256, sha256_hex,
