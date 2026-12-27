@@ -1089,3 +1089,39 @@ priv fn version_snapshot_retention_outcome_projection(
         removed_orphan_archives: retention_orphans,
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// post-archive tree-change gate. Caller-supplied archive-write/tree-read/
+// tree-comparison state keeps project rereads, ZIP creation/syncing,
+// filesystem, and App effects out. project_changed_rejected represents
+// Err(project_changed()) as data only; archive_sync_attempted represents
+// archive.as_file().sync_all() as data only; neither effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotTreeChangeProjection {
+    archive_written: bool,
+    tree_rechecked: bool,
+    tree_read_succeeded: bool,
+    project_changed_rejected: bool,
+    archive_sync_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_tree_change_gate_projection(
+    archive_write_ok: bool,
+    tree_read_ok: bool,
+    tree_changed: bool
+) -> VersionSnapshotTreeChangeProjection {
+    let tree_rechecked = archive_write_ok
+    let tree_read_succeeded = tree_rechecked && tree_read_ok
+    let project_changed_rejected = tree_read_succeeded && tree_changed
+    let archive_sync_attempted = tree_read_succeeded && !tree_changed
+    let error_propagated = !archive_write_ok || (tree_rechecked && !tree_read_ok) || project_changed_rejected
+    return VersionSnapshotTreeChangeProjection {
+        archive_written: archive_write_ok,
+        tree_rechecked: tree_rechecked,
+        tree_read_succeeded: tree_read_succeeded,
+        project_changed_rejected: project_changed_rejected,
+        archive_sync_attempted: archive_sync_attempted,
+        error_propagated: error_propagated,
+    }
+}

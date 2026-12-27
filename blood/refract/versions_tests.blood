@@ -680,3 +680,22 @@ test "ports version snapshot retention-outcome selection data" {
     let backup_zero = version_snapshot_retention_outcome_projection(true, 0, 0)
     assert backup_zero.pruned_versions == 0 && backup_zero.removed_orphan_archives == 0
 }
+
+test "ports version snapshot post-archive tree-change gate data" {
+    let unchanged = version_snapshot_tree_change_gate_projection(true, true, false)
+    assert unchanged.archive_written && unchanged.tree_rechecked
+    assert unchanged.tree_read_succeeded && !unchanged.project_changed_rejected
+    assert unchanged.archive_sync_attempted && !unchanged.error_propagated
+    let changed = version_snapshot_tree_change_gate_projection(true, true, true)
+    assert changed.archive_written && changed.tree_rechecked
+    assert changed.tree_read_succeeded && changed.project_changed_rejected
+    assert !changed.archive_sync_attempted && changed.error_propagated
+    let read_failed = version_snapshot_tree_change_gate_projection(true, false, true)
+    assert read_failed.archive_written && read_failed.tree_rechecked
+    assert !read_failed.tree_read_succeeded && !read_failed.project_changed_rejected
+    assert !read_failed.archive_sync_attempted && read_failed.error_propagated
+    let archive_failed = version_snapshot_tree_change_gate_projection(false, true, true)
+    assert !archive_failed.archive_written && !archive_failed.tree_rechecked
+    assert !archive_failed.tree_read_succeeded && !archive_failed.project_changed_rejected
+    assert !archive_failed.archive_sync_attempted && archive_failed.error_propagated
+}
