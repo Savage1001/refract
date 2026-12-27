@@ -215,3 +215,24 @@ priv fn unix_file_stamp_value_projection(
         times: [(mtime_secs, mtime_nanos), (ctime_secs, ctime_nanos)],
     }
 }
+
+// Pure data projection of native/src/file_hash.rs Unix FileStamp::latest.
+// Caller-supplied times keep file.metadata, MetadataExt len/dev/ino/mode/mtime/ctime,
+// filesystem, path, and App effects out. Existing Windows FileStamp/file_stamp_latest
+// and HashMemo projections remain separate. newest represents the lexicographic
+// maximum of the two (seconds, nanos) pairs as data only; clamped_nanos represents
+// nanos.clamp(0, 999_999_999); the returned Timestamp represents
+// UNIX_EPOCH + Duration::new(...) as data only. No filesystem, path, metadata-reading,
+// or App effect is performed.
+priv fn unix_file_stamp_latest_projection(times: [(i64, i64); 2]) -> std.time.Timestamp {
+    let first = times[0]
+    let second = times[1]
+    let newest = if second.0 > first.0 || (second.0 == first.0 && second.1 > first.1) { second } else { first }
+    let seconds = newest.0
+    let nanos = newest.1
+    if seconds <= 0 { return std.time.Timestamp { ns: 0 } }
+    let clamped_nanos = nanos
+    if clamped_nanos < 0 { clamped_nanos = 0 }
+    if clamped_nanos > 999_999_999 { clamped_nanos = 999_999_999 }
+    std.time.Timestamp { ns: seconds * 1_000_000_000 + clamped_nanos }
+}

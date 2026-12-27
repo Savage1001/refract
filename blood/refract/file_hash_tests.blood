@@ -112,3 +112,16 @@ test "file stamp Unix value data" {
     assert negative_times.size == 10 && negative_times.identity == (7, 8, 9)
     assert negative_times.times == [(-5, -4), (-3, -2)]
 }
+
+test "file stamp Unix latest data" {
+    let newest_seconds = unix_file_stamp_latest_projection([(10, 20), (9, 30)])
+    assert newest_seconds.ns == 10_000_000_020
+    let newest_nanos = unix_file_stamp_latest_projection([(10, 20), (10, 30)])
+    assert newest_nanos.ns == 10_000_000_030
+    let negative_seconds = unix_file_stamp_latest_projection([(-5, -4), (-3, -2)])
+    assert negative_seconds.ns == 0
+    let negative_nanos = unix_file_stamp_latest_projection([(10, -5), (9, 0)])
+    assert negative_nanos.ns == 10_000_000_000
+    let high_nanos = unix_file_stamp_latest_projection([(10, 1_000_000_000), (9, 0)])
+    assert high_nanos.ns == 10_999_999_999
+}
