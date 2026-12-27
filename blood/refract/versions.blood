@@ -736,3 +736,23 @@ priv fn version_retention_pass_gate_projection(
     if journal_present || !referenced_read_ok || !versions_read_ok { return .Skip }
     .Pass
 }
+
+// Pure data projection of native/src/versions.rs write_snapshot_archive Pass 2
+// fingerprint verification. Caller-supplied expected/actual size-and-digest state
+// keeps ZIP creation, file opening/hashing, filesystem, and App effects out.
+// Reject represents the project-changed decision as data only.
+@derive(Copy, std.Eq)
+priv enum VersionSnapshotPass2Gate {
+    Accept,
+    Reject,
+}
+
+priv fn version_snapshot_pass2_fingerprint_gate_projection(
+    expected_size: u64,
+    expected_digest: str,
+    actual_size: u64,
+    actual_digest: str
+) -> VersionSnapshotPass2Gate {
+    if expected_size == actual_size && expected_digest == actual_digest { return .Accept }
+    .Reject
+}

@@ -446,3 +446,10 @@ test "ports version retention-pass gate data" {
     assert version_retention_pass_gate_projection(false, true, false) is .Skip
     assert version_retention_pass_gate_projection(true, false, false) is .Skip
 }
+
+test "ports version snapshot pass-2 fingerprint gate data" {
+    assert version_snapshot_pass2_fingerprint_gate_projection(3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") is .Accept
+    assert version_snapshot_pass2_fingerprint_gate_projection(3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 3, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") is .Reject
+    assert version_snapshot_pass2_fingerprint_gate_projection(3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 4, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") is .Reject
+    assert version_snapshot_pass2_fingerprint_gate_projection(3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 4, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") is .Reject
+}
