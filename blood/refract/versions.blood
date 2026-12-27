@@ -2043,6 +2043,51 @@ priv fn version_snapshot_new_version_directory_gate_projection(
 }
 
 // Pure data projection of native/src/versions.rs snapshot_project_inner
+// manifest-size-limit error detail. Caller-supplied record-size/error-kind/detail
+// outcomes are data only and keep serde_json::to_vec, io::Error::new, filesystem,
+// snapshot writing, and App effects out. size_exceeded represents records.len() >
+// MANIFEST_LIMIT as data only; invalid_data_kind/detail_matched/error_constructed/
+// error_returned represent the direct InvalidData Err branch and its fixed detail as
+// data only and are not gated by caller-supplied kind/detail flags; kind_supplied/
+// detail_supplied remain caller data only. Existing manifest size-limit
+// acceptance/rejection, serialization/staging, and generic error projections remain
+// separate; no serialization, error construction, filesystem, snapshot writing, or
+// App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotManifestSizeLimitErrorDetailProjection {
+    records_size: u64,
+    size_exceeded: bool,
+    kind_supplied: bool,
+    detail_supplied: bool,
+    invalid_data_kind: bool,
+    detail_matched: bool,
+    error_constructed: bool,
+    error_returned: bool,
+}
+
+priv fn version_snapshot_manifest_size_limit_error_detail_projection(
+    records_size: u64,
+    kind_supplied: bool,
+    detail_supplied: bool
+) -> VersionSnapshotManifestSizeLimitErrorDetailProjection {
+    let size_exceeded = records_size > 4_194_304
+    let invalid_data_kind = size_exceeded
+    let detail_matched = size_exceeded
+    let error_constructed = size_exceeded
+    let error_returned = size_exceeded
+    return VersionSnapshotManifestSizeLimitErrorDetailProjection {
+        records_size: records_size,
+        size_exceeded: size_exceeded,
+        kind_supplied: kind_supplied,
+        detail_supplied: detail_supplied,
+        invalid_data_kind: invalid_data_kind,
+        detail_matched: detail_matched,
+        error_constructed: error_constructed,
+        error_returned: error_returned,
+    }
+}
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
 // manifest size-limit rejection error gate. Caller-supplied record-size state
 // keeps serde_json::to_vec, tempfile staging/writing/syncing, filesystem, and
 // App effects out. Existing manifest size-limit acceptance, serialization, and

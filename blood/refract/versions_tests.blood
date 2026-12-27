@@ -1101,6 +1101,29 @@ test "ports version snapshot new-version directory error gate data" {
     assert directory_failed.error_propagated
 }
 
+test "ports version snapshot inner manifest-size-limit error-detail data projection" {
+    let ready = version_snapshot_manifest_size_limit_error_detail_projection(4_194_305, true, true)
+    assert ready.records_size == 4_194_305 && ready.size_exceeded
+    assert ready.kind_supplied && ready.detail_supplied
+    assert ready.invalid_data_kind && ready.detail_matched && ready.error_constructed && ready.error_returned
+    let at_limit = version_snapshot_manifest_size_limit_error_detail_projection(4_194_304, true, true)
+    assert at_limit.records_size == 4_194_304 && !at_limit.size_exceeded
+    assert at_limit.kind_supplied && at_limit.detail_supplied
+    assert !at_limit.invalid_data_kind && !at_limit.detail_matched && !at_limit.error_constructed && !at_limit.error_returned
+    let kind_unsupplied = version_snapshot_manifest_size_limit_error_detail_projection(4_194_305, false, true)
+    assert kind_unsupplied.size_exceeded && !kind_unsupplied.kind_supplied && kind_unsupplied.detail_supplied
+    assert kind_unsupplied.invalid_data_kind && kind_unsupplied.detail_matched && kind_unsupplied.error_constructed && kind_unsupplied.error_returned
+    let detail_unsupplied = version_snapshot_manifest_size_limit_error_detail_projection(4_194_305, true, false)
+    assert detail_unsupplied.size_exceeded && detail_unsupplied.kind_supplied && !detail_unsupplied.detail_supplied
+    assert detail_unsupplied.invalid_data_kind && detail_unsupplied.detail_matched && detail_unsupplied.error_constructed && detail_unsupplied.error_returned
+    let both_unsupplied = version_snapshot_manifest_size_limit_error_detail_projection(18446744073709551615, false, false)
+    assert both_unsupplied.size_exceeded && !both_unsupplied.kind_supplied && !both_unsupplied.detail_supplied
+    assert both_unsupplied.invalid_data_kind && both_unsupplied.detail_matched && both_unsupplied.error_constructed && both_unsupplied.error_returned
+    let zero = version_snapshot_manifest_size_limit_error_detail_projection(0, false, false)
+    assert zero.records_size == 0 && !zero.size_exceeded
+    assert !zero.invalid_data_kind && !zero.detail_matched && !zero.error_constructed && !zero.error_returned
+}
+
 test "ports version snapshot manifest size-limit rejection error gate data" {
     let at_limit = version_snapshot_manifest_size_limit_error_gate_projection(4_194_304)
     assert at_limit.within_limit && at_limit.staging_attempted && !at_limit.error_propagated
