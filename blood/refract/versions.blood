@@ -1453,3 +1453,34 @@ priv fn version_snapshot_fingerprint_record_serialization_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// layout serialization error gate. Caller-supplied serialization outcome keeps
+// serde_json::to_vec, digest prefix/layout updates, fingerprint scanning,
+// filesystem, and App effects out. Existing snapshot_layout_json,
+// snapshot_digest_v2, fingerprint-record serialization, and manifest
+// serialization gates remain separate. digest_update_attempted and
+// fingerprint_scan_attempted represent native data only; error_propagated is
+// data only; no serialization, digest update, fingerprint scan, or error effect
+// is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotLayoutSerializationProjection {
+    serialization_succeeded: bool,
+    digest_update_attempted: bool,
+    fingerprint_scan_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_layout_serialization_gate_projection(
+    serialization_ok: bool
+) -> VersionSnapshotLayoutSerializationProjection {
+    let digest_update_attempted = serialization_ok
+    let fingerprint_scan_attempted = digest_update_attempted
+    let error_propagated = !serialization_ok
+    return VersionSnapshotLayoutSerializationProjection {
+        serialization_succeeded: serialization_ok,
+        digest_update_attempted: digest_update_attempted,
+        fingerprint_scan_attempted: fingerprint_scan_attempted,
+        error_propagated: error_propagated,
+    }
+}

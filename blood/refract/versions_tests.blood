@@ -858,3 +858,12 @@ test "ports version snapshot fingerprint-record serialization error gate data" {
     assert !serialization_failed.serialization_succeeded && !serialization_failed.digest_update_attempted
     assert !serialization_failed.fingerprint_recorded && serialization_failed.error_propagated
 }
+
+test "ports version snapshot layout serialization error gate data" {
+    let serialization_succeeded = version_snapshot_layout_serialization_gate_projection(true)
+    assert serialization_succeeded.serialization_succeeded && serialization_succeeded.digest_update_attempted
+    assert serialization_succeeded.fingerprint_scan_attempted && !serialization_succeeded.error_propagated
+    let serialization_failed = version_snapshot_layout_serialization_gate_projection(false)
+    assert !serialization_failed.serialization_succeeded && !serialization_failed.digest_update_attempted
+    assert !serialization_failed.fingerprint_scan_attempted && serialization_failed.error_propagated
+}
