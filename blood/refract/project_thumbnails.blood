@@ -936,3 +936,83 @@ priv fn project_thumbnail_commit_cache_serialized(
     }
     return result
 }
+
+// Disk-state projection of native initial load, partial merge, and finish_scan.
+// Caller-supplied entries and decode gates keep GPUI image release, windows, painting,
+// rasterization, and App effects out; persisted records remain the save baseline.
+priv struct ProjectThumbnailDiskLiveState {
+    entries: std.Map<str, ProjectThumbnailCacheEntry>,
+    persisted: std.Map<str, ProjectThumbnailCacheRecordDisk>,
+    loaded: bool,
+    migrated_from_legacy: bool,
+}
+
+priv fn project_thumbnail_copy_entries(
+    source: std.Map<str, ProjectThumbnailCacheEntry>
+) -> std.Map<str, ProjectThumbnailCacheEntry> {
+    let copied = std.Map<str, ProjectThumbnailCacheEntry>.new()
+    let keys = source.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let found = source.lookup_str(id)
+        if found is .Some(entry) {
+            copied.insert(id.clone(), entry.clone())
+        }
+        index += 1
+    }
+    copied
+}
+
+priv fn project_thumbnail_disk_state_from_loaded(
+    loaded: ProjectThumbnailLoadedCache
+) -> ProjectThumbnailDiskLiveState {
+    return ProjectThumbnailDiskLiveState {
+        entries: project_thumbnail_copy_entries(loaded.entries),
+        persisted: project_thumbnail_persisted_records_disk(loaded.entries),
+        loaded: true,
+        migrated_from_legacy: loaded.migrated_from_legacy,
+    }
+}
+
+priv fn project_thumbnail_merge_entries_disk(
+    state: ProjectThumbnailDiskLiveState,
+    batch: std.Map<str, ProjectThumbnailCacheEntry>
+) -> ProjectThumbnailDiskLiveState {
+    let merged = project_thumbnail_copy_entries(state.entries)
+    let keys = batch.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let found = batch.lookup_str(id)
+        if found is .Some(entry) {
+            merged.insert(id.clone(), entry.clone())
+        }
+        index += 1
+    }
+    return ProjectThumbnailDiskLiveState {
+        entries: merged,
+        persisted: state.persisted.clone(),
+        loaded: true,
+        migrated_from_legacy: state.migrated_from_legacy,
+    }
+}
+
+priv fn project_thumbnail_finish_scan_disk(
+    state: ProjectThumbnailDiskLiveState,
+    scanned: std.Map<str, ProjectThumbnailCacheEntry>,
+    saved: bool
+) -> ProjectThumbnailDiskLiveState {
+    let persisted = if saved {
+        project_thumbnail_persisted_records_disk(scanned)
+    } else {
+        state.persisted.clone()
+    }
+    let migrated_from_legacy = if saved { false } else { state.migrated_from_legacy }
+    return ProjectThumbnailDiskLiveState {
+        entries: project_thumbnail_copy_entries(scanned),
+        persisted: persisted,
+        loaded: true,
+        migrated_from_legacy: migrated_from_legacy,
+    }
+}

@@ -553,3 +553,71 @@ test "serialized thumbnail commit rechecks cancellation under the save lock" {
         assert (std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
     }
 }
+
+test "thumbnail cancelled scan preserves migration and completed scan commits consistent disk baseline" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let cache_dir = home.join("cache")?
+        let legacy_path = home.join("legacy.json")?
+        let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+        let png_a: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        let png_b: Vec<u8> = [1, 2, 3, 4]
+        let legacy_records: Vec<ProjectThumbnailLegacyRecordDisk> = []
+        legacy_records.push(project_thumbnail_test_legacy_record("a", "iVBORw0KGgo="))
+        std.sys.write_text(
+            legacy_path,
+            std.json.encode<Vec<ProjectThumbnailLegacyRecordDisk>>(legacy_records)
+        )?
+        let decode_gates = std.Map<str, bool>.new()
+        decode_gates.insert("a", true)
+        decode_gates.insert("b", true)
+        let loaded = project_thumbnail_load_cache_io(cache_dir, legacy_path, decode_gates)
+        assert loaded.legacy_fallback && loaded.migrated_from_legacy && !loaded.split_reused
+        let initial = project_thumbnail_disk_state_from_loaded(loaded)
+        assert initial.loaded && initial.migrated_from_legacy
+            && initial.entries.len() == 1 && initial.persisted.len() == 1
+        let partial = std.Map<str, ProjectThumbnailCacheEntry>.new()
+        partial.insert("a", project_thumbnail_test_entry("a", stamp, "pdf-a", png_a))
+        partial.insert("b", project_thumbnail_test_entry("b", stamp, "pdf-b", png_b))
+        let merged = project_thumbnail_merge_entries_disk(initial, partial)
+        assert merged.loaded && merged.migrated_from_legacy
+            && merged.entries.len() == 2 && merged.persisted.len() == 1
+        assert (std.sys.Fs.exists(legacy_path)?? false)
+        assert !(std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+        let live_baseline = project_thumbnail_persisted_records_disk(merged.entries)
+        assert !project_thumbnail_cache_records_changed_disk(live_baseline, merged.entries)
+        let baseline_changed = project_thumbnail_cache_records_changed_disk(merged.persisted, merged.entries)
+        assert baseline_changed
+        assert project_thumbnail_should_save_projection(merged.migrated_from_legacy, baseline_changed)
+        let save_lock = std.sync.Mutex.new(())
+        let cancelled = std.sync.Atomic.new(true)
+        let skipped = project_thumbnail_commit_cache_serialized(
+            mut merged.persisted, save_lock, cancelled, cache_dir, legacy_path, ["a", "b"],
+            merged.entries, true
+        )
+        assert !skipped && merged.persisted.len() == 1
+        assert !(std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+        cancelled.store(false, std.sync.Ordering.Relaxed)
+        let scanned = std.Map<str, ProjectThumbnailCacheEntry>.new()
+        scanned.insert("a", project_thumbnail_test_entry("a", stamp, "pdf-a", png_a))
+        scanned.insert("b", project_thumbnail_test_entry("b", stamp, "pdf-b", png_b))
+        let saved = project_thumbnail_commit_cache_serialized(
+            mut merged.persisted, save_lock, cancelled, cache_dir, legacy_path, ["a", "b"],
+            scanned, true
+        )
+        assert saved && merged.persisted.len() == 2
+        assert (std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+        assert !(std.sys.Fs.exists(legacy_path)?? false)
+        let _lock_value = std.sync.Mutex.into_inner(move save_lock)
+        let finished = project_thumbnail_finish_scan_disk(merged, scanned, saved)
+        assert finished.loaded && !finished.migrated_from_legacy
+            && finished.entries.len() == 2 && finished.persisted.len() == 2
+        let expected_a = project_thumbnail_test_disk_record("a", stamp, "pdf-a", png_a)
+        let expected_b = project_thumbnail_test_disk_record("b", stamp, "pdf-b", png_b)
+        let loaded_split = project_thumbnail_load_split_cache(cache_dir, decode_gates)
+        assert loaded_split is .Some(loaded_entries) && loaded_entries.len() == 2
+            && (loaded_entries.lookup_str("a") is .Some(entry_a) && entry_a.record == expected_a)
+            && (loaded_entries.lookup_str("b") is .Some(entry_b) && entry_b.record == expected_b)
+    }
+}
