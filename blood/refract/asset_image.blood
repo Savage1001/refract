@@ -350,3 +350,36 @@ priv fn asset_image_pdf_bmp_le_i32_projection(
     let bits = asset_image_pdf_bmp_le_u32_projection(bytes)
     return bits.to_i32()
 }
+
+// Pure projection of native/src/asset_image.rs decode_pdf_bmp header acceptance/fallback gates.
+// Caller-supplied header fields keep PDF decoding, rasterization, GPUI images, and App
+// effects out. Header-invalid and unsupported-bpp inputs select the fallback gate.
+@derive(Copy, std.Eq)
+priv struct AssetImagePdfBmpHeaderProjection {
+    header_fallback: bool,
+    fallback_gate: bool,
+    bytes_per_pixel: u32,
+    accepted: bool,
+}
+
+priv fn asset_image_pdf_bmp_header_projection(
+    dib_size: u32,
+    raw_width: i32,
+    raw_height: i32,
+    planes: u16,
+    bits_per_pixel: u16,
+    compression: u32
+) -> AssetImagePdfBmpHeaderProjection {
+    let header_fallback = dib_size < 40 || raw_width <= 0 || raw_height == 0
+        || planes != 1 || compression != 0
+    let supported_bpp = bits_per_pixel == 24 || bits_per_pixel == 32
+    let fallback_gate = header_fallback || !supported_bpp
+    let bytes_per_pixel: u32 = if fallback_gate { 0 }
+        else if bits_per_pixel == 24 { 3 } else { 4 }
+    return AssetImagePdfBmpHeaderProjection {
+        header_fallback: header_fallback,
+        fallback_gate: fallback_gate,
+        bytes_per_pixel: bytes_per_pixel,
+        accepted: !fallback_gate,
+    }
+}

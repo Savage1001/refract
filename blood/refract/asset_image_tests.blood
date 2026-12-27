@@ -169,3 +169,36 @@ test "asset image PDF BMP little-endian readers match native" {
     let minus_one = asset_image_pdf_bmp_le_i32_projection([255, 255, 255, 255])
     assert minus_one == -1
 }
+
+test "asset image PDF BMP header gates match native" {
+    let bpp24 = asset_image_pdf_bmp_header_projection(40, 16, 16, 1, 24, 0)
+    assert !bpp24.header_fallback && !bpp24.fallback_gate
+        && bpp24.bytes_per_pixel == 3 && bpp24.accepted
+    let bpp32 = asset_image_pdf_bmp_header_projection(40, 16, 16, 1, 32, 0)
+    assert !bpp32.header_fallback && !bpp32.fallback_gate
+        && bpp32.bytes_per_pixel == 4 && bpp32.accepted
+    let negative_height = asset_image_pdf_bmp_header_projection(40, 16, -16, 1, 24, 0)
+    assert !negative_height.header_fallback && !negative_height.fallback_gate
+        && negative_height.bytes_per_pixel == 3 && negative_height.accepted
+    let short_dib = asset_image_pdf_bmp_header_projection(12, 16, 16, 1, 24, 0)
+    assert short_dib.header_fallback && short_dib.fallback_gate
+        && short_dib.bytes_per_pixel == 0 && !short_dib.accepted
+    let zero_width = asset_image_pdf_bmp_header_projection(40, 0, 16, 1, 24, 0)
+    assert zero_width.header_fallback && zero_width.fallback_gate
+        && zero_width.bytes_per_pixel == 0 && !zero_width.accepted
+    let negative_width = asset_image_pdf_bmp_header_projection(40, -1, 16, 1, 24, 0)
+    assert negative_width.header_fallback && negative_width.fallback_gate
+        && negative_width.bytes_per_pixel == 0 && !negative_width.accepted
+    let zero_height = asset_image_pdf_bmp_header_projection(40, 16, 0, 1, 24, 0)
+    assert zero_height.header_fallback && zero_height.fallback_gate
+        && zero_height.bytes_per_pixel == 0 && !zero_height.accepted
+    let planes = asset_image_pdf_bmp_header_projection(40, 16, 16, 2, 24, 0)
+    assert planes.header_fallback && planes.fallback_gate
+        && planes.bytes_per_pixel == 0 && !planes.accepted
+    let compression = asset_image_pdf_bmp_header_projection(40, 16, 16, 1, 24, 1)
+    assert compression.header_fallback && compression.fallback_gate
+        && compression.bytes_per_pixel == 0 && !compression.accepted
+    let unsupported_bpp = asset_image_pdf_bmp_header_projection(40, 16, 16, 1, 16, 0)
+    assert !unsupported_bpp.header_fallback && unsupported_bpp.fallback_gate
+        && unsupported_bpp.bytes_per_pixel == 0 && !unsupported_bpp.accepted
+}
