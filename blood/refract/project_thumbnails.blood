@@ -755,6 +755,34 @@ priv fn project_thumbnail_atomic_write_sync_persist_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs atomic-write parent selection.
+// Role 0 is no parent, role 1 is a present nonempty parent, and role 2 is a
+// present empty parent; other roles are invalid. Roles 0 and 2 select the default
+// "."; role 1 uses the caller-supplied parent. Path decoding, directory creation,
+// staging, and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailAtomicParentDecisionProjection {
+    parent_gate: bool,
+    use_default: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_atomic_parent_decision_projection(
+    parent_role: u64
+) -> ProjectThumbnailAtomicParentDecisionProjection {
+    let absent = parent_role == 0
+    let present_nonempty = parent_role == 1
+    let present_empty = parent_role == 2
+    let valid = absent || present_nonempty || present_empty
+    let parent_gate = valid && present_nonempty
+    let use_default = valid && (absent || present_empty)
+    return ProjectThumbnailAtomicParentDecisionProjection {
+        parent_gate: parent_gate,
+        use_default: use_default,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs raster request and decode-limit
 // numeric data. Rasterization, decoding, cache I/O, window, painting, and App effects are
 // not implied.

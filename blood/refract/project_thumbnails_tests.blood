@@ -416,6 +416,19 @@ test "ports project thumbnail atomic write sync persist decision data" {
         && ignored.error_propagated && ignored.valid
 }
 
+test "ports project thumbnail atomic write parent selection decision data" {
+    let absent = project_thumbnail_atomic_parent_decision_projection(0)
+    assert !absent.parent_gate && absent.use_default && absent.valid
+    let present = project_thumbnail_atomic_parent_decision_projection(1)
+    assert present.parent_gate && !present.use_default && present.valid
+    let empty = project_thumbnail_atomic_parent_decision_projection(2)
+    assert !empty.parent_gate && empty.use_default && empty.valid
+    let invalid = project_thumbnail_atomic_parent_decision_projection(3)
+    assert !invalid.parent_gate && !invalid.use_default && !invalid.valid
+    let other_invalid = project_thumbnail_atomic_parent_decision_projection(99)
+    assert !other_invalid.parent_gate && !other_invalid.use_default && !other_invalid.valid
+}
+
 test "ports project thumbnail raster and decode limit data" {
     assert PROJECT_THUMBNAIL_RASTER_LIMIT == 320
     assert PROJECT_THUMBNAIL_CACHE_BYTES == 2_000_000
