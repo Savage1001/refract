@@ -119,3 +119,14 @@ test "ports compile preview visibility gate data" {
     assert !compile_preview_visible(false, false, true)
     assert !compile_preview_visible(false, false, false)
 }
+
+test "ports compile outcome generation wrapping data" {
+    let initial = compile_set_outcome_projection(0, true)
+    assert initial.outcome_present && initial.generation == 1
+    let present = compile_set_outcome_projection(41, true)
+    assert present.outcome_present && present.generation == 42
+    let absent = compile_set_outcome_projection(7, false)
+    assert !absent.outcome_present && absent.generation == 8
+    let wrapped = compile_set_outcome_projection(std.u64.MAX, true)
+    assert wrapped.outcome_present && wrapped.generation == 0
+}

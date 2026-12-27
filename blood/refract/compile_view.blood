@@ -212,3 +212,24 @@ priv fn compile_banner_fraction(banner: CompileBanner, now: f32) -> Option<f32> 
 priv fn compile_preview_visible(retained: bool, compiling: bool, queued: bool) -> bool {
     retained && (compiling || queued)
 }
+
+// Pure data projection of native/src/compile_view.rs WorkspaceBuild::set_outcome.
+// Caller-supplied outcome presence and generation keep GPUI, painting, PDF,
+// and App effects out.
+@derive(Copy, std.Eq)
+priv struct CompileOutcomeProjection {
+    outcome_present: bool,
+    generation: u64,
+}
+
+@overflow(wrap)
+priv fn compile_outcome_generation_increment(value: u64) -> u64 {
+    value.wrapping_add(1)
+}
+
+priv fn compile_set_outcome_projection(generation: u64, outcome_present: bool) -> CompileOutcomeProjection {
+    CompileOutcomeProjection {
+        outcome_present: outcome_present,
+        generation: compile_outcome_generation_increment(generation),
+    }
+}
