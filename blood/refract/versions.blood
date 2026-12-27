@@ -2233,6 +2233,43 @@ priv fn version_snapshot_fingerprint_record_serialization_gate_projection(
 }
 
 // Pure data projection of native/src/versions.rs snapshot_project_inner
+// layout value construction. Caller-supplied directories/root-file outcomes
+// are data only and keep serde_json::json!, JSON serialization, digest updates,
+// fingerprint scanning, filesystem, and App effects out.
+// construction_attempted/layout_constructed/serialization_ready represent the
+// infallible layout value and serialization readiness as data only and remain
+// unconditional; directories_supplied/root_file_supplied are caller-supplied
+// data and do not gate those native results. Existing generic SnapshotLayout/
+// snapshot_layout_json, layout serialization error gate, digest initialization/
+// prefix update, and fingerprint-record serialization projections remain
+// separate; no JSON value construction, serialization, digest update,
+// fingerprint scanning, filesystem, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotInnerLayoutConstructionProjection {
+    directories_supplied: bool,
+    root_file_supplied: bool,
+    construction_attempted: bool,
+    layout_constructed: bool,
+    serialization_ready: bool,
+}
+
+priv fn version_snapshot_inner_layout_construction_projection(
+    directories_supplied: bool,
+    root_file_supplied: bool
+) -> VersionSnapshotInnerLayoutConstructionProjection {
+    let construction_attempted = true
+    let layout_constructed = construction_attempted
+    let serialization_ready = layout_constructed
+    return VersionSnapshotInnerLayoutConstructionProjection {
+        directories_supplied: directories_supplied,
+        root_file_supplied: root_file_supplied,
+        construction_attempted: construction_attempted,
+        layout_constructed: layout_constructed,
+        serialization_ready: serialization_ready,
+    }
+}
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
 // digest initialization. Caller-supplied digest/prefix outcomes are data only
 // and keep Sha256::new, hashing, digest.update, serde_json::to_vec(layout),
 // fingerprint scanning, filesystem, and App effects out.
