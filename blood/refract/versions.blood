@@ -331,6 +331,38 @@ priv fn version_tree_from_project_read_gate_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs VersionTree::from_project
+// default tree initialization. Caller-supplied files/directories outcomes are
+// data only and keep vector construction, project-entry reading, sorting,
+// filesystem, and App effects out.
+// default_initialized/visit_ready represent Self::default() and visit readiness
+// as data only and remain unconditional; files_supplied/directories_supplied
+// are caller-supplied data and do not gate those native results. Existing
+// read_project_entries gate, visit/tree-collection, UTF-16 sorting, and final
+// Ok(tree) projections remain separate; no vector construction, project-entry
+// reading, sorting, filesystem, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionTreeDefaultProjection {
+    files_supplied: bool,
+    directories_supplied: bool,
+    default_initialized: bool,
+    visit_ready: bool,
+}
+
+priv fn version_tree_from_project_default_projection(
+    files_supplied: bool,
+    directories_supplied: bool
+) -> VersionTreeDefaultProjection {
+    let default_initialized = true
+    let visit_ready = default_initialized
+    return VersionTreeDefaultProjection {
+        files_supplied: files_supplied,
+        directories_supplied: directories_supplied,
+        default_initialized: default_initialized,
+        visit_ready: visit_ready,
+    }
+}
+
 priv fn version_id_from_name(name: str) -> Option<str> {
     let id = name.strip_suffix(".json")?? ""
     if !is_project_id(id) { return .None }
