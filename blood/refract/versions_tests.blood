@@ -113,6 +113,34 @@ test "computes the reference v2 snapshot digest" {
     assert snapshot_digest_v2(snapshot_layout_json(layout), files) == "d690beaf2f07012b0e311148d5550d90bd8784bd1b150a520f92c7931c863578"
 }
 
+test "ports version VersionTree from_project visit/tree-collection data projection" {
+    let directory = version_tree_from_project_visit_projection(true, true, true)
+    assert directory.nodes_remaining && directory.children_present && directory.path_supplied
+    assert directory.directory_pushed && !directory.file_pushed
+    assert directory.visit_attempted && directory.visit_continued && directory.node_completed
+    assert !directory.nodes_exhausted
+    let file = version_tree_from_project_visit_projection(true, false, true)
+    assert file.nodes_remaining && !file.children_present && file.path_supplied
+    assert !file.directory_pushed && file.file_pushed
+    assert file.visit_attempted && !file.visit_continued && file.node_completed
+    assert !file.nodes_exhausted
+    let path_missing = version_tree_from_project_visit_projection(true, true, false)
+    assert path_missing.nodes_remaining && path_missing.children_present && !path_missing.path_supplied
+    assert path_missing.directory_pushed && !path_missing.file_pushed
+    assert path_missing.visit_attempted && path_missing.visit_continued && path_missing.node_completed
+    assert !path_missing.nodes_exhausted
+    let exhausted = version_tree_from_project_visit_projection(false, true, true)
+    assert !exhausted.nodes_remaining && exhausted.children_present && exhausted.path_supplied
+    assert !exhausted.directory_pushed && !exhausted.file_pushed
+    assert !exhausted.visit_attempted && !exhausted.visit_continued && !exhausted.node_completed
+    assert exhausted.nodes_exhausted
+    let exhausted_file = version_tree_from_project_visit_projection(false, false, false)
+    assert !exhausted_file.nodes_remaining && !exhausted_file.children_present && !exhausted_file.path_supplied
+    assert !exhausted_file.directory_pushed && !exhausted_file.file_pushed
+    assert !exhausted_file.visit_attempted && !exhausted_file.visit_continued && !exhausted_file.node_completed
+    assert exhausted_file.nodes_exhausted
+}
+
 test "checks the next snapshot sequence" {
     assert (next_version_sequence(.None)?? 0) == 1
     assert (next_version_sequence(.Some(7))?? 0) == 8

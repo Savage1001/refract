@@ -167,6 +167,54 @@ priv struct SnapshotFile {
     fingerprint: str,
 }
 
+// Pure data projection of native/src/versions.rs VersionTree::from_project
+// visit/tree collection. Caller-supplied node/children/path outcomes are data
+// only and keep read_project_entries, recursive visit, vector pushes, path
+// construction, sorting, filesystem, and App effects out.
+// directory_pushed/file_pushed represent the native directory/file collection
+// branches as data only; visit_attempted/visit_continued/node_completed and
+// nodes_exhausted represent for-loop and recursive continuation as data only.
+// Caller-supplied path data does not gate those infallible native results.
+// Existing read_project_entries, compare_project UTF-16 ordering, and snapshot
+// input gates remain separate; no project-entry reading, recursive visit,
+// vector push, path construction, sorting, filesystem, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionTreeVisitProjection {
+    nodes_remaining: bool,
+    children_present: bool,
+    path_supplied: bool,
+    directory_pushed: bool,
+    file_pushed: bool,
+    visit_attempted: bool,
+    visit_continued: bool,
+    node_completed: bool,
+    nodes_exhausted: bool,
+}
+
+priv fn version_tree_from_project_visit_projection(
+    nodes_remaining: bool,
+    children_present: bool,
+    path_supplied: bool
+) -> VersionTreeVisitProjection {
+    let directory_pushed = nodes_remaining && children_present
+    let file_pushed = nodes_remaining && !children_present
+    let visit_attempted = nodes_remaining
+    let visit_continued = directory_pushed
+    let node_completed = visit_attempted
+    let nodes_exhausted = !nodes_remaining
+    return VersionTreeVisitProjection {
+        nodes_remaining: nodes_remaining,
+        children_present: children_present,
+        path_supplied: path_supplied,
+        directory_pushed: directory_pushed,
+        file_pushed: file_pushed,
+        visit_attempted: visit_attempted,
+        visit_continued: visit_continued,
+        node_completed: node_completed,
+        nodes_exhausted: nodes_exhausted,
+    }
+}
+
 priv fn version_id_from_name(name: str) -> Option<str> {
     let id = name.strip_suffix(".json")?? ""
     if !is_project_id(id) { return .None }
