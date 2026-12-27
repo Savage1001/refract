@@ -481,3 +481,15 @@ test "ports version snapshot compression-option data" {
     assert version_snapshot_compression_option_projection(.Some("png2")) is .DeflatedLevel1
     assert version_snapshot_compression_option_projection(.None) is .DeflatedLevel1
 }
+
+test "ports version snapshot dedup-branch data" {
+    assert version_snapshot_dedup_branch_projection(true, true, true, true, false, false) is .Dedup
+    assert version_snapshot_dedup_branch_projection(false, true, true, true, false, false) is .Write
+    assert version_snapshot_dedup_branch_projection(true, false, true, true, false, false) is .Write
+    assert version_snapshot_dedup_branch_projection(true, true, false, true, false, false) is .VersionsDirError
+    assert version_snapshot_dedup_branch_projection(true, true, true, false, false, false) is .Write
+    assert version_snapshot_dedup_branch_projection(true, true, true, true, true, false) is .Write
+    assert version_snapshot_dedup_branch_projection(true, true, true, true, true, true) is .Dedup
+    assert version_snapshot_dedup_branch_projection(false, true, false, true, false, false) is .Write
+    assert version_snapshot_dedup_branch_projection(true, false, false, true, false, false) is .Write
+}

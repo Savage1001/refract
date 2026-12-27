@@ -783,3 +783,29 @@ priv fn version_snapshot_compression_option_projection(
     }
     .DeflatedLevel1
 }
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// deduplicated-snapshot branch. Caller-supplied latest/digest/versions-dir/
+// archive/open state keeps retention, new-version writing, filesystem, and App
+// effects separate. VersionsDirError represents the propagated error as data only.
+@derive(Copy, std.Eq)
+priv enum VersionSnapshotDedupBranch {
+    Dedup,
+    Write,
+    VersionsDirError,
+}
+
+priv fn version_snapshot_dedup_branch_projection(
+    latest_present: bool,
+    digest_matches: bool,
+    versions_dir_ok: bool,
+    archive_regular_file: bool,
+    verify_existing: bool,
+    restore_open_ok: bool
+) -> VersionSnapshotDedupBranch {
+    if !latest_present || !digest_matches { return .Write }
+    if !versions_dir_ok { return .VersionsDirError }
+    if !archive_regular_file { return .Write }
+    if verify_existing && !restore_open_ok { return .Write }
+    .Dedup
+}
