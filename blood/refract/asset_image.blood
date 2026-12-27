@@ -269,3 +269,22 @@ priv fn asset_image_svg_bitmap_gate_projection(
         accepted: bitmap_buffer_present,
     }
 }
+
+// Pure projection of native/src/asset_image.rs render_svg and render_svg_icon parse gates.
+// Caller-supplied tree presence keeps SVG parsing, rasterization, GPUI images, and App
+// effects out. A missing parsed tree is rejected; a present tree is accepted.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgParseGateProjection {
+    parse_rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_svg_parse_gate_projection(
+    svg_tree_present: bool
+) -> AssetImageSvgParseGateProjection {
+    let parse_rejected = !svg_tree_present
+    return AssetImageSvgParseGateProjection {
+        parse_rejected: parse_rejected,
+        accepted: svg_tree_present,
+    }
+}

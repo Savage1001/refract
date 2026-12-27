@@ -131,3 +131,10 @@ test "asset image SVG bitmap buffer gates match native" {
     assert accepted.width == 2 && accepted.height == 1
         && !accepted.bitmap_rejected && accepted.accepted
 }
+
+test "asset image SVG parse gates match native" {
+    let rejected = asset_image_svg_parse_gate_projection(false)
+    assert rejected.parse_rejected && !rejected.accepted
+    let accepted = asset_image_svg_parse_gate_projection(true)
+    assert !accepted.parse_rejected && accepted.accepted
+}
