@@ -1503,3 +1503,48 @@ test "ports version compare-project input error-gate data projection" {
     assert tree_failure.tree_read_attempted && !tree_failure.tree_read_succeeded && tree_failure.tree_read_failed
     assert !tree_failure.collections_ready && tree_failure.error_propagated
 }
+
+test "ports version compare-project file-loop error-gate data projection" {
+    let ready = version_compare_file_error_projection(true, true, true, true, true, true, true, true, true, true)
+    assert ready.previous_file_attempted && ready.previous_file_succeeded && !ready.previous_file_failed
+    assert ready.source_path_attempted && ready.source_path_succeeded && !ready.source_path_failed
+    assert ready.local_open_attempted && ready.local_open_succeeded && !ready.local_open_failed
+    assert ready.metadata_attempted && ready.metadata_succeeded && !ready.metadata_failed
+    assert ready.before_hash_attempted && ready.before_hash_succeeded && !ready.before_hash_failed
+    assert ready.now_hash_attempted && ready.now_hash_succeeded && !ready.now_hash_failed && !ready.error_propagated
+    let previous_error = version_compare_file_error_projection(true, false, true, true, true, true, true, true, true, true)
+    assert previous_error.previous_file_attempted && !previous_error.previous_file_succeeded && previous_error.previous_file_failed
+    assert !previous_error.source_path_attempted && !previous_error.local_open_attempted
+    assert !previous_error.metadata_attempted && !previous_error.before_hash_attempted && !previous_error.now_hash_attempted
+    assert previous_error.error_propagated
+    let source_error = version_compare_file_error_projection(false, true, true, false, true, true, true, true, true, true)
+    assert !source_error.previous_file_attempted && !source_error.previous_file_failed
+    assert source_error.source_path_attempted && !source_error.source_path_succeeded && source_error.source_path_failed
+    assert !source_error.local_open_attempted && !source_error.metadata_attempted && source_error.error_propagated
+    let local_error = version_compare_file_error_projection(false, true, true, true, false, true, true, true, true, true)
+    assert local_error.source_path_attempted && local_error.source_path_succeeded && !local_error.source_path_failed
+    assert local_error.local_open_attempted && !local_error.local_open_succeeded && local_error.local_open_failed
+    assert !local_error.metadata_attempted && local_error.error_propagated
+    let deleted = version_compare_file_error_projection(true, true, false, true, true, true, true, true, true, true)
+    assert deleted.previous_file_attempted && deleted.previous_file_succeeded
+    assert !deleted.source_path_attempted && !deleted.local_open_attempted
+    assert !deleted.metadata_attempted && !deleted.before_hash_attempted && !deleted.now_hash_attempted && !deleted.error_propagated
+    let skipped = version_compare_file_error_projection(false, true, false, true, true, true, true, true, true, true)
+    assert !skipped.previous_file_attempted && !skipped.source_path_attempted && !skipped.local_open_attempted
+    assert !skipped.metadata_attempted && !skipped.before_hash_attempted && !skipped.now_hash_attempted && !skipped.error_propagated
+    let metadata_error = version_compare_file_error_projection(true, true, true, true, true, false, true, true, true, true)
+    assert metadata_error.metadata_attempted && !metadata_error.metadata_succeeded && metadata_error.metadata_failed
+    assert !metadata_error.before_hash_attempted && !metadata_error.now_hash_attempted && metadata_error.error_propagated
+    let size_mismatch = version_compare_file_error_projection(true, true, true, true, true, true, false, true, true, true)
+    assert size_mismatch.metadata_attempted && size_mismatch.metadata_succeeded
+    assert !size_mismatch.before_hash_attempted && !size_mismatch.now_hash_attempted && !size_mismatch.error_propagated
+    let before_hash_error = version_compare_file_error_projection(true, true, true, true, true, true, true, false, true, true)
+    assert before_hash_error.before_hash_attempted && !before_hash_error.before_hash_succeeded && before_hash_error.before_hash_failed
+    assert !before_hash_error.now_hash_attempted && before_hash_error.error_propagated
+    let before_size_mismatch = version_compare_file_error_projection(true, true, true, true, true, true, true, true, false, true)
+    assert before_size_mismatch.before_hash_attempted && before_size_mismatch.before_hash_succeeded
+    assert !before_size_mismatch.now_hash_attempted && !before_size_mismatch.error_propagated
+    let now_hash_error = version_compare_file_error_projection(true, true, true, true, true, true, true, true, true, false)
+    assert now_hash_error.now_hash_attempted && !now_hash_error.now_hash_succeeded && now_hash_error.now_hash_failed
+    assert now_hash_error.error_propagated
+}

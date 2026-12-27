@@ -2897,3 +2897,94 @@ priv fn version_compare_project_input_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs compare_project file-loop error gates.
+// Caller-supplied previous/now presence and version-file/source-path/local-open/
+// metadata/hash outcomes keep version_file, source_path, open_local_file, metadata,
+// copy_and_hash, take/sink, filesystem, ZIP reading, hashing, set/sort, and App
+// effects out. Existing VersionCompareFileProjection retains changed/deleted/added,
+// unchanged/skipped, and size_error classification; folder/root mapping and input
+// error gates remain separate. attempted/succeeded/failed fields represent native
+// then/transpose/? outcomes as data only; error_propagated represents ? failures,
+// while size-error and hash-equality classification stay in the existing projection.
+// No filesystem, ZIP reading, hashing, set/sort, or App effect is performed.
+@derive(Copy)
+priv struct VersionCompareFileErrorProjection {
+    previous_file_attempted: bool,
+    previous_file_succeeded: bool,
+    previous_file_failed: bool,
+    source_path_attempted: bool,
+    source_path_succeeded: bool,
+    source_path_failed: bool,
+    local_open_attempted: bool,
+    local_open_succeeded: bool,
+    local_open_failed: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_failed: bool,
+    before_hash_attempted: bool,
+    before_hash_succeeded: bool,
+    before_hash_failed: bool,
+    now_hash_attempted: bool,
+    now_hash_succeeded: bool,
+    now_hash_failed: bool,
+    error_propagated: bool,
+}
+
+priv fn version_compare_file_error_projection(
+    previous_present: bool,
+    previous_file_ok: bool,
+    now_present: bool,
+    source_path_ok: bool,
+    local_open_ok: bool,
+    metadata_ok: bool,
+    size_matches: bool,
+    before_hash_ok: bool,
+    before_size_matches: bool,
+    now_hash_ok: bool
+) -> VersionCompareFileErrorProjection {
+    let previous_file_attempted = previous_present
+    let previous_file_succeeded = previous_file_attempted && previous_file_ok
+    let previous_file_failed = previous_file_attempted && !previous_file_ok
+    let previous_ready = !previous_file_failed
+    let source_path_attempted = now_present && previous_ready
+    let source_path_succeeded = source_path_attempted && source_path_ok
+    let source_path_failed = source_path_attempted && !source_path_ok
+    let local_open_attempted = source_path_succeeded
+    let local_open_succeeded = local_open_attempted && local_open_ok
+    let local_open_failed = local_open_attempted && !local_open_ok
+    let now_succeeded = now_present && local_open_succeeded
+    let both_present = previous_file_succeeded && now_succeeded
+    let metadata_attempted = both_present
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let size_checked = metadata_succeeded && size_matches
+    let before_hash_attempted = size_checked
+    let before_hash_succeeded = before_hash_attempted && before_hash_ok
+    let before_hash_failed = before_hash_attempted && !before_hash_ok
+    let now_hash_attempted = before_hash_succeeded && before_size_matches
+    let now_hash_succeeded = now_hash_attempted && now_hash_ok
+    let now_hash_failed = now_hash_attempted && !now_hash_ok
+    let error_propagated = previous_file_failed || source_path_failed || local_open_failed || metadata_failed || before_hash_failed || now_hash_failed
+    return VersionCompareFileErrorProjection {
+        previous_file_attempted: previous_file_attempted,
+        previous_file_succeeded: previous_file_succeeded,
+        previous_file_failed: previous_file_failed,
+        source_path_attempted: source_path_attempted,
+        source_path_succeeded: source_path_succeeded,
+        source_path_failed: source_path_failed,
+        local_open_attempted: local_open_attempted,
+        local_open_succeeded: local_open_succeeded,
+        local_open_failed: local_open_failed,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_failed: metadata_failed,
+        before_hash_attempted: before_hash_attempted,
+        before_hash_succeeded: before_hash_succeeded,
+        before_hash_failed: before_hash_failed,
+        now_hash_attempted: now_hash_attempted,
+        now_hash_succeeded: now_hash_succeeded,
+        now_hash_failed: now_hash_failed,
+        error_propagated: error_propagated,
+    }
+}
