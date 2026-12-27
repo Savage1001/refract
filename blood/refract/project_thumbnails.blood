@@ -1331,6 +1331,47 @@ priv fn project_thumbnail_png_deflate_dynamic_header_projection() -> ProjectThum
     }
 }
 
+// Pure RFC 1951 code-length sequence arithmetic. Caller-supplied encoded header
+// values keep bitstream reading, repeat expansion, dynamic Huffman generation,
+// LZ77, compression, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateCodeLengthSequenceProjection {
+    litlen_count: u64,
+    distance_count: u64,
+    total_count: u64,
+    boundary: u64,
+    repeat_cross_boundary: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_code_length_sequence_projection(
+    hlit_encoded: u64,
+    hdist_encoded: u64
+) -> ProjectThumbnailPngDeflateCodeLengthSequenceProjection {
+    let valid = hlit_encoded <= 29 && hdist_encoded <= 31
+    if !valid {
+        return ProjectThumbnailPngDeflateCodeLengthSequenceProjection {
+            litlen_count: 0,
+            distance_count: 0,
+            total_count: 0,
+            boundary: 0,
+            repeat_cross_boundary: false,
+            valid: false,
+        }
+    }
+    let litlen_count = hlit_encoded + 257
+    let distance_count = hdist_encoded + 1
+    let total_count = litlen_count + distance_count
+    return ProjectThumbnailPngDeflateCodeLengthSequenceProjection {
+        litlen_count: litlen_count,
+        distance_count: distance_count,
+        total_count: total_count,
+        boundary: litlen_count,
+        repeat_cross_boundary: true,
+        valid: true,
+    }
+}
+
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailPngDeflateBitsProjection {
     byte: u64,

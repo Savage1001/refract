@@ -691,6 +691,19 @@ test "ports project thumbnail PNG dynamic header field data" {
     assert header.code_length_order == expected
 }
 
+test "ports project thumbnail PNG dynamic code-length sequence data" {
+    let minimum = project_thumbnail_png_deflate_code_length_sequence_projection(0, 0)
+    assert minimum.valid && minimum.litlen_count == 257 && minimum.distance_count == 1 && minimum.total_count == 258 && minimum.boundary == 257 && minimum.repeat_cross_boundary
+    let middle = project_thumbnail_png_deflate_code_length_sequence_projection(1, 2)
+    assert middle.valid && middle.litlen_count == 258 && middle.distance_count == 3 && middle.total_count == 261 && middle.boundary == 258 && middle.repeat_cross_boundary
+    let maximum = project_thumbnail_png_deflate_code_length_sequence_projection(29, 31)
+    assert maximum.valid && maximum.litlen_count == 286 && maximum.distance_count == 32 && maximum.total_count == 318 && maximum.boundary == 286 && maximum.repeat_cross_boundary
+    let hlit_invalid = project_thumbnail_png_deflate_code_length_sequence_projection(30, 0)
+    assert !hlit_invalid.valid && hlit_invalid.litlen_count == 0 && hlit_invalid.distance_count == 0 && hlit_invalid.total_count == 0 && hlit_invalid.boundary == 0 && !hlit_invalid.repeat_cross_boundary
+    let hdist_invalid = project_thumbnail_png_deflate_code_length_sequence_projection(0, 32)
+    assert !hdist_invalid.valid && hdist_invalid.litlen_count == 0 && hdist_invalid.distance_count == 0 && hdist_invalid.total_count == 0 && hdist_invalid.boundary == 0 && !hdist_invalid.repeat_cross_boundary
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
