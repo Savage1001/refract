@@ -1975,3 +1975,21 @@ test "ports version integrity-error helper data projection" {
     assert both_unsupplied.invalid_data_kind && both_unsupplied.message_formatted
     assert both_unsupplied.error_constructed && both_unsupplied.error_returned
 }
+
+test "ports version compare file-name ordering data projection" {
+    let ready = version_compare_file_names_projection(true, true)
+    assert ready.union_supplied && ready.sorted_names_supplied
+    assert ready.union_completed && ready.sort_completed && ready.names_ready && ready.utf16_ordered
+    let union_unsupplied = version_compare_file_names_projection(false, true)
+    assert !union_unsupplied.union_supplied && union_unsupplied.sorted_names_supplied
+    assert union_unsupplied.union_completed && union_unsupplied.sort_completed
+    assert union_unsupplied.names_ready && union_unsupplied.utf16_ordered
+    let sorted_unsupplied = version_compare_file_names_projection(true, false)
+    assert sorted_unsupplied.union_supplied && !sorted_unsupplied.sorted_names_supplied
+    assert sorted_unsupplied.union_completed && sorted_unsupplied.sort_completed
+    assert sorted_unsupplied.names_ready && sorted_unsupplied.utf16_ordered
+    let both_unsupplied = version_compare_file_names_projection(false, false)
+    assert !both_unsupplied.union_supplied && !both_unsupplied.sorted_names_supplied
+    assert both_unsupplied.union_completed && both_unsupplied.sort_completed
+    assert both_unsupplied.names_ready && both_unsupplied.utf16_ordered
+}

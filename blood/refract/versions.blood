@@ -3830,3 +3830,39 @@ priv fn version_integrity_error_projection(
         error_returned: error_returned,
     }
 }
+
+// Pure data projection of native/src/versions.rs compare_project file-name
+// union/encode_utf16 ordering. Caller-supplied union/sorted-name outcomes are data
+// only and do not gate the infallible native union/sort result. They keep HashSet
+// union/collect, Vec sort_by, encode_utf16, filesystem, ZIP reading, file-change
+// classification, folder/root mapping, input gates, folder UTF-16 ordering, and App
+// effects out. union_completed/sort_completed/names_ready/utf16_ordered represent
+// native completion/ordering as data only; no set construction, sorting, or UTF-16
+// encoding is performed.
+@derive(Copy)
+priv struct VersionCompareFileNamesProjection {
+    union_supplied: bool,
+    sorted_names_supplied: bool,
+    union_completed: bool,
+    sort_completed: bool,
+    names_ready: bool,
+    utf16_ordered: bool,
+}
+
+priv fn version_compare_file_names_projection(
+    union_supplied: bool,
+    sorted_names_supplied: bool
+) -> VersionCompareFileNamesProjection {
+    let union_completed = true
+    let sort_completed = true
+    let names_ready = true
+    let utf16_ordered = true
+    return VersionCompareFileNamesProjection {
+        union_supplied: union_supplied,
+        sorted_names_supplied: sorted_names_supplied,
+        union_completed: union_completed,
+        sort_completed: sort_completed,
+        names_ready: names_ready,
+        utf16_ordered: utf16_ordered,
+    }
+}
