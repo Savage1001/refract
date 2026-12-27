@@ -1993,3 +1993,21 @@ test "ports version compare file-name ordering data projection" {
     assert both_unsupplied.union_completed && both_unsupplied.sort_completed
     assert both_unsupplied.names_ready && both_unsupplied.utf16_ordered
 }
+
+test "ports version compare folder ordering data projection" {
+    let ready = version_compare_folders_projection(true, true)
+    assert ready.difference_supplied && ready.sorted_folders_supplied
+    assert ready.difference_completed && ready.sort_completed && ready.folders_ready && ready.utf16_ordered
+    let difference_unsupplied = version_compare_folders_projection(false, true)
+    assert !difference_unsupplied.difference_supplied && difference_unsupplied.sorted_folders_supplied
+    assert difference_unsupplied.difference_completed && difference_unsupplied.sort_completed
+    assert difference_unsupplied.folders_ready && difference_unsupplied.utf16_ordered
+    let sorted_unsupplied = version_compare_folders_projection(true, false)
+    assert sorted_unsupplied.difference_supplied && !sorted_unsupplied.sorted_folders_supplied
+    assert sorted_unsupplied.difference_completed && sorted_unsupplied.sort_completed
+    assert sorted_unsupplied.folders_ready && sorted_unsupplied.utf16_ordered
+    let both_unsupplied = version_compare_folders_projection(false, false)
+    assert !both_unsupplied.difference_supplied && !both_unsupplied.sorted_folders_supplied
+    assert both_unsupplied.difference_completed && both_unsupplied.sort_completed
+    assert both_unsupplied.folders_ready && both_unsupplied.utf16_ordered
+}

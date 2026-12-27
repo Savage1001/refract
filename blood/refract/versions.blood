@@ -3866,3 +3866,40 @@ priv fn version_compare_file_names_projection(
         utf16_ordered: utf16_ordered,
     }
 }
+
+// Pure data projection of native/src/versions.rs compare_project folder
+// symmetric-difference/encode_utf16 ordering. Caller-supplied
+// symmetric-difference/sorted-folder outcomes are data only and do not gate the
+// infallible native symmetric-difference/sort result. They keep HashSet
+// symmetric_difference/collect, Vec sort_by, encode_utf16, filesystem, ZIP reading,
+// file-name UTF-16 ordering, folder/root mapping, input gates, root-document
+// projections, and App effects out. difference_completed/sort_completed/folders_ready/
+// utf16_ordered represent native completion/ordering as data only; no set
+// construction, sorting, or UTF-16 encoding is performed.
+@derive(Copy)
+priv struct VersionCompareFoldersProjection {
+    difference_supplied: bool,
+    sorted_folders_supplied: bool,
+    difference_completed: bool,
+    sort_completed: bool,
+    folders_ready: bool,
+    utf16_ordered: bool,
+}
+
+priv fn version_compare_folders_projection(
+    difference_supplied: bool,
+    sorted_folders_supplied: bool
+) -> VersionCompareFoldersProjection {
+    let difference_completed = true
+    let sort_completed = true
+    let folders_ready = true
+    let utf16_ordered = true
+    return VersionCompareFoldersProjection {
+        difference_supplied: difference_supplied,
+        sorted_folders_supplied: sorted_folders_supplied,
+        difference_completed: difference_completed,
+        sort_completed: sort_completed,
+        folders_ready: folders_ready,
+        utf16_ordered: utf16_ordered,
+    }
+}
