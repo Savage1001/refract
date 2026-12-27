@@ -1566,3 +1566,59 @@ test "ports version compare-lines input error-gate data projection" {
     assert !open_failure.open_version_succeeded && open_failure.open_version_failed
     assert !open_failure.source_selection_ready && open_failure.error_propagated
 }
+
+test "ports version compare-lines source-reading error-gate data projection" {
+    let ready = version_compare_lines_source_error_projection(true, true, true, true, true, true, true, true)
+    assert ready.previous_file_attempted && ready.previous_file_succeeded && !ready.previous_file_failed
+    assert ready.previous_read_attempted && ready.previous_read_succeeded && !ready.previous_read_failed
+    assert ready.source_path_attempted && ready.source_path_succeeded && !ready.source_path_failed
+    assert ready.local_open_attempted && ready.local_open_succeeded && !ready.local_open_failed
+    assert ready.metadata_attempted && ready.metadata_succeeded && !ready.metadata_failed
+    assert ready.now_read_attempted && ready.now_read_succeeded && !ready.now_read_failed
+    assert ready.sources_ready && !ready.error_propagated
+    let previous_file_error = version_compare_lines_source_error_projection(true, false, true, true, true, true, true, true)
+    assert previous_file_error.previous_file_attempted && !previous_file_error.previous_file_succeeded && previous_file_error.previous_file_failed
+    assert !previous_file_error.previous_read_attempted && !previous_file_error.source_path_attempted
+    assert !previous_file_error.local_open_attempted && !previous_file_error.metadata_attempted && !previous_file_error.now_read_attempted
+    assert !previous_file_error.sources_ready && previous_file_error.error_propagated
+    let previous_read_error = version_compare_lines_source_error_projection(true, true, false, true, true, true, true, true)
+    assert previous_read_error.previous_file_attempted && previous_read_error.previous_file_succeeded
+    assert previous_read_error.previous_read_attempted && !previous_read_error.previous_read_succeeded && previous_read_error.previous_read_failed
+    assert !previous_read_error.source_path_attempted && !previous_read_error.local_open_attempted
+    assert !previous_read_error.metadata_attempted && !previous_read_error.now_read_attempted
+    assert !previous_read_error.sources_ready && previous_read_error.error_propagated
+    let source_error = version_compare_lines_source_error_projection(false, true, true, true, false, true, true, true)
+    assert !source_error.previous_file_attempted && !source_error.previous_read_attempted
+    assert source_error.source_path_attempted && !source_error.source_path_succeeded && source_error.source_path_failed
+    assert !source_error.local_open_attempted && !source_error.metadata_attempted && !source_error.now_read_attempted
+    assert !source_error.sources_ready && source_error.error_propagated
+    let local_error = version_compare_lines_source_error_projection(false, true, true, true, true, false, true, true)
+    assert local_error.source_path_attempted && local_error.source_path_succeeded
+    assert local_error.local_open_attempted && !local_error.local_open_succeeded && local_error.local_open_failed
+    assert !local_error.metadata_attempted && !local_error.now_read_attempted
+    assert !local_error.sources_ready && local_error.error_propagated
+    let metadata_error = version_compare_lines_source_error_projection(false, true, true, true, true, true, false, true)
+    assert metadata_error.metadata_attempted && !metadata_error.metadata_succeeded && metadata_error.metadata_failed
+    assert !metadata_error.now_read_attempted && !metadata_error.sources_ready && metadata_error.error_propagated
+    let now_read_error = version_compare_lines_source_error_projection(false, true, true, true, true, true, true, false)
+    assert now_read_error.now_read_attempted && !now_read_error.now_read_succeeded && now_read_error.now_read_failed
+    assert !now_read_error.sources_ready && now_read_error.error_propagated
+    let previous_only = version_compare_lines_source_error_projection(true, true, true, false, true, true, true, true)
+    assert previous_only.previous_file_attempted && previous_only.previous_file_succeeded
+    assert previous_only.previous_read_attempted && previous_only.previous_read_succeeded
+    assert !previous_only.source_path_attempted && !previous_only.local_open_attempted
+    assert !previous_only.metadata_attempted && !previous_only.now_read_attempted
+    assert previous_only.sources_ready && !previous_only.error_propagated
+    let now_only = version_compare_lines_source_error_projection(false, true, true, true, true, true, true, true)
+    assert !now_only.previous_file_attempted && !now_only.previous_read_attempted
+    assert now_only.source_path_attempted && now_only.source_path_succeeded
+    assert now_only.local_open_attempted && now_only.local_open_succeeded
+    assert now_only.metadata_attempted && now_only.metadata_succeeded
+    assert now_only.now_read_attempted && now_only.now_read_succeeded
+    assert now_only.sources_ready && !now_only.error_propagated
+    let neither = version_compare_lines_source_error_projection(false, true, true, false, true, true, true, true)
+    assert !neither.previous_file_attempted && !neither.previous_read_attempted
+    assert !neither.source_path_attempted && !neither.local_open_attempted
+    assert !neither.metadata_attempted && !neither.now_read_attempted
+    assert neither.sources_ready && !neither.error_propagated
+}
