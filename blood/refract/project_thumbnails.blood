@@ -726,6 +726,57 @@ priv fn project_thumbnail_png_pixel_projection(
     return [blue, green, red, alpha]
 }
 
+// Pure projection of native PNG signature, IHDR layout, chunk kinds, and scanline
+// filter data. Big-endian conversion is data only; compression, CRC writing, PNG
+// output, rasterization, window, painting, and App effects are not implied.
+priv const PROJECT_THUMBNAIL_PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+priv const PROJECT_THUMBNAIL_PNG_IHDR_LEN: u64 = 13
+priv const PROJECT_THUMBNAIL_PNG_SCANLINE_FILTER: u8 = 0
+priv const PROJECT_THUMBNAIL_PNG_IHDR_KIND: [u8; 4] = [73, 72, 68, 82]
+priv const PROJECT_THUMBNAIL_PNG_IDAT_KIND: [u8; 4] = [73, 68, 65, 84]
+priv const PROJECT_THUMBNAIL_PNG_IEND_KIND: [u8; 4] = [73, 69, 78, 68]
+
+priv fn project_thumbnail_png_u32_be_projection(value: u32) -> [u8; 4] {
+    let mask: u32 = 255
+    let b0: u8 = ((value >> 24) & mask).to_u8()
+    let b1: u8 = ((value >> 16) & mask).to_u8()
+    let b2: u8 = ((value >> 8) & mask).to_u8()
+    let b3: u8 = (value & mask).to_u8()
+    return [b0, b1, b2, b3]
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngLayoutProjection {
+    signature: [u8; 8],
+    ihdr_len: u64,
+    width_be: [u8; 4],
+    height_be: [u8; 4],
+    bit_depth: u8,
+    color_type: u8,
+    compression: u8,
+    filter: u8,
+    interlace: u8,
+    scanline_filter: u8,
+}
+
+priv fn project_thumbnail_png_layout_projection(
+    width: u32,
+    height: u32
+) -> ProjectThumbnailPngLayoutProjection {
+    return ProjectThumbnailPngLayoutProjection {
+        signature: PROJECT_THUMBNAIL_PNG_SIGNATURE,
+        ihdr_len: PROJECT_THUMBNAIL_PNG_IHDR_LEN,
+        width_be: project_thumbnail_png_u32_be_projection(width),
+        height_be: project_thumbnail_png_u32_be_projection(height),
+        bit_depth: 8,
+        color_type: 6,
+        compression: 0,
+        filter: 0,
+        interlace: 0,
+        scanline_filter: PROJECT_THUMBNAIL_PNG_SCANLINE_FILTER,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs set_entries, merge_entries,
 // and finish_scan data. Caller-supplied same-image gates keep GPUI image release,
 // windows, painting, filesystem writes, and App effects out of this projection.

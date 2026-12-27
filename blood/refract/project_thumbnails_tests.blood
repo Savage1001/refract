@@ -382,6 +382,32 @@ test "ports project thumbnail PNG encode validation and BGRA swap data" {
         && direct_pixel[2] == 3 && direct_pixel[3] == 4
 }
 
+test "ports project thumbnail PNG signature IHDR chunk and scanline-filter data" {
+    assert PROJECT_THUMBNAIL_PNG_SIGNATURE[0] == 137 && PROJECT_THUMBNAIL_PNG_SIGNATURE[1] == 80
+        && PROJECT_THUMBNAIL_PNG_SIGNATURE[2] == 78 && PROJECT_THUMBNAIL_PNG_SIGNATURE[3] == 71
+        && PROJECT_THUMBNAIL_PNG_SIGNATURE[4] == 13 && PROJECT_THUMBNAIL_PNG_SIGNATURE[5] == 10
+        && PROJECT_THUMBNAIL_PNG_SIGNATURE[6] == 26 && PROJECT_THUMBNAIL_PNG_SIGNATURE[7] == 10
+    assert PROJECT_THUMBNAIL_PNG_IHDR_LEN == 13 && PROJECT_THUMBNAIL_PNG_SCANLINE_FILTER == 0
+    assert PROJECT_THUMBNAIL_PNG_IHDR_KIND[0] == 73 && PROJECT_THUMBNAIL_PNG_IHDR_KIND[1] == 72
+        && PROJECT_THUMBNAIL_PNG_IHDR_KIND[2] == 68 && PROJECT_THUMBNAIL_PNG_IHDR_KIND[3] == 82
+    assert PROJECT_THUMBNAIL_PNG_IDAT_KIND[0] == 73 && PROJECT_THUMBNAIL_PNG_IDAT_KIND[1] == 68
+        && PROJECT_THUMBNAIL_PNG_IDAT_KIND[2] == 65 && PROJECT_THUMBNAIL_PNG_IDAT_KIND[3] == 84
+    assert PROJECT_THUMBNAIL_PNG_IEND_KIND[0] == 73 && PROJECT_THUMBNAIL_PNG_IEND_KIND[1] == 69
+        && PROJECT_THUMBNAIL_PNG_IEND_KIND[2] == 78 && PROJECT_THUMBNAIL_PNG_IEND_KIND[3] == 68
+    let layout = project_thumbnail_png_layout_projection(0x01020304, 0x05060708)
+    assert layout.signature[0] == 137 && layout.signature[7] == 10 && layout.ihdr_len == 13
+    assert layout.width_be[0] == 1 && layout.width_be[1] == 2
+        && layout.width_be[2] == 3 && layout.width_be[3] == 4
+    assert layout.height_be[0] == 5 && layout.height_be[1] == 6
+        && layout.height_be[2] == 7 && layout.height_be[3] == 8
+    assert layout.bit_depth == 8 && layout.color_type == 6 && layout.compression == 0
+        && layout.filter == 0 && layout.interlace == 0 && layout.scanline_filter == 0
+    let zero = project_thumbnail_png_u32_be_projection(0)
+    assert zero[0] == 0 && zero[1] == 0 && zero[2] == 0 && zero[3] == 0
+    let max = project_thumbnail_png_u32_be_projection(0xFFFFFFFF)
+    assert max[0] == 255 && max[1] == 255 && max[2] == 255 && max[3] == 255
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
