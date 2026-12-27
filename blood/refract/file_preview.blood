@@ -217,3 +217,70 @@ priv fn file_preview_thumbnail_stamp_gate_projection(
         none_returned: none_returned,
     }
 }
+
+// Pure data projection of native/src/file_preview.rs inspect_file initial gates.
+// Caller-supplied directory/path/read outcomes keep project_directory, source_path,
+// read_local_file, kind, String::from_utf8, filesystem, path evaluation, reading,
+// preview decoding, and App effects out. Existing generic bounded-read,
+// file_preview_inspect_projection, and read_source preview-match projections remain
+// separate. directory_*/path_* represent project_directory/source_path ...? as data
+// only; read_* represents read_local_file outcomes as data only; invalid_data_error
+// and too_large_returned represent Err(InvalidData) -> Ok(Unsupported(TOO_LARGE));
+// bytes_forwarded represents Ok(bytes) for later matching as data only;
+// error_propagated represents directory/path ? and other read errors as data only.
+// valid represents caller-supplied read roles 0/1/2. No filesystem, path, reading,
+// preview decoding, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct FilePreviewInspectInitialErrorProjection {
+    directory_attempted: bool,
+    directory_succeeded: bool,
+    directory_failed: bool,
+    path_attempted: bool,
+    path_succeeded: bool,
+    path_failed: bool,
+    read_attempted: bool,
+    read_succeeded: bool,
+    read_failed: bool,
+    invalid_data_error: bool,
+    too_large_returned: bool,
+    bytes_forwarded: bool,
+    error_propagated: bool,
+    valid: bool,
+}
+
+priv fn file_preview_inspect_initial_error_gate_projection(
+    directory_ok: bool,
+    path_ok: bool,
+    read_outcome: u64
+) -> FilePreviewInspectInitialErrorProjection {
+    let directory_attempted = true
+    let directory_succeeded = directory_ok
+    let directory_failed = !directory_ok
+    let path_attempted = directory_succeeded
+    let path_succeeded = path_attempted && path_ok
+    let path_failed = path_attempted && !path_ok
+    let read_attempted = path_succeeded
+    let read_succeeded = read_attempted && read_outcome == 0
+    let invalid_data_error = read_attempted && read_outcome == 1
+    let read_failed = read_attempted && read_outcome == 2
+    let too_large_returned = invalid_data_error
+    let bytes_forwarded = read_succeeded
+    let error_propagated = directory_failed || path_failed || read_failed
+    let valid = read_outcome <= 2
+    return FilePreviewInspectInitialErrorProjection {
+        directory_attempted: directory_attempted,
+        directory_succeeded: directory_succeeded,
+        directory_failed: directory_failed,
+        path_attempted: path_attempted,
+        path_succeeded: path_succeeded,
+        path_failed: path_failed,
+        read_attempted: read_attempted,
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        invalid_data_error: invalid_data_error,
+        too_large_returned: too_large_returned,
+        bytes_forwarded: bytes_forwarded,
+        error_propagated: error_propagated,
+        valid: valid,
+    }
+}

@@ -116,3 +116,42 @@ test "file preview thumbnail stamp gate data" {
     assert !modified_failure.modified_succeeded && modified_failure.modified_failed && !modified_failure.stamp_returned
     assert modified_failure.none_returned
 }
+
+test "file preview inspect initial error gate data" {
+    let read_success = file_preview_inspect_initial_error_gate_projection(true, true, 0)
+    assert read_success.directory_attempted && read_success.directory_succeeded && !read_success.directory_failed
+    assert read_success.path_attempted && read_success.path_succeeded && !read_success.path_failed
+    assert read_success.read_attempted && read_success.read_succeeded && !read_success.read_failed
+    assert !read_success.invalid_data_error && !read_success.too_large_returned && read_success.bytes_forwarded
+    assert !read_success.error_propagated && read_success.valid
+    let directory_failure = file_preview_inspect_initial_error_gate_projection(false, true, 1)
+    assert directory_failure.directory_attempted && !directory_failure.directory_succeeded && directory_failure.directory_failed
+    assert !directory_failure.path_attempted && !directory_failure.path_succeeded && !directory_failure.path_failed
+    assert !directory_failure.read_attempted && !directory_failure.read_succeeded && !directory_failure.read_failed
+    assert !directory_failure.invalid_data_error && !directory_failure.too_large_returned && !directory_failure.bytes_forwarded
+    assert directory_failure.error_propagated && directory_failure.valid
+    let path_failure = file_preview_inspect_initial_error_gate_projection(true, false, 1)
+    assert path_failure.directory_attempted && path_failure.directory_succeeded && !path_failure.directory_failed
+    assert path_failure.path_attempted && !path_failure.path_succeeded && path_failure.path_failed
+    assert !path_failure.read_attempted && !path_failure.read_succeeded && !path_failure.read_failed
+    assert !path_failure.invalid_data_error && !path_failure.too_large_returned && !path_failure.bytes_forwarded
+    assert path_failure.error_propagated && path_failure.valid
+    let too_large = file_preview_inspect_initial_error_gate_projection(true, true, 1)
+    assert too_large.directory_attempted && too_large.directory_succeeded && !too_large.directory_failed
+    assert too_large.path_attempted && too_large.path_succeeded && !too_large.path_failed
+    assert too_large.read_attempted && !too_large.read_succeeded && !too_large.read_failed
+    assert too_large.invalid_data_error && too_large.too_large_returned && !too_large.bytes_forwarded
+    assert !too_large.error_propagated && too_large.valid
+    let read_error = file_preview_inspect_initial_error_gate_projection(true, true, 2)
+    assert read_error.directory_attempted && read_error.directory_succeeded && !read_error.directory_failed
+    assert read_error.path_attempted && read_error.path_succeeded && !read_error.path_failed
+    assert read_error.read_attempted && !read_error.read_succeeded && read_error.read_failed
+    assert !read_error.invalid_data_error && !read_error.too_large_returned && !read_error.bytes_forwarded
+    assert read_error.error_propagated && read_error.valid
+    let invalid_outcome = file_preview_inspect_initial_error_gate_projection(true, true, 3)
+    assert invalid_outcome.directory_attempted && invalid_outcome.directory_succeeded && !invalid_outcome.directory_failed
+    assert invalid_outcome.path_attempted && invalid_outcome.path_succeeded && !invalid_outcome.path_failed
+    assert invalid_outcome.read_attempted && !invalid_outcome.read_succeeded && !invalid_outcome.read_failed
+    assert !invalid_outcome.invalid_data_error && !invalid_outcome.too_large_returned && !invalid_outcome.bytes_forwarded
+    assert !invalid_outcome.error_propagated && !invalid_outcome.valid
+}
