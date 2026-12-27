@@ -704,6 +704,21 @@ test "ports project thumbnail PNG dynamic code-length sequence data" {
     assert !hdist_invalid.valid && hdist_invalid.litlen_count == 0 && hdist_invalid.distance_count == 0 && hdist_invalid.total_count == 0 && hdist_invalid.boundary == 0 && !hdist_invalid.repeat_cross_boundary
 }
 
+test "ports project thumbnail PNG stored-block LEN/NLEN data" {
+    let empty = project_thumbnail_png_deflate_stored_len_projection(0, true)
+    assert empty.valid && empty.len == 0 && empty.nlen == 65535 && empty.literal_count == 0 && empty.len_bits == 16 && empty.nlen_bits == 16
+    let one = project_thumbnail_png_deflate_stored_len_projection(1, true)
+    assert one.valid && one.len == 1 && one.nlen == 65534 && one.literal_count == 1
+    let vector = project_thumbnail_png_deflate_stored_len_projection(0x1234, true)
+    assert vector.valid && vector.len == 0x1234 && vector.nlen == 0xEDCB && vector.literal_count == 0x1234
+    let maximum = project_thumbnail_png_deflate_stored_len_projection(65535, true)
+    assert maximum.valid && maximum.len == 65535 && maximum.nlen == 0 && maximum.literal_count == 65535
+    let too_large = project_thumbnail_png_deflate_stored_len_projection(65536, true)
+    assert !too_large.valid && too_large.len == 0 && too_large.nlen == 0 && too_large.literal_count == 0 && too_large.len_bits == 0 && too_large.nlen_bits == 0
+    let gated = project_thumbnail_png_deflate_stored_len_projection(1, false)
+    assert !gated.valid && gated.len == 0 && gated.nlen == 0 && gated.literal_count == 0
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()

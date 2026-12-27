@@ -1372,6 +1372,44 @@ priv fn project_thumbnail_png_deflate_code_length_sequence_projection(
     }
 }
 
+// Pure RFC 1951 stored-block LEN/NLEN data. Caller-supplied alignment gate
+// keeps bitstream skipping, byte alignment, literal copying, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateStoredBlockProjection {
+    len: u64,
+    nlen: u64,
+    literal_count: u64,
+    len_bits: u64,
+    nlen_bits: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_stored_len_projection(
+    len: u64,
+    alignment_gate: bool
+) -> ProjectThumbnailPngDeflateStoredBlockProjection {
+    let valid = alignment_gate && len <= 65535
+    if !valid {
+        return ProjectThumbnailPngDeflateStoredBlockProjection {
+            len: 0,
+            nlen: 0,
+            literal_count: 0,
+            len_bits: 0,
+            nlen_bits: 0,
+            valid: false,
+        }
+    }
+    let nlen = len ^ 65535
+    return ProjectThumbnailPngDeflateStoredBlockProjection {
+        len: len,
+        nlen: nlen,
+        literal_count: len,
+        len_bits: 16,
+        nlen_bits: 16,
+        valid: true,
+    }
+}
+
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailPngDeflateBitsProjection {
     byte: u64,
