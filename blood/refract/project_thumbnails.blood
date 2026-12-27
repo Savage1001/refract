@@ -591,6 +591,51 @@ priv fn project_thumbnail_load_cache_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs load_split_cache index failure.
+// Role 0 is success and role 1 is failure for each stage; other roles are invalid.
+// Open failure skips decoding; either failure rejects the split index. Caller-supplied
+// role gates keep filesystem and JSON I/O, record loading, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailSplitIndexFailureProjection {
+    open_attempted: bool,
+    open_succeeded: bool,
+    decode_attempted: bool,
+    decode_succeeded: bool,
+    split_present: bool,
+    index_rejected: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_split_index_open_decode_failure_projection(
+    open_role: u64,
+    decode_role: u64
+) -> ProjectThumbnailSplitIndexFailureProjection {
+    let open_succeeded = open_role == 0
+    let open_failed = open_role == 1
+    let open_valid = open_succeeded || open_failed
+    let decode_succeeded = decode_role == 0
+    let decode_failed = decode_role == 1
+    let decode_valid = decode_succeeded || decode_failed
+    let valid = open_valid && decode_valid
+    let open_attempted = valid
+    let open_ok = valid && open_succeeded
+    let decode_attempted = open_ok
+    let decode_ok = decode_attempted && valid && decode_succeeded
+    let open_error = valid && open_failed
+    let decode_error = valid && open_ok && decode_failed
+    let split_present = decode_ok
+    let index_rejected = open_error || decode_error
+    return ProjectThumbnailSplitIndexFailureProjection {
+        open_attempted: open_attempted,
+        open_succeeded: open_ok,
+        decode_attempted: decode_attempted,
+        decode_succeeded: decode_ok,
+        split_present: split_present,
+        index_rejected: index_rejected,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs load_legacy_cache record filtering.
 // Decode role 0 is success and role 1 is a base64 error; other roles are invalid.
 // An invalid ID skips decoding, while a decode error skips the record. Caller-supplied

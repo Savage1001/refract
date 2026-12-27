@@ -303,6 +303,33 @@ test "ports project thumbnail cache record and legacy migration data" {
     assert !empty.split_reused && empty.legacy_fallback && !empty.migrated_from_legacy
 }
 
+test "ports project thumbnail split cache index open decode failure data" {
+    let succeeded = project_thumbnail_split_index_open_decode_failure_projection(0, 0)
+    assert succeeded.valid && succeeded.open_attempted && succeeded.open_succeeded
+        && succeeded.decode_attempted && succeeded.decode_succeeded
+        && succeeded.split_present && !succeeded.index_rejected
+    let open_failed = project_thumbnail_split_index_open_decode_failure_projection(1, 0)
+    assert open_failed.valid && open_failed.open_attempted && !open_failed.open_succeeded
+        && !open_failed.decode_attempted && !open_failed.decode_succeeded
+        && !open_failed.split_present && open_failed.index_rejected
+    let decode_failed = project_thumbnail_split_index_open_decode_failure_projection(0, 1)
+    assert decode_failed.valid && decode_failed.open_succeeded && decode_failed.decode_attempted
+        && !decode_failed.decode_succeeded && !decode_failed.split_present
+        && decode_failed.index_rejected
+    let both_failed = project_thumbnail_split_index_open_decode_failure_projection(1, 1)
+    assert both_failed.valid && both_failed.index_rejected && !both_failed.split_present
+    let invalid_open = project_thumbnail_split_index_open_decode_failure_projection(2, 0)
+    assert !invalid_open.valid && !invalid_open.open_attempted && !invalid_open.open_succeeded
+        && !invalid_open.decode_attempted && !invalid_open.split_present
+        && !invalid_open.index_rejected
+    let invalid_decode = project_thumbnail_split_index_open_decode_failure_projection(0, 2)
+    assert !invalid_decode.valid && !invalid_decode.open_attempted && !invalid_decode.decode_attempted
+        && !invalid_decode.split_present && !invalid_decode.index_rejected
+    let other_invalid = project_thumbnail_split_index_open_decode_failure_projection(99, 99)
+    assert !other_invalid.valid && !other_invalid.open_attempted && !other_invalid.decode_attempted
+        && !other_invalid.split_present && !other_invalid.index_rejected
+}
+
 test "ports project thumbnail legacy cache record filter and PNG decode error data" {
     let decoded = project_thumbnail_legacy_record_filter_projection(true, 0)
     assert decoded.valid && decoded.id_gate && decoded.decode_attempted
