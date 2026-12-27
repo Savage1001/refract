@@ -1675,6 +1675,24 @@ priv fn version_lock_writes_projection(lock_ok: bool) -> VersionWriteLockProject
     }
 }
 
+// Pure data projection of native/src/versions.rs snapshot_project.
+// Caller-supplied inner version/retention outcomes keep lock_version_writes,
+// snapshot_project_with_retention, snapshot_restore_backup, snapshot_project_inner,
+// snapshot creation, filesystem, path, and App effects out. The inner result is
+// data only; version.clone() represents Ok(version) after the native map discards
+// the retention outcome. The pair-returning snapshot_project_with_retention and
+// snapshot_restore_backup wrappers remain separate; no lock, snapshot, filesystem,
+// path, or App effect is performed.
+priv struct VersionSnapshotInnerResult {
+    version: Version,
+    retention_pruned: u64,
+    removed_orphan_archives: u64,
+}
+
+priv fn version_snapshot_project_value_projection(inner: VersionSnapshotInnerResult) -> Version {
+    inner.version.clone()
+}
+
 // Pure data projection of native/src/versions.rs read_manifest.
 // Caller-supplied metadata/regular-file/read/decode/id outcomes keep path
 // construction, symlink_metadata, read_local_file, serde_json::from_slice,
