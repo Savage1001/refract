@@ -2346,6 +2346,45 @@ priv fn version_snapshot_project_input_error_gate_projection(
 }
 
 // Pure data projection of native/src/versions.rs snapshot_project_inner
+// fingerprint-capacity allocation. Caller-supplied file-count/capacity outcomes
+// are data only and keep Vec::with_capacity, vector allocation, fingerprint
+// scanning, hashing, serialization, filesystem, and App effects out.
+// allocation_attempted/capacity_allocated/collection_ready represent
+// Vec::with_capacity(tree.files.len()) and fingerprint-collection readiness as
+// data only and remain unconditional; capacity_supplied is caller-supplied
+// capacity data and does not gate those native results. Existing Pass 1 tree
+// iteration, fingerprint-record serialization gate, and generic vector/hex_digest
+// projections remain separate; no vector allocation, fingerprint scanning,
+// hashing, serialization, filesystem, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotInnerFingerprintCapacityProjection {
+    file_count: u64,
+    capacity: u64,
+    capacity_supplied: bool,
+    allocation_attempted: bool,
+    capacity_allocated: bool,
+    collection_ready: bool,
+}
+
+priv fn version_snapshot_inner_fingerprint_capacity_projection(
+    file_count: u64,
+    capacity: u64,
+    capacity_supplied: bool
+) -> VersionSnapshotInnerFingerprintCapacityProjection {
+    let allocation_attempted = true
+    let capacity_allocated = allocation_attempted
+    let collection_ready = capacity_allocated
+    return VersionSnapshotInnerFingerprintCapacityProjection {
+        file_count: file_count,
+        capacity: capacity,
+        capacity_supplied: capacity_supplied,
+        allocation_attempted: allocation_attempted,
+        capacity_allocated: capacity_allocated,
+        collection_ready: collection_ready,
+    }
+}
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
 // Pass 1 tree.files iteration. Caller-supplied tree/name/iteration outcomes are
 // data only and do not gate the infallible iterator/result data; they keep
 // iterator construction, snapshot_fingerprint, JSON serialization, digest

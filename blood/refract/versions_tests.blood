@@ -1276,6 +1276,22 @@ test "ports version snapshot project-input error gate data" {
     assert project_dir_failed.error_propagated
 }
 
+test "ports version snapshot_project_inner fingerprint-capacity allocation data projection" {
+    let ready = version_snapshot_inner_fingerprint_capacity_projection(3, 3, true)
+    assert ready.file_count == 3 && ready.capacity == 3 && ready.capacity_supplied
+    assert ready.allocation_attempted && ready.capacity_allocated && ready.collection_ready
+    let zero = version_snapshot_inner_fingerprint_capacity_projection(0, 0, true)
+    assert zero.file_count == 0 && zero.capacity == 0 && zero.capacity_supplied
+    assert zero.allocation_attempted && zero.capacity_allocated && zero.collection_ready
+    let capacity_missing = version_snapshot_inner_fingerprint_capacity_projection(3, 0, false)
+    assert capacity_missing.file_count == 3 && capacity_missing.capacity == 0
+    assert !capacity_missing.capacity_supplied && capacity_missing.allocation_attempted
+    assert capacity_missing.capacity_allocated && capacity_missing.collection_ready
+    let large = version_snapshot_inner_fingerprint_capacity_projection(7, 7, true)
+    assert large.file_count == 7 && large.capacity == 7 && large.capacity_supplied
+    assert large.allocation_attempted && large.capacity_allocated && large.collection_ready
+}
+
 test "ports version snapshot_project_inner Pass 1 tree iteration data projection" {
     let ready = version_snapshot_inner_fingerprint_iteration_projection(true, true, true)
     assert ready.tree_remaining && ready.name_supplied && ready.name_returned
