@@ -1946,3 +1946,88 @@ priv fn version_starter_history_entries_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs has_only_starter_history
+// version-record acceptance. Caller-supplied list/single-version/field outcomes
+// keep list_project_versions, filesystem, directory enumeration, JSON decoding,
+// ZIP, and App effects out. Existing entry-count and list_project_versions
+// per-entry manifest-read projections remain separate; later archive/source
+// gates are not implied. single_version represents the [version] slice pattern as
+// data only; not_single_returned/false_returned/continue_reached represent
+// Ok(false) and later continuation as data only; sequence/files/directories/root
+// checked/valid/rejected represent the native || short-circuit as data only;
+// error_propagated represents list_project_versions(...)? as data only.
+// No filesystem, directory enumeration, JSON decoding, list_project_versions,
+// ZIP, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionStarterRecordProjection {
+    versions_succeeded: bool,
+    versions_failed: bool,
+    single_version: bool,
+    not_single_returned: bool,
+    sequence_checked: bool,
+    sequence_valid: bool,
+    sequence_rejected: bool,
+    files_checked: bool,
+    files_valid: bool,
+    files_rejected: bool,
+    directories_checked: bool,
+    directories_valid: bool,
+    directories_rejected: bool,
+    root_checked: bool,
+    root_valid: bool,
+    root_rejected: bool,
+    false_returned: bool,
+    continue_reached: bool,
+    error_propagated: bool,
+}
+
+priv fn version_starter_record_acceptance_projection(
+    versions_ok: bool,
+    single_version_ok: bool,
+    sequence_valid_ok: bool,
+    files_valid_ok: bool,
+    directories_valid_ok: bool,
+    root_valid_ok: bool
+) -> VersionStarterRecordProjection {
+    let versions_succeeded = versions_ok
+    let versions_failed = !versions_ok
+    let single_version = versions_succeeded && single_version_ok
+    let not_single_returned = versions_succeeded && !single_version
+    let sequence_checked = single_version
+    let sequence_valid = sequence_checked && sequence_valid_ok
+    let sequence_rejected = sequence_checked && !sequence_valid
+    let files_checked = sequence_valid
+    let files_valid = files_checked && files_valid_ok
+    let files_rejected = files_checked && !files_valid
+    let directories_checked = files_valid
+    let directories_valid = directories_checked && directories_valid_ok
+    let directories_rejected = directories_checked && !directories_valid
+    let root_checked = directories_valid
+    let root_valid = root_checked && root_valid_ok
+    let root_rejected = root_checked && !root_valid
+    let false_returned = not_single_returned || sequence_rejected || files_rejected || directories_rejected || root_rejected
+    let continue_reached = root_valid
+    let error_propagated = versions_failed
+    return VersionStarterRecordProjection {
+        versions_succeeded: versions_succeeded,
+        versions_failed: versions_failed,
+        single_version: single_version,
+        not_single_returned: not_single_returned,
+        sequence_checked: sequence_checked,
+        sequence_valid: sequence_valid,
+        sequence_rejected: sequence_rejected,
+        files_checked: files_checked,
+        files_valid: files_valid,
+        files_rejected: files_rejected,
+        directories_checked: directories_checked,
+        directories_valid: directories_valid,
+        directories_rejected: directories_rejected,
+        root_checked: root_checked,
+        root_valid: root_valid,
+        root_rejected: root_rejected,
+        false_returned: false_returned,
+        continue_reached: continue_reached,
+        error_propagated: error_propagated,
+    }
+}

@@ -1096,3 +1096,36 @@ test "ports version starter-history entry-count data projection" {
     assert !third_error.third_present
     assert !third_error.true_returned && !third_error.false_returned && !third_error.continue_reached && third_error.error_propagated
 }
+
+test "ports version starter-record acceptance data projection" {
+    let versions_failed = version_starter_record_acceptance_projection(false, true, true, true, true, true)
+    assert versions_failed.versions_failed && versions_failed.error_propagated
+    assert !versions_failed.versions_succeeded && !versions_failed.single_version
+    assert !versions_failed.sequence_checked && !versions_failed.files_checked
+    assert !versions_failed.directories_checked && !versions_failed.root_checked
+    assert !versions_failed.not_single_returned && !versions_failed.false_returned && !versions_failed.continue_reached
+    let not_single = version_starter_record_acceptance_projection(true, false, false, false, false, false)
+    assert not_single.versions_succeeded && !not_single.versions_failed && !not_single.single_version
+    assert not_single.not_single_returned && not_single.false_returned
+    assert !not_single.sequence_checked && !not_single.files_checked && !not_single.directories_checked && !not_single.root_checked
+    assert !not_single.continue_reached && !not_single.error_propagated
+    let sequence_rejected = version_starter_record_acceptance_projection(true, true, false, true, true, true)
+    assert sequence_rejected.single_version && sequence_rejected.sequence_checked && !sequence_rejected.sequence_valid && sequence_rejected.sequence_rejected
+    assert !sequence_rejected.files_checked && !sequence_rejected.directories_checked && !sequence_rejected.root_checked
+    assert !sequence_rejected.not_single_returned && sequence_rejected.false_returned && !sequence_rejected.continue_reached && !sequence_rejected.error_propagated
+    let files_rejected = version_starter_record_acceptance_projection(true, true, true, false, true, true)
+    assert files_rejected.sequence_valid && files_rejected.files_checked && !files_rejected.files_valid && files_rejected.files_rejected
+    assert !files_rejected.directories_checked && !files_rejected.root_checked
+    assert files_rejected.false_returned && !files_rejected.continue_reached && !files_rejected.error_propagated
+    let directories_rejected = version_starter_record_acceptance_projection(true, true, true, true, false, true)
+    assert directories_rejected.files_valid && directories_rejected.directories_checked && !directories_rejected.directories_valid && directories_rejected.directories_rejected
+    assert !directories_rejected.root_checked
+    assert directories_rejected.false_returned && !directories_rejected.continue_reached && !directories_rejected.error_propagated
+    let root_rejected = version_starter_record_acceptance_projection(true, true, true, true, true, false)
+    assert root_rejected.directories_valid && root_rejected.root_checked && !root_rejected.root_valid && root_rejected.root_rejected
+    assert root_rejected.false_returned && !root_rejected.continue_reached && !root_rejected.error_propagated
+    let accepted = version_starter_record_acceptance_projection(true, true, true, true, true, true)
+    assert accepted.single_version && accepted.sequence_valid && accepted.files_valid && accepted.directories_valid && accepted.root_valid
+    assert accepted.sequence_checked && accepted.files_checked && accepted.directories_checked && accepted.root_checked
+    assert accepted.continue_reached && !accepted.false_returned && !accepted.error_propagated
+}
