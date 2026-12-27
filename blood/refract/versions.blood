@@ -668,3 +668,25 @@ priv fn workspace_retention_notice(pruned: u64, orphans: u64) -> Option<str> {
     notice.push(".")
     Option.Some(notice)
 }
+
+// Pure data projection of native/src/versions.rs collect_orphan_archives age guard.
+// Caller-supplied newest-manifest/grace-cutoff/modified presence and values keeps
+// filesystem removal, metadata rechecks, and App effects out.
+@derive(Copy, std.Eq)
+priv enum VersionOrphanArchiveAgeGuard {
+    Skip,
+    Collect,
+}
+
+priv fn version_orphan_archive_age_guard_projection(
+    newest_manifest_present: bool,
+    newest_manifest: i64,
+    grace_cutoff_present: bool,
+    grace_cutoff: i64,
+    modified_present: bool,
+    modified: i64
+) -> VersionOrphanArchiveAgeGuard {
+    if !newest_manifest_present || !grace_cutoff_present || !modified_present { return .Skip }
+    if modified >= newest_manifest || modified > grace_cutoff { return .Skip }
+    .Collect
+}

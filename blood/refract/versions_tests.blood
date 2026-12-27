@@ -414,3 +414,14 @@ test "ports workspace retention notices" {
     assert workspace_retention_notice(1, 2) is .Some(notice) &&
         notice == "Retention removed 1 older version beyond the newest 50 and cleaned up 2 orphaned archives."
 }
+
+test "ports version orphan-archive age-guard data" {
+    assert version_orphan_archive_age_guard_projection(true, 2000, true, 1000, true, 500) is .Collect
+    assert version_orphan_archive_age_guard_projection(false, 2000, true, 1000, true, 500) is .Skip
+    assert version_orphan_archive_age_guard_projection(true, 2000, false, 1000, true, 500) is .Skip
+    assert version_orphan_archive_age_guard_projection(true, 2000, true, 1000, false, 500) is .Skip
+    assert version_orphan_archive_age_guard_projection(true, 1000, true, 1000, true, 1000) is .Skip
+    assert version_orphan_archive_age_guard_projection(true, 1000, true, 1000, true, 1500) is .Skip
+    assert version_orphan_archive_age_guard_projection(true, 2000, true, 1000, true, 1500) is .Skip
+    assert version_orphan_archive_age_guard_projection(true, 2000, true, 1000, true, 1000) is .Collect
+}
