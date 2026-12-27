@@ -67,6 +67,15 @@ test "ports project thumbnail refresh existing-entry and migration selection" {
     assert !loaded_clean.reuse_existing && loaded_clean.load_cache && !loaded_clean.migrated_from_legacy
 }
 
+test "ports project thumbnail refresh cache-load cancellation guard data" {
+    let published = project_thumbnail_cache_load_guard_projection(true, false)
+    assert published.publish_cached && !published.cancelled_before_publish
+    let cancelled = project_thumbnail_cache_load_guard_projection(true, true)
+    assert !cancelled.publish_cached && cancelled.cancelled_before_publish
+    let not_loaded = project_thumbnail_cache_load_guard_projection(false, true)
+    assert !not_loaded.publish_cached && !not_loaded.cancelled_before_publish
+}
+
 test "ports project thumbnail stamp normalization and reuse" {
     let current = project_thumbnail_stamp_from_modified(false, 1_700_000_000, 123, 456)
     assert current.mtime_secs == 1_700_000_000 && current.mtime_nanos == 123 && current.byte_len == 456

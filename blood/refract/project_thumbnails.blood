@@ -135,6 +135,24 @@ priv fn project_thumbnail_refresh_existing_projection(
     }
 }
 
+// Pure projection of the native refresh cache-load cancellation guard.
+// Caller-supplied load and cancellation gates keep executors, windows, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailCacheLoadGuardProjection {
+    publish_cached: bool,
+    cancelled_before_publish: bool,
+}
+
+priv fn project_thumbnail_cache_load_guard_projection(
+    cache_loaded: bool,
+    cancelled: bool
+) -> ProjectThumbnailCacheLoadGuardProjection {
+    return ProjectThumbnailCacheLoadGuardProjection {
+        publish_cached: cache_loaded && !cancelled,
+        cancelled_before_publish: cache_loaded && cancelled,
+    }
+}
+
 // Pure PdfStamp/ThumbnailRecord projections; metadata, hashing, PNG, and cache I/O are not implied.
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailStamp {
