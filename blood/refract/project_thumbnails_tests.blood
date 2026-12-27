@@ -325,6 +325,21 @@ test "ports project thumbnail cache save sync mode data" {
     assert !other_invalid.sync_all && !other_invalid.commit_point && !other_invalid.valid
 }
 
+test "ports project thumbnail cache save index serialization failure data" {
+    let succeeded = project_thumbnail_index_serialization_projection(0)
+    assert succeeded.valid && succeeded.serialized && !succeeded.error_propagated
+        && !succeeded.index_write_blocked && !succeeded.removals_blocked
+    let failed = project_thumbnail_index_serialization_projection(1)
+    assert failed.valid && !failed.serialized && failed.error_propagated
+        && failed.index_write_blocked && failed.removals_blocked
+    let invalid = project_thumbnail_index_serialization_projection(2)
+    assert !invalid.valid && !invalid.serialized && !invalid.error_propagated
+        && !invalid.index_write_blocked && !invalid.removals_blocked
+    let other_invalid = project_thumbnail_index_serialization_projection(99)
+    assert !other_invalid.valid && !other_invalid.serialized && !other_invalid.error_propagated
+        && !other_invalid.index_write_blocked && !other_invalid.removals_blocked
+}
+
 test "ports project thumbnail cache save ordering data" {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let projects: Vec<str> = ["a", "missing", "b", "c"]

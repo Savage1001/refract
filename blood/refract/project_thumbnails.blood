@@ -640,6 +640,39 @@ priv fn project_thumbnail_cache_sync_mode_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs cache-save index serialization.
+// Role 0 is serialization success and role 1 is serialization error; other roles
+// are invalid. A serialization error propagates and blocks the index write and
+// subsequent PNG/legacy removals. Caller-supplied role gates keep JSON encoding,
+// atomic writes, removals, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailIndexSerializationProjection {
+    serialized: bool,
+    error_propagated: bool,
+    index_write_blocked: bool,
+    removals_blocked: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_index_serialization_projection(
+    serialization_role: u64
+) -> ProjectThumbnailIndexSerializationProjection {
+    let succeeded = serialization_role == 0
+    let failed = serialization_role == 1
+    let valid = succeeded || failed
+    let serialized = valid && succeeded
+    let error_propagated = valid && failed
+    let index_write_blocked = error_propagated
+    let removals_blocked = error_propagated
+    return ProjectThumbnailIndexSerializationProjection {
+        serialized: serialized,
+        error_propagated: error_propagated,
+        index_write_blocked: index_write_blocked,
+        removals_blocked: removals_blocked,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs save_cache ordering data.
 // Caller-supplied project order, entry records, PNG-path presence, and the entry cap keep
 // path checks, filesystem writes, decoding, cache I/O, window, painting, and App effects out.
