@@ -591,6 +591,67 @@ priv fn project_thumbnail_load_cache_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs load_split_cache record capping.
+// Caller-supplied record IDs are considered only through MAX_ENTRIES; later records
+// are not examined. Filesystem I/O, image decoding, rasterization, and App effects
+// are not implied.
+priv fn project_thumbnail_cache_load_record_cap_projection(
+    records: Vec<str>
+) -> Vec<str> {
+    let considered: Vec<str> = []
+    for record in records {
+        if considered.len() >= PROJECT_THUMBNAIL_MAX_ENTRIES { break }
+        considered.push(record.clone())
+    }
+    considered
+}
+
+// Pure projection of native/src/project_thumbnails.rs load_split_cache PNG gates.
+// Caller-supplied ID, open, metadata, length, and read gates keep path construction,
+// filesystem I/O, image decoding, rasterization, window, painting, and App effects out.
+// Metadata lengths above MAX_PNG_BYTES skip the read; exact-limit reads remain gated.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailCacheLoadPngGateProjection {
+    path_gate: bool,
+    open_attempted: bool,
+    open_gate: bool,
+    metadata_attempted: bool,
+    metadata_gate: bool,
+    size_gate: bool,
+    read_attempted: bool,
+    read_gate: bool,
+    oversize_skipped: bool,
+}
+
+priv fn project_thumbnail_cache_load_png_gate_projection(
+    id_valid: bool,
+    open_present: bool,
+    metadata_present: bool,
+    png_len: u64,
+    read_present: bool
+) -> ProjectThumbnailCacheLoadPngGateProjection {
+    let path_gate = id_valid
+    let open_attempted = path_gate
+    let open_gate = open_attempted && open_present
+    let metadata_attempted = open_gate
+    let metadata_gate = metadata_attempted && metadata_present
+    let size_gate = metadata_gate && png_len <= PROJECT_THUMBNAIL_MAX_PNG_BYTES
+    let read_attempted = size_gate
+    let read_gate = read_attempted && read_present
+    let oversize_skipped = metadata_gate && png_len > PROJECT_THUMBNAIL_MAX_PNG_BYTES
+    return ProjectThumbnailCacheLoadPngGateProjection {
+        path_gate: path_gate,
+        open_attempted: open_attempted,
+        open_gate: open_gate,
+        metadata_attempted: metadata_attempted,
+        metadata_gate: metadata_gate,
+        size_gate: size_gate,
+        read_attempted: read_attempted,
+        read_gate: read_gate,
+        oversize_skipped: oversize_skipped,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs cache_dir_for path selection.
 // Parent roles 0/1/2 are absent, present nonempty, and present empty; stem roles
 // 0/1/2/3 are absent, present UTF-8 nonempty, present empty, and non-UTF-8.

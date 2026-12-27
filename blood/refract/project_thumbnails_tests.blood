@@ -303,6 +303,46 @@ test "ports project thumbnail cache record and legacy migration data" {
     assert !empty.split_reused && empty.legacy_fallback && !empty.migrated_from_legacy
 }
 
+test "ports project thumbnail cache load record cap and PNG size gate data" {
+    let records: Vec<str> = []
+    let index: u64 = 0
+    while index <= PROJECT_THUMBNAIL_MAX_ENTRIES {
+        records.push(std.text.show(index))
+        index += 1
+    }
+    let capped = project_thumbnail_cache_load_record_cap_projection(records)
+    assert capped.len() == PROJECT_THUMBNAIL_MAX_ENTRIES
+        && capped[59] == "59" && !capped.contains("60")
+    let empty: Vec<str> = []
+    assert project_thumbnail_cache_load_record_cap_projection(empty).is_empty()
+    let small = project_thumbnail_cache_load_png_gate_projection(true, true, true, 10, true)
+    assert small.path_gate && small.open_attempted && small.open_gate
+        && small.metadata_attempted && small.metadata_gate && small.size_gate
+        && small.read_attempted && small.read_gate && !small.oversize_skipped
+    let exact = project_thumbnail_cache_load_png_gate_projection(
+        true, true, true, PROJECT_THUMBNAIL_MAX_PNG_BYTES, true
+    )
+    assert exact.size_gate && exact.read_attempted && !exact.oversize_skipped
+    let oversize = project_thumbnail_cache_load_png_gate_projection(
+        true, true, true, PROJECT_THUMBNAIL_MAX_PNG_BYTES + 1, true
+    )
+    assert oversize.path_gate && oversize.open_gate && oversize.metadata_gate
+        && oversize.oversize_skipped && !oversize.size_gate
+        && !oversize.read_attempted && !oversize.read_gate
+    let missing_open = project_thumbnail_cache_load_png_gate_projection(true, false, true, 10, true)
+    assert missing_open.path_gate && missing_open.open_attempted && !missing_open.open_gate
+        && !missing_open.metadata_attempted && !missing_open.size_gate
+        && !missing_open.read_attempted
+    let missing_metadata = project_thumbnail_cache_load_png_gate_projection(true, true, false, 10, true)
+    assert missing_metadata.metadata_attempted && !missing_metadata.metadata_gate
+        && !missing_metadata.size_gate && !missing_metadata.read_attempted
+    let invalid_id = project_thumbnail_cache_load_png_gate_projection(false, true, true, 10, true)
+    assert !invalid_id.path_gate && !invalid_id.open_attempted && !invalid_id.open_gate
+        && !invalid_id.metadata_attempted && !invalid_id.size_gate
+    let read_failure = project_thumbnail_cache_load_png_gate_projection(true, true, true, 10, false)
+    assert read_failure.read_attempted && !read_failure.read_gate
+}
+
 test "ports project thumbnail cache dir path selection data" {
     let nested = project_thumbnail_cache_dir_selection_projection(1, "profile", 1, "stem")
     assert nested.valid && nested.parent_gate && nested.stem_gate
