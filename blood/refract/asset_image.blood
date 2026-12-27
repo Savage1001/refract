@@ -127,3 +127,24 @@ priv fn asset_image_animation_break_projection(
         keep_animation: !thumbnail_side_present,
     }
 }
+
+// Pure projection of native/src/asset_image.rs animation empty-frame result gate.
+// Caller-supplied decoded-frame count keeps decoding, rasterization, GPUI images, and App
+// effects out. Zero frames are rejected; nonempty results are accepted.
+@derive(Copy, std.Eq)
+priv struct AssetImageAnimationEmptyFrameProjection {
+    decoded_frames: u64,
+    empty_rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_animation_empty_frame_projection(
+    decoded_frames: u64
+) -> AssetImageAnimationEmptyFrameProjection {
+    let empty_rejected = decoded_frames == 0
+    return AssetImageAnimationEmptyFrameProjection {
+        decoded_frames: decoded_frames,
+        empty_rejected: empty_rejected,
+        accepted: !empty_rejected,
+    }
+}

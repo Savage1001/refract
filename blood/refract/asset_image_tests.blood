@@ -66,3 +66,12 @@ test "asset image animation thumbnail break decisions match native" {
     let full = asset_image_animation_break_projection(false, 2)
     assert full.decoded_frames == 2 && !full.break_after_first && full.keep_animation
 }
+
+test "asset image animation empty-frame result gates match native" {
+    let empty = asset_image_animation_empty_frame_projection(0)
+    assert empty.decoded_frames == 0 && empty.empty_rejected && !empty.accepted
+    let single = asset_image_animation_empty_frame_projection(1)
+    assert single.decoded_frames == 1 && !single.empty_rejected && single.accepted
+    let multiple = asset_image_animation_empty_frame_projection(2)
+    assert multiple.decoded_frames == 2 && !multiple.empty_rejected && multiple.accepted
+}
