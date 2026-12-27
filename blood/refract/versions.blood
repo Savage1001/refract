@@ -1020,3 +1020,12 @@ priv fn version_snapshot_hash_memo_insert_result_projection(
         }
     )
 }
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// manifest size-limit gate. Caller-supplied record-size state keeps manifest
+// serialization/writing, filesystem, and App effects out. True represents
+// acceptance as data only; false represents the size-limit rejection as data
+// only; no manifest error is raised.
+priv fn version_snapshot_manifest_size_limit_gate_projection(records_size: u64) -> bool {
+    records_size <= 4_194_304
+}

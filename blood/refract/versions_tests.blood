@@ -642,3 +642,11 @@ test "ports version snapshot hash-memo insertion result data" {
     assert projected_larger.1.hash == larger_fingerprint
     assert projected_larger.1.recorded_at == later
 }
+
+test "ports version snapshot manifest size-limit gate data" {
+    assert version_snapshot_manifest_size_limit_gate_projection(0)
+    assert version_snapshot_manifest_size_limit_gate_projection(4_194_303)
+    assert version_snapshot_manifest_size_limit_gate_projection(4_194_304)
+    assert !version_snapshot_manifest_size_limit_gate_projection(4_194_305)
+    assert !version_snapshot_manifest_size_limit_gate_projection(18446744073709551615)
+}
