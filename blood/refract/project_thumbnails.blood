@@ -685,13 +685,15 @@ priv fn project_thumbnail_finish_scan_projection(
     }
 }
 
-// Pure projection of the native finish-scan update and current-scan gates.
+// Pure projection of the native finish-scan update, current-scan, and notification gates.
 // Caller-supplied guard, identity, and update-error gates keep UI and App effects out.
+// notify_requested is data only; no cx.notify/App effect is implied.
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailFinishUpdateProjection {
     update_attempted: bool,
     finish_applied: bool,
     clear_scan: bool,
+    notify_requested: bool,
 }
 
 priv fn project_thumbnail_finish_update_projection(
@@ -705,6 +707,7 @@ priv fn project_thumbnail_finish_update_projection(
         update_attempted: update_attempted,
         finish_applied: finish_applied,
         clear_scan: finish_applied,
+        notify_requested: finish_applied,
     }
 }
 

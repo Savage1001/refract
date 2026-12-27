@@ -358,6 +358,17 @@ test "ports project thumbnail finish-scan update and current-scan gates" {
     assert failed.update_attempted && !failed.finish_applied && !failed.clear_scan
 }
 
+test "ports project thumbnail finish-scan notification gate projection" {
+    let applied = project_thumbnail_finish_update_projection(false, true, false)
+    assert applied.notify_requested
+    let cancelled = project_thumbnail_finish_update_projection(true, true, false)
+    assert !cancelled.notify_requested
+    let stale = project_thumbnail_finish_update_projection(false, false, false)
+    assert !stale.notify_requested
+    let failed = project_thumbnail_finish_update_projection(false, true, true)
+    assert !failed.notify_requested
+}
+
 test "ports project thumbnail finish-scan released-image draining projections" {
     let errors = std.Map<str, bool>.new()
     errors.insert("old", true)
