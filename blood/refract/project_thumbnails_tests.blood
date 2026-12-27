@@ -144,6 +144,23 @@ test "ports project thumbnail worker cached-outcome fallback and miss reporting"
         && !loaded_with_cached.report_miss && loaded_with_cached.send_attempted
 }
 
+test "ports project thumbnail worker wakeup and join gate projections" {
+    let joined = project_thumbnail_worker_wake_projection(true, true, 3)
+    assert joined.receive_dropped && joined.jobs_dropped && joined.wake_requested
+        && joined.join_attempted && joined.join_count == 3
+    let receive_missing = project_thumbnail_worker_wake_projection(false, true, 3)
+    assert !receive_missing.receive_dropped && receive_missing.jobs_dropped
+        && !receive_missing.wake_requested && !receive_missing.join_attempted
+        && receive_missing.join_count == 0
+    let jobs_missing = project_thumbnail_worker_wake_projection(true, false, 3)
+    assert jobs_missing.receive_dropped && !jobs_missing.jobs_dropped
+        && !jobs_missing.wake_requested && !jobs_missing.join_attempted
+        && jobs_missing.join_count == 0
+    let empty = project_thumbnail_worker_wake_projection(true, true, 0)
+    assert empty.receive_dropped && empty.jobs_dropped && empty.wake_requested
+        && !empty.join_attempted && empty.join_count == 0
+}
+
 test "ports project thumbnail stamp normalization and reuse" {
     let current = project_thumbnail_stamp_from_modified(false, 1_700_000_000, 123, 456)
     assert current.mtime_secs == 1_700_000_000 && current.mtime_nanos == 123 && current.byte_len == 456

@@ -263,6 +263,37 @@ priv fn project_thumbnail_worker_outcome_projection(
     }
 }
 
+// Pure projection of native worker wakeup and join gates.
+// Caller-supplied channel and worker presence keeps tasks, channels, and App effects out;
+// no actual drop, wake, or await is implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailWorkerWakeProjection {
+    receive_dropped: bool,
+    jobs_dropped: bool,
+    wake_requested: bool,
+    join_attempted: bool,
+    join_count: u64,
+}
+
+priv fn project_thumbnail_worker_wake_projection(
+    receive_present: bool,
+    jobs_present: bool,
+    worker_count: u64
+) -> ProjectThumbnailWorkerWakeProjection {
+    let receive_dropped = receive_present
+    let jobs_dropped = jobs_present
+    let wake_requested = receive_dropped && jobs_dropped
+    let join_attempted = wake_requested && worker_count > 0
+    let join_count = if join_attempted { worker_count } else { 0 }
+    return ProjectThumbnailWorkerWakeProjection {
+        receive_dropped: receive_dropped,
+        jobs_dropped: jobs_dropped,
+        wake_requested: wake_requested,
+        join_attempted: join_attempted,
+        join_count: join_count,
+    }
+}
+
 // Pure PdfStamp/ThumbnailRecord projections; metadata, hashing, PNG, and cache I/O are not implied.
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailStamp {
