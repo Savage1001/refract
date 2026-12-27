@@ -86,3 +86,16 @@ test "window chrome caption hover and pressed colors match native" {
         && scaled.pressed_alpha == 0.5 * (51.0 / 255.0)
         && scaled.hover_symbol_rgb == 0xabcdef && scaled.hover_symbol_alpha == 0.25
 }
+
+test "window chrome caption corner rounded-scale data matches native" {
+    let square = window_chrome_caption_corner_projection(false, 0.0)
+    assert square.corner == 0.0 && !square.rounded_gate
+    let unit = window_chrome_caption_corner_projection(true, 1.0)
+    assert unit.corner == 1.0 && unit.rounded_gate
+    let scaled = window_chrome_caption_corner_projection(true, 2.0)
+    assert scaled.corner == 1.5 && scaled.rounded_gate
+    let fractional = window_chrome_caption_corner_projection(true, 0.5)
+    assert fractional.corner == 0.0 && fractional.rounded_gate
+    let scaled_four = window_chrome_caption_corner_projection(true, 4.0)
+    assert scaled_four.corner == 1.5 && scaled_four.rounded_gate
+}

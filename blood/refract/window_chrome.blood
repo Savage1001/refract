@@ -212,3 +212,23 @@ priv fn window_chrome_caption_style_projection(
         hover_symbol_alpha: hover_symbol_alpha,
     }
 }
+
+// Pure data projection of native/src/window_chrome.rs caption_corner rounded scale.
+// Caller-supplied rounded state and scale factor keep RtlGetVersion, Win32, GPUI,
+// painting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct WindowChromeCaptionCornerProjection {
+    corner: f32,
+    rounded_gate: bool,
+}
+
+priv fn window_chrome_caption_corner_projection(
+    rounded: bool,
+    scale_factor: f32
+) -> WindowChromeCaptionCornerProjection requires !rounded || scale_factor > 0.0 {
+    let corner: f32 = if rounded { std.f32.floor(1.5 * scale_factor) / scale_factor } else { 0.0 }
+    return WindowChromeCaptionCornerProjection {
+        corner: corner,
+        rounded_gate: rounded,
+    }
+}
