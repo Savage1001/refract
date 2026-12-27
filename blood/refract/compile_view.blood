@@ -467,3 +467,33 @@ priv fn compile_interrupt_build_for_write_projection(
         queued: if queue_set { true } else { queued },
     }
 }
+
+// Pure data projection of native/src/compile_view.rs Library::stop_build.
+// Caller-supplied build-task/sync-task/selection/queued/force state keeps compiler
+// execution, window, GPUI, and App effects out; only cancellation/queued/force
+// boolean data is represented.
+@derive(Copy, std.Eq)
+priv struct CompileBuildStopProjection {
+    build_cancel_requested: bool,
+    sync_cancel_requested: bool,
+    selection_cleared: bool,
+    queued: bool,
+    force_next: bool,
+}
+
+priv fn compile_stop_build_projection(
+    build_task_present: bool,
+    sync_task_present: bool,
+    selection_present: bool,
+    queued: bool,
+    force_next: bool
+) -> CompileBuildStopProjection {
+    let selection_cleared: bool = selection_present
+    CompileBuildStopProjection {
+        build_cancel_requested: build_task_present,
+        sync_cancel_requested: sync_task_present,
+        selection_cleared: selection_cleared,
+        queued: if selection_cleared { false } else { queued },
+        force_next: if selection_cleared { false } else { force_next },
+    }
+}

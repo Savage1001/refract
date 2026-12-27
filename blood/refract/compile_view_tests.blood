@@ -290,3 +290,21 @@ test "ports compile interrupt-build-for-write state data" {
     let preserved = compile_interrupt_build_for_write_projection(false, false, true)
     assert !preserved.cancel_requested && !preserved.queue_set && preserved.queued
 }
+
+test "ports compile stop-build state data" {
+    let stopped = compile_stop_build_projection(true, true, true, true, true)
+    assert stopped.build_cancel_requested && stopped.sync_cancel_requested
+    assert stopped.selection_cleared && !stopped.queued && !stopped.force_next
+    let build_only = compile_stop_build_projection(true, false, true, false, true)
+    assert build_only.build_cancel_requested && !build_only.sync_cancel_requested
+    assert build_only.selection_cleared && !build_only.queued && !build_only.force_next
+    let sync_only = compile_stop_build_projection(false, true, false, true, true)
+    assert !sync_only.build_cancel_requested && sync_only.sync_cancel_requested
+    assert !sync_only.selection_cleared && sync_only.queued && sync_only.force_next
+    let no_tasks = compile_stop_build_projection(false, false, true, true, false)
+    assert !no_tasks.build_cancel_requested && !no_tasks.sync_cancel_requested
+    assert no_tasks.selection_cleared && !no_tasks.queued && !no_tasks.force_next
+    let preserved = compile_stop_build_projection(false, false, false, false, true)
+    assert !preserved.build_cancel_requested && !preserved.sync_cancel_requested
+    assert !preserved.selection_cleared && !preserved.queued && preserved.force_next
+}
