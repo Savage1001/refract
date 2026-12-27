@@ -1,0 +1,48 @@
+namespace refract
+
+// Pure data projections of native/src/asset_image.rs decode limits and dimension checks.
+// Caller-supplied dimensions keep decoding, rasterization, GPUI images, and App effects out.
+priv const ASSET_IMAGE_MAX_IMAGE_SIDE: u32 = 8192
+priv const ASSET_IMAGE_MAX_PIXEL_BYTES: u64 = 67_108_864
+
+@derive(Copy, std.Eq)
+priv struct AssetImageDecodeLimitsProjection {
+    max_width: u32,
+    max_height: u32,
+    max_alloc: u64,
+}
+
+priv fn asset_image_decode_limits_projection() -> AssetImageDecodeLimitsProjection {
+    return AssetImageDecodeLimitsProjection {
+        max_width: ASSET_IMAGE_MAX_IMAGE_SIDE,
+        max_height: ASSET_IMAGE_MAX_IMAGE_SIDE,
+        max_alloc: ASSET_IMAGE_MAX_PIXEL_BYTES,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct AssetImageDimensionsProjection {
+    capped_width: u32,
+    capped_height: u32,
+    byte_len: u64,
+    rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_check_dimensions_projection(
+    width: u32,
+    height: u32
+) -> AssetImageDimensionsProjection {
+    let capped_width: u32 = if width > ASSET_IMAGE_MAX_IMAGE_SIDE { ASSET_IMAGE_MAX_IMAGE_SIDE } else { width }
+    let capped_height: u32 = if height > ASSET_IMAGE_MAX_IMAGE_SIDE { ASSET_IMAGE_MAX_IMAGE_SIDE } else { height }
+    let byte_len: u64 = capped_width.to_u64() * capped_height.to_u64() * 4
+    let rejected = width > ASSET_IMAGE_MAX_IMAGE_SIDE || height > ASSET_IMAGE_MAX_IMAGE_SIDE
+        || byte_len == 0 || byte_len > ASSET_IMAGE_MAX_PIXEL_BYTES
+    return AssetImageDimensionsProjection {
+        capped_width: capped_width,
+        capped_height: capped_height,
+        byte_len: byte_len,
+        rejected: rejected,
+        accepted: !rejected,
+    }
+}

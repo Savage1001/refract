@@ -1,0 +1,22 @@
+namespace refract
+
+test "asset image decode limits and dimension data match native" {
+    let limits = asset_image_decode_limits_projection()
+    assert limits.max_width == 8192 && limits.max_height == 8192
+        && limits.max_alloc == 67_108_864
+    let small = asset_image_check_dimensions_projection(10, 20)
+    assert small.capped_width == 10 && small.capped_height == 20 && small.byte_len == 800
+        && small.accepted && !small.rejected
+    let zero = asset_image_check_dimensions_projection(0, 10)
+    assert zero.byte_len == 0 && zero.rejected && !zero.accepted
+    let width_over = asset_image_check_dimensions_projection(8193, 1)
+    assert width_over.capped_width == 8192 && width_over.byte_len == 32768
+        && width_over.rejected && !width_over.accepted
+    let height_over = asset_image_check_dimensions_projection(1, 8193)
+    assert height_over.capped_height == 8192 && height_over.byte_len == 32768
+        && height_over.rejected && !height_over.accepted
+    let pixel_over = asset_image_check_dimensions_projection(8192, 8192)
+    assert pixel_over.byte_len == 268_435_456 && pixel_over.rejected && !pixel_over.accepted
+    let exact = asset_image_check_dimensions_projection(4096, 4096)
+    assert exact.byte_len == 67_108_864 && exact.accepted && !exact.rejected
+}
