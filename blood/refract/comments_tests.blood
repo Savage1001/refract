@@ -271,3 +271,33 @@ test "ports commented_files aggregation data projection" {
     assert !decode_failure.entry_updated && !decode_failure.accumulated && !decode_failure.success_returned
     assert decode_failure.error_propagated
 }
+
+test "ports remap_files data projection" {
+    let encoded = comments_remap_files_projection(true, true, true, true, true, 123)
+    assert encoded.records_succeeded && !encoded.records_failed && encoded.record_attempted
+    assert encoded.record_succeeded && !encoded.record_failed && encoded.remap_present && encoded.changed
+    assert encoded.encode_attempted && encoded.encode_succeeded && !encoded.encode_failed
+    assert !encoded.too_large && encoded.some_returned && !encoded.none_returned && !encoded.error_propagated
+    let encode_failure = comments_remap_files_projection(true, true, true, true, false, 123)
+    assert encode_failure.records_succeeded && encode_failure.record_succeeded && encode_failure.changed
+    assert encode_failure.encode_attempted && !encode_failure.encode_succeeded && encode_failure.encode_failed
+    assert !encode_failure.some_returned && !encode_failure.none_returned && encode_failure.error_propagated
+    let too_large = comments_remap_files_projection(true, true, true, true, true, 4_194_305)
+    assert too_large.encode_attempted && too_large.encode_succeeded && too_large.too_large
+    assert !too_large.some_returned && !too_large.none_returned && too_large.error_propagated
+    let unchanged = comments_remap_files_projection(true, true, false, false, false, 999)
+    assert unchanged.records_succeeded && unchanged.record_succeeded
+    assert !unchanged.remap_present && !unchanged.changed && !unchanged.encode_attempted
+    assert !unchanged.encode_succeeded && !unchanged.encode_failed && !unchanged.too_large
+    assert !unchanged.some_returned && unchanged.none_returned && !unchanged.error_propagated
+    let records_failure = comments_remap_files_projection(false, true, true, true, true, 123)
+    assert !records_failure.records_succeeded && records_failure.records_failed
+    assert !records_failure.record_attempted && !records_failure.record_succeeded && !records_failure.record_failed
+    assert !records_failure.remap_present && !records_failure.changed && !records_failure.encode_attempted
+    assert !records_failure.some_returned && !records_failure.none_returned && records_failure.error_propagated
+    let record_failure = comments_remap_files_projection(true, false, true, true, true, 123)
+    assert record_failure.records_succeeded && record_failure.record_attempted
+    assert !record_failure.record_succeeded && record_failure.record_failed
+    assert !record_failure.remap_present && !record_failure.changed && !record_failure.encode_attempted
+    assert !record_failure.some_returned && !record_failure.none_returned && record_failure.error_propagated
+}

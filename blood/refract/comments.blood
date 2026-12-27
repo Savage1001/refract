@@ -445,6 +445,77 @@ priv fn comments_commented_files_aggregation_projection(
     }
 }
 
+// Pure data projection of native/src/comments.rs remap_files record/encode flow.
+// Caller-supplied decoded-records/remap/change/encoded outcomes keep metadata,
+// serde_json::from_slice/from_str/to_vec, filesystem, path, record mutation,
+// comments update/orphan_file_anchors, codec/planning, commented_files,
+// read_comments, and App effects out. Existing comments update/orphan_file_anchors,
+// codec/planning, commented_files, and read_comments projections remain separate.
+// records_succeeded/records_failed and record_* represent the native decode ?
+// gates as data only; remap_present/changed represent remap and changed state as
+// data only; encode_attempted/encode_succeeded/encode_failed/too_large represent
+// encode_changed_comments and the COMMENTS_LIMIT comparison as data only;
+// some_returned/none_returned/error_propagated represent the native result as
+// data only. No filesystem, path, JSON decoding, record mutation, serialization,
+// or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct CommentsRemapFilesProjection {
+    records_succeeded: bool,
+    records_failed: bool,
+    record_attempted: bool,
+    record_succeeded: bool,
+    record_failed: bool,
+    remap_present: bool,
+    changed: bool,
+    encode_attempted: bool,
+    encode_succeeded: bool,
+    encode_failed: bool,
+    too_large: bool,
+    some_returned: bool,
+    none_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn comments_remap_files_projection(
+    records_ok: bool,
+    record_ok: bool,
+    remap_ok: bool,
+    changed_ok: bool,
+    encode_ok: bool,
+    bytes_len: u64
+) -> CommentsRemapFilesProjection {
+    let records_succeeded = records_ok
+    let records_failed = !records_ok
+    let record_attempted = records_succeeded
+    let record_succeeded = record_attempted && record_ok
+    let record_failed = record_attempted && !record_ok
+    let remap_present = record_succeeded && remap_ok
+    let changed = records_succeeded && record_succeeded && changed_ok
+    let encode_attempted = changed
+    let encode_succeeded = encode_attempted && encode_ok
+    let encode_failed = encode_attempted && !encode_ok
+    let too_large = encode_succeeded && bytes_len > 4_194_304
+    let some_returned = encode_succeeded && !too_large
+    let none_returned = records_succeeded && record_succeeded && !changed_ok
+    let error_propagated = records_failed || record_failed || encode_failed || too_large
+    return CommentsRemapFilesProjection {
+        records_succeeded: records_succeeded,
+        records_failed: records_failed,
+        record_attempted: record_attempted,
+        record_succeeded: record_succeeded,
+        record_failed: record_failed,
+        remap_present: remap_present,
+        changed: changed,
+        encode_attempted: encode_attempted,
+        encode_succeeded: encode_succeeded,
+        encode_failed: encode_failed,
+        too_large: too_large,
+        some_returned: some_returned,
+        none_returned: none_returned,
+        error_propagated: error_propagated,
+    }
+}
+
 priv fn comments_filter(comments: Vec<Comment>, query: str) -> Vec<Comment> {
     let folded = comments_search_query(query)
     let matches: Vec<Comment> = []
