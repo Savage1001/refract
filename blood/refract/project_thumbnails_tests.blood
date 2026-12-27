@@ -588,6 +588,33 @@ test "ports project thumbnail PNG fixed Huffman next-code offset data" {
     assert !distance_excessive.valid && distance_excessive.length == 0 && distance_excessive.offset == 0
 }
 
+test "ports project thumbnail PNG fixed Huffman symbol order data" {
+    let first_7 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(0)
+    assert first_7.valid && first_7.symbol == 256 && first_7.length == 7
+    let last_7 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(23)
+    assert last_7.valid && last_7.symbol == 279 && last_7.length == 7
+    let first_8 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(24)
+    assert first_8.valid && first_8.symbol == 0 && first_8.length == 8
+    let last_8 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(167)
+    assert last_8.valid && last_8.symbol == 143 && last_8.length == 8
+    let second_8 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(168)
+    assert second_8.valid && second_8.symbol == 280 && second_8.length == 8
+    let construction_287 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(175)
+    assert construction_287.valid && construction_287.symbol == 287 && construction_287.length == 8
+    let first_9 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(176)
+    assert first_9.valid && first_9.symbol == 144 && first_9.length == 9
+    let last_9 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(287)
+    assert last_9.valid && last_9.symbol == 255 && last_9.length == 9
+    let invalid = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(288)
+    assert !invalid.valid && invalid.symbol == 0 && invalid.length == 0
+    let distance_0 = project_thumbnail_png_deflate_fixed_distance_symbol_order_projection(0)
+    assert distance_0.valid && distance_0.symbol == 0 && distance_0.length == 5
+    let distance_31 = project_thumbnail_png_deflate_fixed_distance_symbol_order_projection(31)
+    assert distance_31.valid && distance_31.symbol == 31 && distance_31.length == 5
+    let distance_invalid = project_thumbnail_png_deflate_fixed_distance_symbol_order_projection(32)
+    assert !distance_invalid.valid && distance_invalid.symbol == 0 && distance_invalid.length == 0
+}
+
 test "ports project thumbnail PNG fixed Huffman canonical code data" {
     let first = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(0)
     assert first.valid && first.length == 8 && first.code == 0x30

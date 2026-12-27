@@ -1244,6 +1244,71 @@ priv fn project_thumbnail_png_deflate_fixed_distance_next_code_offset_projection
     }
 }
 
+// Pure RFC 1951 fixed-Huffman canonical symbol-order data. Ranks are sorted
+// by code length then symbol; construction-only symbols are included.
+// Code assignment, tree generation, bitstream packing, and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+    symbol: u64,
+    length: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(
+    rank: u64
+) -> ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+    if rank < 24 {
+        return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+            symbol: 256 + rank,
+            length: 7,
+            valid: true,
+        }
+    }
+    if rank < 168 {
+        return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+            symbol: rank - 24,
+            length: 8,
+            valid: true,
+        }
+    }
+    if rank < 176 {
+        return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+            symbol: 280 + rank - 168,
+            length: 8,
+            valid: true,
+        }
+    }
+    if rank < 288 {
+        return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+            symbol: 144 + rank - 176,
+            length: 9,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+        symbol: 0,
+        length: 0,
+        valid: false,
+    }
+}
+
+priv fn project_thumbnail_png_deflate_fixed_distance_symbol_order_projection(
+    rank: u64
+) -> ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+    if rank < 32 {
+        return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+            symbol: rank,
+            length: 5,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+        symbol: 0,
+        length: 0,
+        valid: false,
+    }
+}
+
 // Pure RFC 1951 fixed-Huffman canonical code data. Construction-only symbols
 // 286-287 and distance 30-31 are included; bitstream packing, tree generation,
 // compression, and App effects are not implied.
