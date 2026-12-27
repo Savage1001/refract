@@ -142,6 +142,16 @@ priv fn local_file_bounded_read_error_gate_projection(
     }
 }
 
+// Pure data projection of native/src/project_store.rs read_local_file success value.
+// Caller-supplied owned bytes keep open_local_file, canonicalization, filesystem,
+// path, File::open, file.metadata, take/read_to_end, reading, and App effects out.
+// Existing local_file_bounded_read_error_gate_projection and filesystem readers remain
+// separate. bytes.clone() represents Ok(bytes) as data only; no filesystem, path,
+// reading, or App effect is performed.
+priv fn local_file_bounded_read_value_projection(bytes: Vec<u8>) -> Vec<u8> {
+    bytes.clone()
+}
+
 // Pure data projection of native/src/project_store.rs open_local_file
 // path-validation error gate. Caller-supplied folder/path-canonicalize,
 // containment/regular-file/metadata/open outcomes keep canonicalize,

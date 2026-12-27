@@ -124,6 +124,23 @@ test "ports local-file bounded-read size-limit rejection error gate data" {
     assert !zero_limit.too_large_error && !zero_limit.error_propagated
 }
 
+test "ports local-file bounded-read success value data" {
+    let ordinary: Vec<u8> = []
+    ordinary.push(65)
+    ordinary.push(66)
+    ordinary.push(67)
+    let ordinary_value = local_file_bounded_read_value_projection(ordinary)
+    assert ordinary_value.len() == 3 && ordinary_value[0] == 65 && ordinary_value[1] == 66 && ordinary_value[2] == 67
+    let empty: Vec<u8> = []
+    let empty_value = local_file_bounded_read_value_projection(empty)
+    assert empty_value.len() == 0
+    let binary: Vec<u8> = []
+    binary.push(0)
+    binary.push(255)
+    let binary_value = local_file_bounded_read_value_projection(binary)
+    assert binary_value.len() == 2 && binary_value[0] == 0 && binary_value[1] == 255
+}
+
 test "ports local-file open path-validation error gate data" {
     let all_succeeded = local_file_open_path_validation_error_gate_projection(true, true, true, true, true, true)
     assert all_succeeded.folder_canonicalized && all_succeeded.path_canonicalize_attempted && all_succeeded.path_canonicalized
