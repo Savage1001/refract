@@ -1356,3 +1356,25 @@ test "ports version compare-project file classification data projection" {
     let absent = version_compare_file_projection(false, false, false, false, false)
     assert absent.skipped && !absent.size_checked && !absent.changed && !absent.deleted && !absent.added && !absent.unchanged
 }
+
+test "ports version compare-project folder/root mapping data projection" {
+    let folder_added = version_compare_folder_root_projection(true, false, true, false, false, false)
+    assert folder_added.folder_mapping_attempted && folder_added.folder_added && !folder_added.folder_deleted
+    assert folder_added.folder_name_suffixed && !folder_added.root_checked && !folder_added.root_document
+    let folder_deleted = version_compare_folder_root_projection(true, true, false, false, false, false)
+    assert folder_deleted.folder_mapping_attempted && !folder_deleted.folder_added && folder_deleted.folder_deleted
+    assert folder_deleted.folder_name_suffixed && !folder_deleted.root_document
+    let folder_unchanged = version_compare_folder_root_projection(true, true, true, false, false, false)
+    assert !folder_unchanged.folder_mapping_attempted && !folder_unchanged.folder_added && !folder_unchanged.folder_deleted
+    assert !folder_unchanged.folder_name_suffixed && !folder_unchanged.root_document
+    let no_previous_dirs = version_compare_folder_root_projection(false, false, true, false, false, false)
+    assert !no_previous_dirs.folder_mapping_attempted && !no_previous_dirs.folder_added && !no_previous_dirs.folder_deleted
+    let root_changed = version_compare_folder_root_projection(false, false, false, true, false, true)
+    assert root_changed.root_checked && root_changed.root_document && !root_changed.folder_mapping_attempted
+    let root_empty = version_compare_folder_root_projection(false, false, false, true, true, true)
+    assert root_empty.root_checked && !root_empty.root_document
+    let root_unchanged = version_compare_folder_root_projection(false, false, false, true, false, false)
+    assert root_unchanged.root_checked && !root_unchanged.root_document
+    let root_absent = version_compare_folder_root_projection(false, false, false, false, false, true)
+    assert !root_absent.root_checked && !root_absent.root_document
+}

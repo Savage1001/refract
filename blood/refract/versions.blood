@@ -2570,3 +2570,59 @@ priv fn version_compare_file_projection(
         size_error: size_error,
     }
 }
+
+// Pure data projection of native/src/versions.rs compare_project folder/root
+// difference mapping. Caller-supplied previous-directory presence, folder
+// membership, and root-file outcomes keep version.directories/current.directories,
+// symmetric_difference, sorting, format!("{name}/"), Difference construction,
+// project.root_file, filesystem, and App effects out. folder_mapping_attempted,
+// folder_added/folder_deleted, folder_name_suffixed, root_checked, and
+// root_document represent the native branches as data only. Existing
+// file-change classification, open_version, generic archive verification, and
+// compare_lines projections remain separate; no filesystem, set/sort, string
+// formatting, Difference construction, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionCompareFolderRootProjection {
+    previous_dirs_present: bool,
+    folder_in_previous: bool,
+    folder_in_now: bool,
+    root_present: bool,
+    root_empty: bool,
+    root_changed: bool,
+    folder_mapping_attempted: bool,
+    folder_added: bool,
+    folder_deleted: bool,
+    folder_name_suffixed: bool,
+    root_checked: bool,
+    root_document: bool,
+}
+
+priv fn version_compare_folder_root_projection(
+    previous_dirs_present: bool,
+    folder_in_previous: bool,
+    folder_in_now: bool,
+    root_present: bool,
+    root_empty: bool,
+    root_changed: bool
+) -> VersionCompareFolderRootProjection {
+    let folder_mapping_attempted = previous_dirs_present && folder_in_previous != folder_in_now
+    let folder_added = folder_mapping_attempted && folder_in_now
+    let folder_deleted = folder_mapping_attempted && !folder_in_now
+    let folder_name_suffixed = folder_mapping_attempted
+    let root_checked = root_present
+    let root_document = root_checked && !root_empty && root_changed
+    return VersionCompareFolderRootProjection {
+        previous_dirs_present: previous_dirs_present,
+        folder_in_previous: folder_in_previous,
+        folder_in_now: folder_in_now,
+        root_present: root_present,
+        root_empty: root_empty,
+        root_changed: root_changed,
+        folder_mapping_attempted: folder_mapping_attempted,
+        folder_added: folder_added,
+        folder_deleted: folder_deleted,
+        folder_name_suffixed: folder_name_suffixed,
+        root_checked: root_checked,
+        root_document: root_document,
+    }
+}
