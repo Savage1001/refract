@@ -1477,3 +1477,29 @@ test "ports version orphan-comment-file wrapper data projection" {
     assert set_failure_ignored.single_file_owned && !set_failure_ignored.set_constructed
     assert !set_failure_ignored.result_forwarded && !set_failure_ignored.error_returned
 }
+
+test "ports version compare-project input error-gate data projection" {
+    let ready = version_compare_project_input_projection(true, true, true)
+    assert ready.project_directory_attempted && ready.project_directory_succeeded && !ready.project_directory_failed
+    assert ready.open_version_attempted && ready.open_version_succeeded && !ready.open_version_failed
+    assert ready.tree_read_attempted && ready.tree_read_succeeded && !ready.tree_read_failed
+    assert ready.collections_ready && !ready.error_propagated
+    let directory_failure = version_compare_project_input_projection(false, true, true)
+    assert directory_failure.project_directory_attempted && !directory_failure.project_directory_succeeded
+    assert directory_failure.project_directory_failed && !directory_failure.open_version_attempted
+    assert !directory_failure.tree_read_attempted && !directory_failure.collections_ready && directory_failure.error_propagated
+    let directory_failure_ignored = version_compare_project_input_projection(false, false, false)
+    assert directory_failure_ignored.project_directory_failed && !directory_failure_ignored.open_version_attempted
+    assert !directory_failure_ignored.tree_read_attempted && directory_failure_ignored.error_propagated
+    let open_failure = version_compare_project_input_projection(true, false, true)
+    assert open_failure.project_directory_succeeded && open_failure.open_version_attempted
+    assert !open_failure.open_version_succeeded && open_failure.open_version_failed
+    assert !open_failure.tree_read_attempted && !open_failure.collections_ready && open_failure.error_propagated
+    let open_failure_tree_ignored = version_compare_project_input_projection(true, false, false)
+    assert open_failure_tree_ignored.open_version_failed && !open_failure_tree_ignored.tree_read_attempted
+    assert open_failure_tree_ignored.error_propagated
+    let tree_failure = version_compare_project_input_projection(true, true, false)
+    assert tree_failure.project_directory_succeeded && tree_failure.open_version_succeeded
+    assert tree_failure.tree_read_attempted && !tree_failure.tree_read_succeeded && tree_failure.tree_read_failed
+    assert !tree_failure.collections_ready && tree_failure.error_propagated
+}

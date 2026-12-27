@@ -2841,3 +2841,59 @@ priv fn version_orphan_comment_file_projection(
         error_returned: error_returned,
     }
 }
+
+// Pure data projection of native/src/versions.rs compare_project initial error gates.
+// Caller-supplied project_directory/open_version/VersionTree::from_project outcomes
+// keep project_directory, open_version pair construction, VersionTree::from_project,
+// filesystem, ZIP reading, HashSet/Vec collection, set union/sort, difference
+// construction, and App effects out. Existing open_version pair-result,
+// compare_project file-change classification, folder/root mapping, and snapshot
+// input-gate projections remain separate. error_propagated represents the native ?
+// chain as data only; collections_ready represents completion of all three input
+// gates without performing set/sort or difference construction. No filesystem, ZIP
+// reading, set/sort, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionCompareProjectInputProjection {
+    project_directory_attempted: bool,
+    project_directory_succeeded: bool,
+    project_directory_failed: bool,
+    open_version_attempted: bool,
+    open_version_succeeded: bool,
+    open_version_failed: bool,
+    tree_read_attempted: bool,
+    tree_read_succeeded: bool,
+    tree_read_failed: bool,
+    collections_ready: bool,
+    error_propagated: bool,
+}
+
+priv fn version_compare_project_input_projection(
+    project_directory_ok: bool,
+    open_version_ok: bool,
+    tree_read_ok: bool
+) -> VersionCompareProjectInputProjection {
+    let project_directory_attempted = true
+    let project_directory_succeeded = project_directory_attempted && project_directory_ok
+    let project_directory_failed = project_directory_attempted && !project_directory_ok
+    let open_version_attempted = project_directory_succeeded
+    let open_version_succeeded = open_version_attempted && open_version_ok
+    let open_version_failed = open_version_attempted && !open_version_ok
+    let tree_read_attempted = open_version_succeeded
+    let tree_read_succeeded = tree_read_attempted && tree_read_ok
+    let tree_read_failed = tree_read_attempted && !tree_read_ok
+    let collections_ready = tree_read_succeeded
+    let error_propagated = project_directory_failed || open_version_failed || tree_read_failed
+    return VersionCompareProjectInputProjection {
+        project_directory_attempted: project_directory_attempted,
+        project_directory_succeeded: project_directory_succeeded,
+        project_directory_failed: project_directory_failed,
+        open_version_attempted: open_version_attempted,
+        open_version_succeeded: open_version_succeeded,
+        open_version_failed: open_version_failed,
+        tree_read_attempted: tree_read_attempted,
+        tree_read_succeeded: tree_read_succeeded,
+        tree_read_failed: tree_read_failed,
+        collections_ready: collections_ready,
+        error_propagated: error_propagated,
+    }
+}
