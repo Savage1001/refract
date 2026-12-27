@@ -3205,3 +3205,79 @@ priv fn version_open_validation_projection(
         validation_error: validation_error,
     }
 }
+
+// Pure data projection of native/src/versions.rs open_version_archive error gates.
+// Caller-supplied metadata/file-kind/file-open/archive-open outcomes keep
+// versions_dir.join/format!, path.symlink_metadata, is_file, open_local_file,
+// ZipArchive::new, integrity_error/format!, filesystem, path, ZIP reading, and App
+// effects out. Path construction is infallible and represented as data only.
+// Existing open_version pair-result, validation gates, and generic archive
+// verification projections remain separate. invalid_archive_error represents the
+// direct !is_file Err branch; metadata_failed/file_open_failed and error_propagated
+// represent ? outcomes; archive_open_failed/integrity_error represents map_err as
+// data only; archive_returned represents Ok(ZipArchive) as data only. No
+// filesystem, path, ZIP reading, error construction, or App effect is performed.
+@derive(Copy)
+priv struct VersionOpenArchiveProjection {
+    path_attempted: bool,
+    path_succeeded: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_failed: bool,
+    file_kind_checked: bool,
+    file_kind_valid: bool,
+    invalid_archive_error: bool,
+    file_open_attempted: bool,
+    file_open_succeeded: bool,
+    file_open_failed: bool,
+    archive_open_attempted: bool,
+    archive_open_succeeded: bool,
+    archive_open_failed: bool,
+    archive_returned: bool,
+    error_propagated: bool,
+    integrity_error: bool,
+}
+
+priv fn version_open_archive_projection(
+    metadata_ok: bool,
+    file_kind_ok: bool,
+    file_open_ok: bool,
+    archive_open_ok: bool
+) -> VersionOpenArchiveProjection {
+    let path_attempted = true
+    let path_succeeded = path_attempted
+    let metadata_attempted = path_succeeded
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let file_kind_checked = metadata_succeeded
+    let file_kind_valid = file_kind_checked && file_kind_ok
+    let invalid_archive_error = file_kind_checked && !file_kind_ok
+    let file_open_attempted = file_kind_valid
+    let file_open_succeeded = file_open_attempted && file_open_ok
+    let file_open_failed = file_open_attempted && !file_open_ok
+    let archive_open_attempted = file_open_succeeded
+    let archive_open_succeeded = archive_open_attempted && archive_open_ok
+    let archive_open_failed = archive_open_attempted && !archive_open_ok
+    let archive_returned = archive_open_succeeded
+    let error_propagated = metadata_failed || file_open_failed
+    let integrity_error = archive_open_failed
+    return VersionOpenArchiveProjection {
+        path_attempted: path_attempted,
+        path_succeeded: path_succeeded,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_failed: metadata_failed,
+        file_kind_checked: file_kind_checked,
+        file_kind_valid: file_kind_valid,
+        invalid_archive_error: invalid_archive_error,
+        file_open_attempted: file_open_attempted,
+        file_open_succeeded: file_open_succeeded,
+        file_open_failed: file_open_failed,
+        archive_open_attempted: archive_open_attempted,
+        archive_open_succeeded: archive_open_succeeded,
+        archive_open_failed: archive_open_failed,
+        archive_returned: archive_returned,
+        error_propagated: error_propagated,
+        integrity_error: integrity_error,
+    }
+}

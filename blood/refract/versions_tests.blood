@@ -1663,3 +1663,42 @@ test "ports version open-version validation error-gate data projection" {
     assert !folders_root_rejected.validation_ready && !folders_root_rejected.error_propagated
     assert folders_root_rejected.validation_error
 }
+
+test "ports version open-version-archive error-gate data projection" {
+    let ready = version_open_archive_projection(true, true, true, true)
+    assert ready.path_attempted && ready.path_succeeded
+    assert ready.metadata_attempted && ready.metadata_succeeded && !ready.metadata_failed
+    assert ready.file_kind_checked && ready.file_kind_valid && !ready.invalid_archive_error
+    assert ready.file_open_attempted && ready.file_open_succeeded && !ready.file_open_failed
+    assert ready.archive_open_attempted && ready.archive_open_succeeded && !ready.archive_open_failed
+    assert ready.archive_returned && !ready.error_propagated && !ready.integrity_error
+    let metadata_error = version_open_archive_projection(false, true, true, true)
+    assert metadata_error.path_succeeded && metadata_error.metadata_attempted
+    assert !metadata_error.metadata_succeeded && metadata_error.metadata_failed
+    assert !metadata_error.file_kind_checked && !metadata_error.file_open_attempted && !metadata_error.archive_open_attempted
+    assert !metadata_error.archive_returned && metadata_error.error_propagated && !metadata_error.integrity_error
+    let metadata_error_ignored = version_open_archive_projection(false, false, false, false)
+    assert metadata_error_ignored.metadata_failed && !metadata_error_ignored.file_kind_checked
+    assert metadata_error_ignored.error_propagated && !metadata_error_ignored.integrity_error
+    let invalid_archive = version_open_archive_projection(true, false, true, true)
+    assert invalid_archive.metadata_succeeded && invalid_archive.file_kind_checked
+    assert !invalid_archive.file_kind_valid && invalid_archive.invalid_archive_error
+    assert !invalid_archive.file_open_attempted && !invalid_archive.archive_open_attempted
+    assert !invalid_archive.archive_returned && !invalid_archive.error_propagated && !invalid_archive.integrity_error
+    let invalid_archive_ignored_open = version_open_archive_projection(true, false, false, false)
+    assert invalid_archive_ignored_open.invalid_archive_error && !invalid_archive_ignored_open.file_open_attempted
+    assert !invalid_archive_ignored_open.error_propagated && !invalid_archive_ignored_open.integrity_error
+    let file_open_error = version_open_archive_projection(true, true, false, true)
+    assert file_open_error.file_kind_valid && file_open_error.file_open_attempted
+    assert !file_open_error.file_open_succeeded && file_open_error.file_open_failed
+    assert !file_open_error.archive_open_attempted && !file_open_error.archive_returned
+    assert file_open_error.error_propagated && !file_open_error.integrity_error
+    let file_open_error_ignored_archive = version_open_archive_projection(true, true, false, false)
+    assert file_open_error_ignored_archive.file_open_failed && !file_open_error_ignored_archive.archive_open_attempted
+    assert file_open_error_ignored_archive.error_propagated && !file_open_error_ignored_archive.integrity_error
+    let archive_open_error = version_open_archive_projection(true, true, true, false)
+    assert archive_open_error.file_open_succeeded && archive_open_error.archive_open_attempted
+    assert !archive_open_error.archive_open_succeeded && archive_open_error.archive_open_failed
+    assert !archive_open_error.archive_returned && !archive_open_error.error_propagated
+    assert archive_open_error.integrity_error
+}
