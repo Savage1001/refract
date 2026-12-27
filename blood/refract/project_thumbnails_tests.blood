@@ -383,6 +383,17 @@ test "ports project thumbnail cache save read dir error data" {
         && !other_invalid.cleanup_attempted
 }
 
+test "ports project thumbnail cache save directory entry error data" {
+    let valid_entry = project_thumbnail_directory_entry_error_projection(0)
+    assert valid_entry.valid && valid_entry.entry_considered && !valid_entry.ignored_error
+    let failed = project_thumbnail_directory_entry_error_projection(1)
+    assert failed.valid && !failed.entry_considered && failed.ignored_error
+    let invalid = project_thumbnail_directory_entry_error_projection(2)
+    assert !invalid.valid && !invalid.entry_considered && !invalid.ignored_error
+    let other_invalid = project_thumbnail_directory_entry_error_projection(99)
+    assert !other_invalid.valid && !other_invalid.entry_considered && !other_invalid.ignored_error
+}
+
 test "ports project thumbnail cache save stale PNG decision data" {
     let stale = project_thumbnail_stale_png_decision_projection(true, true, true, "old-id", false)
     assert stale.considered && stale.valid_stem && !stale.current_present && stale.remove

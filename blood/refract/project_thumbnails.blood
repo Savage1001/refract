@@ -720,6 +720,32 @@ priv fn project_thumbnail_read_dir_error_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs cache-save directory entries.
+// Role 0 is a valid entry and role 1 is an entry error skipped by flatten;
+// other roles are invalid. Caller-supplied role gates keep directory iteration,
+// path decoding, removals, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailDirectoryEntryErrorProjection {
+    entry_considered: bool,
+    ignored_error: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_directory_entry_error_projection(
+    entry_role: u64
+) -> ProjectThumbnailDirectoryEntryErrorProjection {
+    let valid_entry = entry_role == 0
+    let entry_error = entry_role == 1
+    let valid = valid_entry || entry_error
+    let entry_considered = valid && valid_entry
+    let ignored_error = valid && entry_error
+    return ProjectThumbnailDirectoryEntryErrorProjection {
+        entry_considered: entry_considered,
+        ignored_error: ignored_error,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs stale-PNG removal decision data.
 // Caller-supplied read-dir, extension, stem-presence, and current-membership gates keep
 // directory iteration, path decoding, filesystem removal, window, painting, and App effects out.
