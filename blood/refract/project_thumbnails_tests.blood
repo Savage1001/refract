@@ -548,6 +548,23 @@ test "ports project thumbnail cache save current ID set data" {
         && !single_current.contains_str("new-id")
 }
 
+test "ports project thumbnail cache save directory-create error data" {
+    let succeeded = project_thumbnail_cache_create_dir_error_projection(0)
+    assert succeeded.valid && succeeded.directory_created && !succeeded.error_propagated
+        && !succeeded.png_writes_blocked && !succeeded.index_write_blocked
+        && !succeeded.removals_blocked
+    let failed = project_thumbnail_cache_create_dir_error_projection(1)
+    assert failed.valid && !failed.directory_created && failed.error_propagated
+        && failed.png_writes_blocked && failed.index_write_blocked && failed.removals_blocked
+    let invalid = project_thumbnail_cache_create_dir_error_projection(2)
+    assert !invalid.valid && !invalid.directory_created && !invalid.error_propagated
+        && !invalid.png_writes_blocked && !invalid.index_write_blocked && !invalid.removals_blocked
+    let other_invalid = project_thumbnail_cache_create_dir_error_projection(99)
+    assert !other_invalid.valid && !other_invalid.directory_created
+        && !other_invalid.error_propagated && !other_invalid.png_writes_blocked
+        && !other_invalid.index_write_blocked && !other_invalid.removals_blocked
+}
+
 test "ports project thumbnail cache save stale PNG decision data" {
     let stale = project_thumbnail_stale_png_decision_projection(true, true, true, "old-id", false)
     assert stale.considered && stale.valid_stem && !stale.current_present && stale.remove

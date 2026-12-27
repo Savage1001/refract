@@ -927,6 +927,42 @@ priv fn project_thumbnail_cache_save_order_projection(
     return ordered
 }
 
+// Pure projection of native/src/project_thumbnails.rs save_cache directory creation.
+// Role 0 is create-dir success and role 1 is a create-dir error; other roles are invalid.
+// A create-dir error propagates and blocks PNG writes, the index write, and removals.
+// Caller-supplied role gates keep directory creation, ordered collection, filesystem
+// writes, removals, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailCacheCreateDirErrorProjection {
+    directory_created: bool,
+    error_propagated: bool,
+    png_writes_blocked: bool,
+    index_write_blocked: bool,
+    removals_blocked: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_cache_create_dir_error_projection(
+    create_dir_role: u64
+) -> ProjectThumbnailCacheCreateDirErrorProjection {
+    let succeeded = create_dir_role == 0
+    let failed = create_dir_role == 1
+    let valid = succeeded || failed
+    let directory_created = valid && succeeded
+    let error_propagated = valid && failed
+    let png_writes_blocked = error_propagated
+    let index_write_blocked = error_propagated
+    let removals_blocked = error_propagated
+    return ProjectThumbnailCacheCreateDirErrorProjection {
+        directory_created: directory_created,
+        error_propagated: error_propagated,
+        png_writes_blocked: png_writes_blocked,
+        index_write_blocked: index_write_blocked,
+        removals_blocked: removals_blocked,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs cache-save read-dir errors.
 // Role 0 is read-dir success and role 1 is a read-dir error that is ignored.
 // A read-dir error skips cleanup without propagating. Caller-supplied role gates
