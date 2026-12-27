@@ -1962,14 +1962,16 @@ test "ports version integrity-error helper data projection" {
     let ready = version_integrity_error_projection(true, true)
     assert ready.version_id_supplied && ready.detail_supplied && ready.invalid_data_kind
     assert ready.message_formatted && ready.error_constructed && ready.error_returned
-    let id_error = version_integrity_error_projection(false, true)
-    assert !id_error.version_id_supplied && id_error.detail_supplied && id_error.invalid_data_kind
-    assert !id_error.message_formatted && !id_error.error_constructed && !id_error.error_returned
-    let detail_error = version_integrity_error_projection(true, false)
-    assert detail_error.version_id_supplied && !detail_error.detail_supplied && detail_error.invalid_data_kind
-    assert !detail_error.message_formatted
-    assert !detail_error.error_constructed && !detail_error.error_returned
-    let both_error = version_integrity_error_projection(false, false)
-    assert !both_error.version_id_supplied && !both_error.detail_supplied && both_error.invalid_data_kind
-    assert !both_error.message_formatted && !both_error.error_constructed && !both_error.error_returned
+    let id_unsupplied = version_integrity_error_projection(false, true)
+    assert !id_unsupplied.version_id_supplied && id_unsupplied.detail_supplied
+    assert id_unsupplied.invalid_data_kind && id_unsupplied.message_formatted
+    assert id_unsupplied.error_constructed && id_unsupplied.error_returned
+    let detail_unsupplied = version_integrity_error_projection(true, false)
+    assert detail_unsupplied.version_id_supplied && !detail_unsupplied.detail_supplied
+    assert detail_unsupplied.invalid_data_kind && detail_unsupplied.message_formatted
+    assert detail_unsupplied.error_constructed && detail_unsupplied.error_returned
+    let both_unsupplied = version_integrity_error_projection(false, false)
+    assert !both_unsupplied.version_id_supplied && !both_unsupplied.detail_supplied
+    assert both_unsupplied.invalid_data_kind && both_unsupplied.message_formatted
+    assert both_unsupplied.error_constructed && both_unsupplied.error_returned
 }
