@@ -176,3 +176,24 @@ priv fn asset_image_svg_scale_projection(
         full_size_gate: !thumbnail_side_present,
     }
 }
+
+// Pure projection of native/src/asset_image.rs render_svg_icon scale selection.
+// Caller-supplied dimensions and pixel size keep SVG parsing, rasterization, GPUI images,
+// and App effects out. The scale is pixels divided by the longest dimension.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgIconScaleProjection {
+    longest: f32,
+    scale: f32,
+}
+
+priv fn asset_image_svg_icon_scale_projection(
+    width: f32,
+    height: f32,
+    pixels: f32
+) -> AssetImageSvgIconScaleProjection {
+    let longest: f32 = if width > height { width } else { height }
+    return AssetImageSvgIconScaleProjection {
+        longest: longest,
+        scale: pixels / longest,
+    }
+}

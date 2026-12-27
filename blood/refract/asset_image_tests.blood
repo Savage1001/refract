@@ -93,3 +93,12 @@ test "asset image SVG scale selections match native" {
     assert full_threshold.longest == 4096.0 && full_threshold.scale == 1.0
         && !full_threshold.thumbnail_gate && full_threshold.full_size_gate
 }
+
+test "asset image SVG icon scale selections match native" {
+    let width_dominant = asset_image_svg_icon_scale_projection(4.0, 2.0, 2.0)
+    assert width_dominant.longest == 4.0 && width_dominant.scale == 0.5
+    let height_dominant = asset_image_svg_icon_scale_projection(2.0, 8.0, 4.0)
+    assert height_dominant.longest == 8.0 && height_dominant.scale == 0.5
+    let icon_pixels = asset_image_svg_icon_scale_projection(4096.0, 2048.0, 1024.0)
+    assert icon_pixels.longest == 4096.0 && icon_pixels.scale == 0.25
+}
