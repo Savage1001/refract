@@ -368,6 +368,21 @@ test "ports project thumbnail cache save ordering data" {
     assert capped.len() == PROJECT_THUMBNAIL_MAX_ENTRIES
 }
 
+test "ports project thumbnail cache save read dir error data" {
+    let succeeded = project_thumbnail_read_dir_error_projection(0)
+    assert succeeded.valid && succeeded.read_dir_succeeded && !succeeded.ignored_error
+        && succeeded.cleanup_attempted
+    let failed = project_thumbnail_read_dir_error_projection(1)
+    assert failed.valid && !failed.read_dir_succeeded && failed.ignored_error
+        && !failed.cleanup_attempted
+    let invalid = project_thumbnail_read_dir_error_projection(2)
+    assert !invalid.valid && !invalid.read_dir_succeeded && !invalid.ignored_error
+        && !invalid.cleanup_attempted
+    let other_invalid = project_thumbnail_read_dir_error_projection(99)
+    assert !other_invalid.valid && !other_invalid.read_dir_succeeded && !other_invalid.ignored_error
+        && !other_invalid.cleanup_attempted
+}
+
 test "ports project thumbnail cache save stale PNG decision data" {
     let stale = project_thumbnail_stale_png_decision_projection(true, true, true, "old-id", false)
     assert stale.considered && stale.valid_stem && !stale.current_present && stale.remove

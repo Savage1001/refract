@@ -691,6 +691,35 @@ priv fn project_thumbnail_cache_save_order_projection(
     return ordered
 }
 
+// Pure projection of native/src/project_thumbnails.rs cache-save read-dir errors.
+// Role 0 is read-dir success and role 1 is a read-dir error that is ignored.
+// A read-dir error skips cleanup without propagating. Caller-supplied role gates
+// keep directory iteration, per-entry errors, removals, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailReadDirErrorProjection {
+    read_dir_succeeded: bool,
+    ignored_error: bool,
+    cleanup_attempted: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_read_dir_error_projection(
+    read_dir_role: u64
+) -> ProjectThumbnailReadDirErrorProjection {
+    let succeeded = read_dir_role == 0
+    let failed = read_dir_role == 1
+    let valid = succeeded || failed
+    let read_dir_succeeded = valid && succeeded
+    let ignored_error = valid && failed
+    let cleanup_attempted = read_dir_succeeded
+    return ProjectThumbnailReadDirErrorProjection {
+        read_dir_succeeded: read_dir_succeeded,
+        ignored_error: ignored_error,
+        cleanup_attempted: cleanup_attempted,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs stale-PNG removal decision data.
 // Caller-supplied read-dir, extension, stem-presence, and current-membership gates keep
 // directory iteration, path decoding, filesystem removal, window, painting, and App effects out.
