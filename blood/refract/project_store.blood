@@ -212,3 +212,54 @@ priv fn local_file_open_path_validation_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs list_projects
+// per-entry metadata decode/acceptance gate. Caller-supplied read/decode/
+// id-match/tab-draft outcomes keep read_local_file, serde_json::from_slice,
+// Project::is_tab_draft, project.refresh_derived, projects.push, filesystem,
+// JSON decoding, clock/derived, and App effects out. Existing read_project_metadata/
+// list_projects filesystem implementations and bounded-read/open-path projections
+// remain separate; later sorting is not implied. accepted and recorded represent
+// native acceptance/push as data only; skipped represents the native continue or
+// implicit skip branches as data only; no filesystem, JSON decoding, clock/derived,
+// or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectListMetadataAcceptanceProjection {
+    read_succeeded: bool,
+    decode_attempted: bool,
+    decode_succeeded: bool,
+    id_check_attempted: bool,
+    id_matched: bool,
+    tab_draft_checked: bool,
+    accepted: bool,
+    recorded: bool,
+    skipped: bool,
+}
+
+priv fn project_list_metadata_decode_acceptance_projection(
+    read_ok: bool,
+    decode_ok: bool,
+    id_matches: bool,
+    tab_draft: bool
+) -> ProjectListMetadataAcceptanceProjection {
+    let read_succeeded = read_ok
+    let decode_attempted = read_succeeded
+    let decode_succeeded = decode_attempted && decode_ok
+    let id_check_attempted = decode_succeeded
+    let id_matched = id_check_attempted && id_matches
+    let tab_draft_checked = id_matched
+    let accepted = tab_draft_checked && !tab_draft
+    let recorded = accepted
+    let skipped = !accepted
+    return ProjectListMetadataAcceptanceProjection {
+        read_succeeded: read_succeeded,
+        decode_attempted: decode_attempted,
+        decode_succeeded: decode_succeeded,
+        id_check_attempted: id_check_attempted,
+        id_matched: id_matched,
+        tab_draft_checked: tab_draft_checked,
+        accepted: accepted,
+        recorded: recorded,
+        skipped: skipped,
+    }
+}

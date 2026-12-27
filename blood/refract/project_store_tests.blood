@@ -155,3 +155,28 @@ test "ports local-file open path-validation error gate data" {
     assert open_failed.open_attempted && !open_failed.open_succeeded && !open_failed.file_returned
     assert !open_failed.invalid_input_error && open_failed.error_propagated
 }
+
+test "ports project list metadata decode/acceptance gate data" {
+    let all_succeeded = project_list_metadata_decode_acceptance_projection(true, true, true, false)
+    assert all_succeeded.read_succeeded && all_succeeded.decode_attempted && all_succeeded.decode_succeeded
+    assert all_succeeded.id_check_attempted && all_succeeded.id_matched && all_succeeded.tab_draft_checked
+    assert all_succeeded.accepted && all_succeeded.recorded && !all_succeeded.skipped
+    let read_failed = project_list_metadata_decode_acceptance_projection(false, true, true, false)
+    assert !read_failed.read_succeeded && !read_failed.decode_attempted && !read_failed.decode_succeeded
+    assert !read_failed.id_check_attempted && !read_failed.accepted && !read_failed.recorded && read_failed.skipped
+    let read_failed_ignored_decode_failure = project_list_metadata_decode_acceptance_projection(false, false, true, false)
+    assert !read_failed_ignored_decode_failure.decode_attempted && !read_failed_ignored_decode_failure.accepted
+    assert read_failed_ignored_decode_failure.skipped
+    let decode_failed = project_list_metadata_decode_acceptance_projection(true, false, true, false)
+    assert decode_failed.read_succeeded && decode_failed.decode_attempted && !decode_failed.decode_succeeded
+    assert !decode_failed.id_check_attempted && !decode_failed.accepted && !decode_failed.recorded && decode_failed.skipped
+    let id_mismatch = project_list_metadata_decode_acceptance_projection(true, true, false, false)
+    assert id_mismatch.decode_succeeded && id_mismatch.id_check_attempted && !id_mismatch.id_matched
+    assert !id_mismatch.tab_draft_checked && !id_mismatch.accepted && !id_mismatch.recorded && id_mismatch.skipped
+    let id_mismatch_ignored_tab_draft = project_list_metadata_decode_acceptance_projection(true, true, false, true)
+    assert !id_mismatch_ignored_tab_draft.tab_draft_checked && !id_mismatch_ignored_tab_draft.accepted
+    assert id_mismatch_ignored_tab_draft.skipped
+    let tab_draft = project_list_metadata_decode_acceptance_projection(true, true, true, true)
+    assert tab_draft.id_matched && tab_draft.tab_draft_checked
+    assert !tab_draft.accepted && !tab_draft.recorded && tab_draft.skipped
+}
