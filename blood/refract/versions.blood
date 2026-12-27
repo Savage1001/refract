@@ -2988,3 +2988,48 @@ priv fn version_compare_file_error_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs compare_lines initial error gates.
+// Caller-supplied project_directory/open_version outcomes keep project_directory,
+// open_version pair construction, filesystem, ZIP reading, source selection,
+// read_comparison_text, align_lines, reader, and App effects out. Existing
+// VersionCompareLinesSourceProjection, read_comparison_text, and align_lines
+// projections remain separate. error_propagated represents the native ? chain as
+// data only; source_selection_ready represents completion of both input gates
+// without performing kind-based source selection or comparison tasks. No
+// filesystem, ZIP reading, reader, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionCompareLinesInputProjection {
+    project_directory_attempted: bool,
+    project_directory_succeeded: bool,
+    project_directory_failed: bool,
+    open_version_attempted: bool,
+    open_version_succeeded: bool,
+    open_version_failed: bool,
+    source_selection_ready: bool,
+    error_propagated: bool,
+}
+
+priv fn version_compare_lines_input_projection(
+    project_directory_ok: bool,
+    open_version_ok: bool
+) -> VersionCompareLinesInputProjection {
+    let project_directory_attempted = true
+    let project_directory_succeeded = project_directory_attempted && project_directory_ok
+    let project_directory_failed = project_directory_attempted && !project_directory_ok
+    let open_version_attempted = project_directory_succeeded
+    let open_version_succeeded = open_version_attempted && open_version_ok
+    let open_version_failed = open_version_attempted && !open_version_ok
+    let source_selection_ready = open_version_succeeded
+    let error_propagated = project_directory_failed || open_version_failed
+    return VersionCompareLinesInputProjection {
+        project_directory_attempted: project_directory_attempted,
+        project_directory_succeeded: project_directory_succeeded,
+        project_directory_failed: project_directory_failed,
+        open_version_attempted: open_version_attempted,
+        open_version_succeeded: open_version_succeeded,
+        open_version_failed: open_version_failed,
+        source_selection_ready: source_selection_ready,
+        error_propagated: error_propagated,
+    }
+}
