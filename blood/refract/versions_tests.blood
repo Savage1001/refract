@@ -699,3 +699,22 @@ test "ports version snapshot post-archive tree-change gate data" {
     assert !archive_failed.tree_read_succeeded && !archive_failed.project_changed_rejected
     assert !archive_failed.archive_sync_attempted && archive_failed.error_propagated
 }
+
+test "ports version snapshot archive per-file start/open error gate data" {
+    let both_succeeded = version_snapshot_archive_file_error_gate_projection(true, true)
+    assert both_succeeded.zip_start_succeeded && both_succeeded.file_open_attempted
+    assert both_succeeded.file_open_succeeded && both_succeeded.copy_hash_attempted
+    assert !both_succeeded.error_propagated
+    let open_failed = version_snapshot_archive_file_error_gate_projection(true, false)
+    assert open_failed.zip_start_succeeded && open_failed.file_open_attempted
+    assert !open_failed.file_open_succeeded && !open_failed.copy_hash_attempted
+    assert open_failed.error_propagated
+    let start_failed = version_snapshot_archive_file_error_gate_projection(false, true)
+    assert !start_failed.zip_start_succeeded && !start_failed.file_open_attempted
+    assert !start_failed.file_open_succeeded && !start_failed.copy_hash_attempted
+    assert start_failed.error_propagated
+    let start_failed_ignored = version_snapshot_archive_file_error_gate_projection(false, false)
+    assert !start_failed_ignored.zip_start_succeeded && !start_failed_ignored.file_open_attempted
+    assert !start_failed_ignored.file_open_succeeded && !start_failed_ignored.copy_hash_attempted
+    assert start_failed_ignored.error_propagated
+}

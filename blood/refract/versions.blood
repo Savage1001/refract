@@ -1125,3 +1125,35 @@ priv fn version_snapshot_tree_change_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs write_snapshot_archive
+// per-file zip.start_file/open_local_file error gate. Caller-supplied
+// zip-start/file-open outcomes keep ZIP creation, file opening/hashing,
+// filesystem, and App effects out. The Pass 2 fingerprint gate remains
+// separate. copy_hash_attempted and error_propagated are data only; no
+// ZIP/file effect or error is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotArchiveFileErrorProjection {
+    zip_start_succeeded: bool,
+    file_open_attempted: bool,
+    file_open_succeeded: bool,
+    copy_hash_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_archive_file_error_gate_projection(
+    zip_start_ok: bool,
+    file_open_ok: bool
+) -> VersionSnapshotArchiveFileErrorProjection {
+    let file_open_attempted = zip_start_ok
+    let file_open_succeeded = file_open_attempted && file_open_ok
+    let copy_hash_attempted = file_open_succeeded
+    let error_propagated = !zip_start_ok || (file_open_attempted && !file_open_ok)
+    return VersionSnapshotArchiveFileErrorProjection {
+        zip_start_succeeded: zip_start_ok,
+        file_open_attempted: file_open_attempted,
+        file_open_succeeded: file_open_succeeded,
+        copy_hash_attempted: copy_hash_attempted,
+        error_propagated: error_propagated,
+    }
+}
