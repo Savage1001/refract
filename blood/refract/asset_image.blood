@@ -219,3 +219,28 @@ priv fn asset_image_svg_output_dimensions_projection(
         height: ceiled_height.to_u32(),
     }
 }
+
+// Pure projection of native/src/asset_image.rs render_svg_tree pixmap allocation gate.
+// Caller-supplied allocation presence keeps pixmap allocation, rasterization, GPUI images,
+// and App effects out. A missing allocation is rejected; a present allocation is accepted.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgPixmapAllocationProjection {
+    width: u32,
+    height: u32,
+    allocation_rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_svg_pixmap_allocation_projection(
+    width: u32,
+    height: u32,
+    pixmap_allocation_present: bool
+) -> AssetImageSvgPixmapAllocationProjection {
+    let allocation_rejected = !pixmap_allocation_present
+    return AssetImageSvgPixmapAllocationProjection {
+        width: width,
+        height: height,
+        allocation_rejected: allocation_rejected,
+        accepted: pixmap_allocation_present,
+    }
+}

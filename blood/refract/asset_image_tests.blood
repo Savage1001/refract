@@ -113,3 +113,12 @@ test "asset image SVG output dimensions match native" {
     let icon = asset_image_svg_output_dimensions_projection(4096.0, 2048.0, 0.25)
     assert icon.width == 1024 && icon.height == 512
 }
+
+test "asset image SVG pixmap allocation gates match native" {
+    let rejected = asset_image_svg_pixmap_allocation_projection(2, 1, false)
+    assert rejected.width == 2 && rejected.height == 1
+        && rejected.allocation_rejected && !rejected.accepted
+    let accepted = asset_image_svg_pixmap_allocation_projection(2, 1, true)
+    assert accepted.width == 2 && accepted.height == 1
+        && !accepted.allocation_rejected && accepted.accepted
+}
