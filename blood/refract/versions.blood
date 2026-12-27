@@ -1871,3 +1871,78 @@ priv fn version_list_entry_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs has_only_starter_history
+// directory-entry count gates. Caller-supplied first/second/third next/transpose
+// outcomes keep version_folder, fs::read_dir, entries iteration, filesystem,
+// list_project_versions, JSON decoding, ZIP, and App effects out. Existing
+// list_project_versions directory-enumeration and per-entry manifest-read
+// projections remain separate; later version/archive/source gates are not implied.
+// first_present/second_present/third_present represent Ok(Some/None) as data only;
+// true_returned/false_returned/continue_reached represent Ok(true), Ok(false), and
+// later continuation as data only; error_propagated represents transpose()? as data
+// only. The native || short-circuit skips the third next after second None.
+// No filesystem, directory enumeration, JSON decoding, ZIP, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionStarterHistoryEntriesProjection {
+    first_attempted: bool,
+    first_succeeded: bool,
+    first_failed: bool,
+    first_present: bool,
+    second_attempted: bool,
+    second_succeeded: bool,
+    second_failed: bool,
+    second_present: bool,
+    third_attempted: bool,
+    third_succeeded: bool,
+    third_failed: bool,
+    third_present: bool,
+    true_returned: bool,
+    false_returned: bool,
+    continue_reached: bool,
+    error_propagated: bool,
+}
+
+priv fn version_starter_history_entries_projection(
+    first_ok: bool,
+    first_present_ok: bool,
+    second_ok: bool,
+    second_present_ok: bool,
+    third_ok: bool,
+    third_present_ok: bool
+) -> VersionStarterHistoryEntriesProjection {
+    let first_attempted = true
+    let first_succeeded = first_ok
+    let first_failed = !first_ok
+    let first_present = first_succeeded && first_present_ok
+    let true_returned = first_succeeded && !first_present
+    let second_attempted = first_succeeded && first_present
+    let second_succeeded = second_attempted && second_ok
+    let second_failed = second_attempted && !second_ok
+    let second_present = second_succeeded && second_present_ok
+    let third_attempted = second_succeeded && second_present
+    let third_succeeded = third_attempted && third_ok
+    let third_failed = third_attempted && !third_ok
+    let third_present = third_succeeded && third_present_ok
+    let false_returned = (second_succeeded && !second_present) || (third_succeeded && third_present)
+    let continue_reached = third_succeeded && !third_present
+    let error_propagated = first_failed || second_failed || third_failed
+    return VersionStarterHistoryEntriesProjection {
+        first_attempted: first_attempted,
+        first_succeeded: first_succeeded,
+        first_failed: first_failed,
+        first_present: first_present,
+        second_attempted: second_attempted,
+        second_succeeded: second_succeeded,
+        second_failed: second_failed,
+        second_present: second_present,
+        third_attempted: third_attempted,
+        third_succeeded: third_succeeded,
+        third_failed: third_failed,
+        third_present: third_present,
+        true_returned: true_returned,
+        false_returned: false_returned,
+        continue_reached: continue_reached,
+        error_propagated: error_propagated,
+    }
+}

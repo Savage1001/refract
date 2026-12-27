@@ -1067,3 +1067,32 @@ test "ports version list per-entry manifest-read error gate data" {
     assert manifest_failed.manifest_read_attempted && !manifest_failed.manifest_read_succeeded
     assert !manifest_failed.manifest_recorded && manifest_failed.error_propagated
 }
+
+test "ports version starter-history entry-count data projection" {
+    let empty = version_starter_history_entries_projection(true, false, false, true, false, true)
+    assert empty.first_attempted && empty.first_succeeded && !empty.first_failed && !empty.first_present
+    assert !empty.second_attempted && !empty.third_attempted
+    assert empty.true_returned && !empty.false_returned && !empty.continue_reached && !empty.error_propagated
+    let one = version_starter_history_entries_projection(true, true, true, false, false, true)
+    assert one.first_present && one.second_attempted && one.second_succeeded && !one.second_present
+    assert !one.third_attempted
+    assert !one.true_returned && one.false_returned && !one.continue_reached && !one.error_propagated
+    let two = version_starter_history_entries_projection(true, true, true, true, true, false)
+    assert two.second_present && two.third_attempted && two.third_succeeded && !two.third_present
+    assert !two.true_returned && !two.false_returned && two.continue_reached && !two.error_propagated
+    let three = version_starter_history_entries_projection(true, true, true, true, true, true)
+    assert three.third_present
+    assert !three.true_returned && three.false_returned && !three.continue_reached && !three.error_propagated
+    let first_error = version_starter_history_entries_projection(false, true, true, true, true, true)
+    assert first_error.first_attempted && !first_error.first_succeeded && first_error.first_failed
+    assert !first_error.first_present && !first_error.second_attempted && !first_error.third_attempted
+    assert !first_error.true_returned && !first_error.false_returned && !first_error.continue_reached && first_error.error_propagated
+    let second_error = version_starter_history_entries_projection(true, true, false, true, true, true)
+    assert second_error.first_present && second_error.second_attempted && !second_error.second_succeeded && second_error.second_failed
+    assert !second_error.second_present && !second_error.third_attempted
+    assert !second_error.true_returned && !second_error.false_returned && !second_error.continue_reached && second_error.error_propagated
+    let third_error = version_starter_history_entries_projection(true, true, true, true, false, true)
+    assert third_error.second_present && third_error.third_attempted && !third_error.third_succeeded && third_error.third_failed
+    assert !third_error.third_present
+    assert !third_error.true_returned && !third_error.false_returned && !third_error.continue_reached && third_error.error_propagated
+}
