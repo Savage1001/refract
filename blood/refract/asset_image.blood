@@ -383,3 +383,67 @@ priv fn asset_image_pdf_bmp_header_projection(
         accepted: !fallback_gate,
     }
 }
+
+// Pure projection of native/src/asset_image.rs decode_pdf_bmp row layout and bounds.
+// Caller-supplied header fields, byte length, and overflow gates keep PDF decoding,
+// pixel buffers, rasterization, GPUI images, and App effects out.
+@derive(Copy, std.Eq)
+priv struct AssetImagePdfBmpLayoutProjection {
+    source_width: u32,
+    source_height: u32,
+    top_down: bool,
+    row_stride: u64,
+    pixel_bytes: u64,
+    header_end: u64,
+    end: u64,
+    dimensions_rejected: bool,
+    pixel_overflow: bool,
+    end_overflow: bool,
+    bounds_rejected: bool,
+    invalid_rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_pdf_bmp_layout_projection(
+    raw_width: i32,
+    raw_height: i32,
+    bytes_per_pixel: u32,
+    data_offset: u64,
+    dib_size: u32,
+    bytes_len: u64,
+    pixel_overflow: bool,
+    end_overflow: bool
+) -> AssetImagePdfBmpLayoutProjection {
+    let source_width: u32 = raw_width.to_u32()
+    let height_magnitude: i64 = if raw_height < 0 { 0 - raw_height.to_i64() }
+        else { raw_height.to_i64() }
+    let source_height: u32 = height_magnitude.to_u32()
+    let top_down = raw_height < 0
+    let dimensions = asset_image_check_dimensions_projection(source_width, source_height)
+    let dimensions_rejected = dimensions.rejected
+    let row_bytes: u64 = source_width.to_u64() * bytes_per_pixel.to_u64()
+    let row_stride: u64 = if dimensions_rejected { 0 } else { (row_bytes + 3) / 4 * 4 }
+    let pixel_bytes: u64 = if dimensions_rejected || pixel_overflow { 0 }
+        else { row_stride * source_height.to_u64() }
+    let header_end: u64 = 14 + dib_size.to_u64()
+    let end: u64 = if dimensions_rejected || pixel_overflow || end_overflow { 0 }
+        else { data_offset + pixel_bytes }
+    let bounds_rejected = !dimensions_rejected && !pixel_overflow && !end_overflow
+        && (data_offset < header_end || end > bytes_len)
+    let invalid_rejected = dimensions_rejected || pixel_overflow || end_overflow || bounds_rejected
+    return AssetImagePdfBmpLayoutProjection {
+        source_width: source_width,
+        source_height: source_height,
+        top_down: top_down,
+        row_stride: row_stride,
+        pixel_bytes: pixel_bytes,
+        header_end: header_end,
+        end: end,
+        dimensions_rejected: dimensions_rejected,
+        pixel_overflow: pixel_overflow,
+        end_overflow: end_overflow,
+        bounds_rejected: bounds_rejected,
+        invalid_rejected: invalid_rejected,
+        accepted: !invalid_rejected,
+    }
+}

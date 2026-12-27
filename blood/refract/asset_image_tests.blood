@@ -202,3 +202,36 @@ test "asset image PDF BMP header gates match native" {
     assert !unsupported_bpp.header_fallback && unsupported_bpp.fallback_gate
         && unsupported_bpp.bytes_per_pixel == 0 && !unsupported_bpp.accepted
 }
+
+test "asset image PDF BMP row layout and bounds match native" {
+    let bpp24 = asset_image_pdf_bmp_layout_projection(3, 2, 3, 54, 40, 78, false, false)
+    assert bpp24.source_width == 3 && bpp24.source_height == 2 && !bpp24.top_down
+        && bpp24.row_stride == 12 && bpp24.pixel_bytes == 24
+        && bpp24.header_end == 54 && bpp24.end == 78
+        && !bpp24.dimensions_rejected && !bpp24.bounds_rejected && bpp24.accepted
+    let bpp32 = asset_image_pdf_bmp_layout_projection(2, 2, 4, 54, 40, 70, false, false)
+    assert bpp32.row_stride == 8 && bpp32.pixel_bytes == 16 && bpp32.end == 70
+        && bpp32.accepted
+    let top_down = asset_image_pdf_bmp_layout_projection(3, -2, 3, 54, 40, 78, false, false)
+    assert top_down.top_down && top_down.source_height == 2 && top_down.accepted
+    let padding = asset_image_pdf_bmp_layout_projection(1, 1, 3, 54, 40, 58, false, false)
+    assert padding.row_stride == 4 && padding.pixel_bytes == 4 && padding.end == 58
+        && padding.accepted
+    let offset_before_header = asset_image_pdf_bmp_layout_projection(3, 2, 3, 53, 40, 78, false, false)
+    assert offset_before_header.bounds_rejected && offset_before_header.invalid_rejected
+        && !offset_before_header.accepted && offset_before_header.end == 77
+    let truncated = asset_image_pdf_bmp_layout_projection(3, 2, 3, 54, 40, 77, false, false)
+    assert truncated.bounds_rejected && truncated.invalid_rejected
+        && !truncated.accepted && truncated.end == 78
+    let pixel_overflow = asset_image_pdf_bmp_layout_projection(3, 2, 3, 54, 40, 78, true, false)
+    assert pixel_overflow.pixel_overflow && pixel_overflow.pixel_bytes == 0
+        && pixel_overflow.end == 0 && pixel_overflow.invalid_rejected
+        && !pixel_overflow.accepted && !pixel_overflow.bounds_rejected
+    let end_overflow = asset_image_pdf_bmp_layout_projection(3, 2, 3, 54, 40, 78, false, true)
+    assert end_overflow.end_overflow && end_overflow.end == 0
+        && end_overflow.invalid_rejected && !end_overflow.accepted
+        && !end_overflow.bounds_rejected
+    let dimension_over = asset_image_pdf_bmp_layout_projection(8193, 1, 3, 54, 40, 78, false, false)
+    assert dimension_over.dimensions_rejected && dimension_over.row_stride == 0
+        && dimension_over.invalid_rejected && !dimension_over.accepted
+}
