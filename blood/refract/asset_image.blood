@@ -510,3 +510,31 @@ priv fn asset_image_pdf_bmp_target_projection(
         direct_gate: !thumbnail_gate,
     }
 }
+
+// Pure projection of native/src/asset_image.rs decode_pdf_bmp RgbaImage::from_raw buffer gate.
+// image 0.25.10 check_image_fits accepts buffer_len >= expected_len and uses checked length;
+// caller-supplied accepted dimensions and buffer length keep allocation and rasterization out.
+@derive(Copy, std.Eq)
+priv struct AssetImagePdfBmpBufferProjection {
+    expected_len: u64,
+    buffer_len: u64,
+    length_overflow: bool,
+    buffer_rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_pdf_bmp_buffer_projection(
+    dimensions: AssetImageDimensionsProjection,
+    buffer_len: u64,
+    length_overflow: bool
+) -> AssetImagePdfBmpBufferProjection requires dimensions.accepted {
+    let expected_len: u64 = if length_overflow { 0 } else { dimensions.byte_len }
+    let buffer_rejected = length_overflow || buffer_len < expected_len
+    return AssetImagePdfBmpBufferProjection {
+        expected_len: expected_len,
+        buffer_len: buffer_len,
+        length_overflow: length_overflow,
+        buffer_rejected: buffer_rejected,
+        accepted: !buffer_rejected,
+    }
+}

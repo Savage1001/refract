@@ -268,3 +268,18 @@ test "asset image PDF BMP target-dimension gates match native" {
     let both_over = asset_image_pdf_bmp_target_projection(128, 128, 64, 32)
     assert both_over.thumbnail_gate && !both_over.direct_gate
 }
+
+test "asset image PDF BMP buffer gates match native" {
+    let dims = asset_image_check_dimensions_projection(3, 2)
+    let exact = asset_image_pdf_bmp_buffer_projection(dims, 24, false)
+    assert exact.expected_len == 24 && !exact.buffer_rejected && exact.accepted
+    let larger = asset_image_pdf_bmp_buffer_projection(dims, 25, false)
+    assert larger.expected_len == 24 && !larger.buffer_rejected && larger.accepted
+    let shorter = asset_image_pdf_bmp_buffer_projection(dims, 23, false)
+    assert shorter.expected_len == 24 && shorter.buffer_rejected && !shorter.accepted
+    let empty = asset_image_pdf_bmp_buffer_projection(dims, 0, false)
+    assert empty.buffer_rejected && !empty.accepted
+    let overflow = asset_image_pdf_bmp_buffer_projection(dims, 24, true)
+    assert overflow.length_overflow && overflow.expected_len == 0
+        && overflow.buffer_rejected && !overflow.accepted
+}
