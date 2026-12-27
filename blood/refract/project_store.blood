@@ -1005,3 +1005,57 @@ priv fn project_save_source_stage_file_read_only_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs save_source
+// comments plan error gate. Caller-supplied comments/path/plan outcomes keep
+// read_comments_file, original_comments matching, folder.join,
+// ProjectFilePath::new, comments::plan_edit, expected/edited selection,
+// staging, persisting, filesystem, path evaluation, comments, and App effects
+// out. Existing comments planning/codec, comments recheck, source recheck, and
+// staging/atomic-write projections remain separate. original_comments_present
+// represents the Some(bytes) match arm as data only; path_* represents the
+// ProjectFilePath::new error gate as data only; plan_* represents plan_edit as
+// data only; next_comments_present represents Ok(Some(bytes)) versus Ok(None)
+// as data only; error_propagated represents InvalidInput/plan_edit errors as
+// data only. No filesystem, path, comments, staging, persisting, or App effect
+// is performed; later stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceCommentsPlanProjection {
+    original_comments_present: bool,
+    path_attempted: bool,
+    path_valid: bool,
+    invalid_path_error: bool,
+    plan_attempted: bool,
+    plan_succeeded: bool,
+    plan_failed: bool,
+    next_comments_present: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_comments_plan_gate_projection(
+    comments_present: bool,
+    path_ok: bool,
+    plan_ok: bool,
+    plan_comment_present: bool
+) -> ProjectSaveSourceCommentsPlanProjection {
+    let original_comments_present = comments_present
+    let path_attempted = original_comments_present
+    let path_valid = path_attempted && path_ok
+    let invalid_path_error = path_attempted && !path_ok
+    let plan_attempted = path_valid
+    let plan_succeeded = plan_attempted && plan_ok
+    let plan_failed = plan_attempted && !plan_ok
+    let next_comments_present = plan_succeeded && plan_comment_present
+    let error_propagated = invalid_path_error || plan_failed
+    return ProjectSaveSourceCommentsPlanProjection {
+        original_comments_present: original_comments_present,
+        path_attempted: path_attempted,
+        path_valid: path_valid,
+        invalid_path_error: invalid_path_error,
+        plan_attempted: plan_attempted,
+        plan_succeeded: plan_succeeded,
+        plan_failed: plan_failed,
+        next_comments_present: next_comments_present,
+        error_propagated: error_propagated,
+    }
+}

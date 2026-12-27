@@ -570,3 +570,32 @@ test "ports save_source stage_file read-only gate data" {
     assert !missing_parent_ignored_metadata_and_readonly.readonly_error && !missing_parent_ignored_metadata_and_readonly.writable
     assert missing_parent_ignored_metadata_and_readonly.error_propagated
 }
+
+test "ports save_source comments plan gate data" {
+    let no_comments = project_save_source_comments_plan_gate_projection(false, true, true, true)
+    assert !no_comments.original_comments_present && !no_comments.path_attempted && !no_comments.path_valid
+    assert !no_comments.invalid_path_error && !no_comments.plan_attempted && !no_comments.plan_succeeded
+    assert !no_comments.plan_failed && !no_comments.next_comments_present && !no_comments.error_propagated
+    let invalid_path = project_save_source_comments_plan_gate_projection(true, false, true, true)
+    assert invalid_path.original_comments_present && invalid_path.path_attempted && !invalid_path.path_valid
+    assert invalid_path.invalid_path_error && !invalid_path.plan_attempted && !invalid_path.plan_succeeded
+    assert !invalid_path.plan_failed && !invalid_path.next_comments_present && invalid_path.error_propagated
+    let invalid_path_ignored_plan = project_save_source_comments_plan_gate_projection(true, false, false, false)
+    assert invalid_path_ignored_plan.original_comments_present && invalid_path_ignored_plan.path_attempted
+    assert !invalid_path_ignored_plan.path_valid && invalid_path_ignored_plan.invalid_path_error
+    assert !invalid_path_ignored_plan.plan_attempted && !invalid_path_ignored_plan.plan_succeeded
+    assert !invalid_path_ignored_plan.plan_failed && !invalid_path_ignored_plan.next_comments_present
+    assert invalid_path_ignored_plan.error_propagated
+    let plan_failure = project_save_source_comments_plan_gate_projection(true, true, false, true)
+    assert plan_failure.original_comments_present && plan_failure.path_attempted && plan_failure.path_valid
+    assert !plan_failure.invalid_path_error && plan_failure.plan_attempted && !plan_failure.plan_succeeded
+    assert plan_failure.plan_failed && !plan_failure.next_comments_present && plan_failure.error_propagated
+    let plan_none = project_save_source_comments_plan_gate_projection(true, true, true, false)
+    assert plan_none.original_comments_present && plan_none.path_attempted && plan_none.path_valid
+    assert !plan_none.invalid_path_error && plan_none.plan_attempted && plan_none.plan_succeeded
+    assert !plan_none.plan_failed && !plan_none.next_comments_present && !plan_none.error_propagated
+    let plan_some = project_save_source_comments_plan_gate_projection(true, true, true, true)
+    assert plan_some.original_comments_present && plan_some.path_attempted && plan_some.path_valid
+    assert !plan_some.invalid_path_error && plan_some.plan_attempted && plan_some.plan_succeeded
+    assert !plan_some.plan_failed && plan_some.next_comments_present && !plan_some.error_propagated
+}
