@@ -2066,7 +2066,7 @@ DEALINGS IN THE SOFTWARE.
 Creative Commons Zero v1.0 Universal (CC0-1.0)
 Crates:
 - notify 8.2.2
-- notify 9.0.0
+- notify 9.0.1
 License text:
 --------------------------------------------------------------------------------
 Creative Commons CC0 1.0 Universal
@@ -8508,7 +8508,7 @@ THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR I
 ================================================================================
 MIT License (MIT)
 Crates:
-- libc 0.2.191
+- libc 0.2.192
 License text:
 --------------------------------------------------------------------------------
 Copyright (c) The Rust Project Developers
@@ -10467,7 +10467,7 @@ Crates:
 - ref-cast-impl 1.0.27
 - ref-cast 1.0.27
 - rustc-hash 1.1.0
-- rustix 1.1.6
+- rustix 1.1.7
 - rustversion 1.0.23
 - semver 1.0.28
 - serde-saphyr 1.3.0
