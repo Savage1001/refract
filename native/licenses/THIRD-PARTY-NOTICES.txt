@@ -4279,7 +4279,7 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Crates:
-- uuid 1.29.3
+- uuid 1.30.0
 License text:
 --------------------------------------------------------------------------------
 Copyright (c) 2014 The Rust Project Developers
@@ -9914,6 +9914,7 @@ Crates:
 - taffy 0.15.1
 - tauri-winrt-notification 0.8.1
 - tree-sitter-json 0.24.8
+- uuid-rng-internal 1.30.0
 - winapi-i686-pc-windows-gnu 0.4.0
 - winapi-x86_64-pc-windows-gnu 0.4.0
 - windows-collections 0.2.0
