@@ -255,11 +255,12 @@ struct Library {
     project_external_drop: Option<ProjectDropPreview>,
     save_queue: VecDeque<SourceSave>,
     build_task: Option<RunningBuild>,
-    preview_build_task: Option<compile_view::RunningPreview>,
+    preview_build_tasks: Vec<compile_view::RunningPreview>,
     preview_dispatch: Option<Task<()>>,
     preview_dirty: bool,
     preview_revision: u64,
     saved_build_revision: u64,
+    displayed_preview_revision: u64,
     sync_task: Option<RunningSync>,
     #[cfg(all(test, feature = "ui-tests"))]
     test_compiler: Option<compile_view::Compiler>,
@@ -775,11 +776,12 @@ impl Library {
             project_external_drop: None,
             save_queue: VecDeque::new(),
             build_task: None,
-            preview_build_task: None,
+            preview_build_tasks: Vec::new(),
             preview_dispatch: None,
             preview_dirty: false,
             preview_revision: 0,
             saved_build_revision: 0,
+            displayed_preview_revision: 0,
             sync_task: None,
             #[cfg(all(test, feature = "ui-tests"))]
             test_compiler: None,
@@ -1448,6 +1450,7 @@ impl Library {
         };
         self.cancel_realtime_preview();
         self.saved_build_revision = self.preview_revision;
+        self.displayed_preview_revision = self.preview_revision;
         let answer = prompt_view::open(window, cx, message, detail, action, Some("Cancel"));
         let executor = cx.background_executor().clone();
         let path = self.projects_dir.clone();

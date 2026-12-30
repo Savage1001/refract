@@ -150,6 +150,7 @@ impl Library {
         selection.build.invalidate(cx);
         self.cancel_realtime_preview();
         self.saved_build_revision = self.preview_revision;
+        self.displayed_preview_revision = self.preview_revision;
         self.start_pending_project_setting(window, cx);
         cx.notify();
     }
