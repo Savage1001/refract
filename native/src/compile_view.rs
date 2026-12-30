@@ -159,9 +159,18 @@ impl Library {
                 (build, preview)
             });
             #[cfg(not(all(test, feature = "ui-tests")))]
-            let result = TexToolchain::discover().and_then(|toolchain| {
-                compile_project_with_preview(&projects, &project, &toolchain, &run_cancel, force)
-            });
+            let result = project
+                .latex_engine()
+                .and_then(TexToolchain::for_engine)
+                .and_then(|toolchain| {
+                    compile_project_with_preview(
+                        &projects,
+                        &project,
+                        &toolchain,
+                        &run_cancel,
+                        force,
+                    )
+                });
             result.map_err(|error| error.to_string())
         });
         let (finished_sender, finished) = async_channel::bounded(1);

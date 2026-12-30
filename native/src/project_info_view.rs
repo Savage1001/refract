@@ -22,6 +22,7 @@ impl SelectItem for EngineChoice {
             LatexEngine::PdfLatex => "pdfLaTeX",
             LatexEngine::XeLatex => "XeLaTeX",
             LatexEngine::LuaLatex => "LuaLaTeX",
+            LatexEngine::BloodTex => "BloodTex (Experimental)",
         }
         .into()
     }
@@ -91,6 +92,8 @@ impl Library {
                 LatexEngine::PdfLatex,
                 LatexEngine::XeLatex,
                 LatexEngine::LuaLatex,
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                LatexEngine::BloodTex,
             ]
             .into_iter()
             .map(EngineChoice)

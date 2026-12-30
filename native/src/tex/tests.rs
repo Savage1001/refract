@@ -63,6 +63,53 @@ impl Fixture {
 }
 
 #[test]
+fn bloodtex_rejects_an_unverified_editor_build() {
+    let fixture = Fixture::new();
+    let project = crate::update_project_setting(
+        &fixture.projects,
+        &fixture.project,
+        crate::ProjectSetting::Engine(LatexEngine::BloodTex),
+    )
+    .unwrap();
+    assert_eq!(project.latex_engine().unwrap(), LatexEngine::BloodTex);
+    let bin = tempfile::tempdir().unwrap();
+    fs::write(bin.path().join("bloodtex-refract.exe"), b"wrong version").unwrap();
+    let tools = TexToolchain::from_bin(bin.path().to_owned()).unwrap();
+    let error = compile_project(
+        &fixture.projects,
+        &project,
+        &tools,
+        &AtomicBool::new(false),
+        false,
+    )
+    .err()
+    .expect("unverified executable");
+    assert!(error.to_string().contains("BloodTex v0.0.8"));
+}
+
+#[test]
+#[ignore = "requires the Windows x64 BloodTex v0.0.8 editor release"]
+fn installed_bloodtex_compiles_without_an_installed_tex_distribution() {
+    let fixture = Fixture::new();
+    let project = crate::update_project_setting(
+        &fixture.projects,
+        &fixture.project,
+        crate::ProjectSetting::Engine(LatexEngine::BloodTex),
+    )
+    .unwrap();
+    let toolchain = TexToolchain::for_engine(LatexEngine::BloodTex).unwrap();
+    let cancel = AtomicBool::new(false);
+    let result = compile_project(&fixture.projects, &project, &toolchain, &cancel, false).unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.log);
+    assert_eq!(result.arguments[0], OsString::from("main.tex"));
+    let pdf = result.pdf.expect("BloodTex output PDF");
+    assert!(pdf.with_extension("synctex.gz").is_file());
+    let mut bytes = Vec::new();
+    build_file(&pdf).unwrap().read_to_end(&mut bytes).unwrap();
+    assert!(bytes.starts_with(b"%PDF-"));
+}
+
+#[test]
 fn keeps_disk_and_memory_previews_when_the_build_replaces_its_pdf() {
     let fixture = Fixture::new();
     fs::create_dir(&fixture.output).unwrap();

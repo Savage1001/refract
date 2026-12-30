@@ -11,6 +11,7 @@ pub enum LatexEngine {
     PdfLatex,
     XeLatex,
     LuaLatex,
+    BloodTex,
 }
 
 impl LatexEngine {
@@ -19,6 +20,7 @@ impl LatexEngine {
             Self::PdfLatex => "pdflatex",
             Self::XeLatex => "xelatex",
             Self::LuaLatex => "lualatex",
+            Self::BloodTex => "bloodtex",
         }
     }
 
@@ -27,6 +29,7 @@ impl LatexEngine {
             "" | "pdflatex" => Ok(Self::PdfLatex),
             "xelatex" => Ok(Self::XeLatex),
             "lualatex" => Ok(Self::LuaLatex),
+            "bloodtex" => Ok(Self::BloodTex),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Unsupported LaTeX engine in project settings",
@@ -123,6 +126,21 @@ impl TexToolchain {
             Err(poisoned) => poisoned.into_inner(),
         };
         refresh_discovered(&mut cache, &key, Self::discover_uncached)
+    }
+
+    /// The standalone BloodTex compiler needs no installed TeX distribution.
+    /// Other engines still use the normal platform discovery.
+    pub fn for_engine(engine: LatexEngine) -> io::Result<Self> {
+        if engine == LatexEngine::BloodTex {
+            if !cfg!(all(windows, target_arch = "x86_64")) {
+                return Err(io::Error::other("BloodTex requires Windows x64"));
+            }
+            let base = env::var_os("LOCALAPPDATA")
+                .ok_or_else(|| io::Error::other("Missing LOCALAPPDATA"))?;
+            Self::from_bin(PathBuf::from(base).join("Refract/BloodTex/0.0.8"))
+        } else {
+            Self::discover()
+        }
     }
 
     /// Forget the toolchain remembered by [`Self::discover`]. Settings or

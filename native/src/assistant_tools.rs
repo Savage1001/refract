@@ -161,7 +161,7 @@ impl AssistantTools {
                 SELECT_ENGINE,
                 json!({
                     "type":"object","required":["engine"],"additionalProperties":false,
-                    "properties":{"engine":{"enum":["pdflatex","xelatex","lualatex"]}}
+                    "properties":{"engine":{"enum":["pdflatex","xelatex","lualatex","bloodtex"]}}
                 }),
             ),
             definition(
@@ -421,8 +421,8 @@ impl AssistantTools {
 
     fn build(&self, log_limit: usize, force: bool) -> io::Result<Value> {
         self.successful_build.store(false, Ordering::Release);
-        let toolchain = TexToolchain::discover()?;
         let settings = build_settings(&self.projects, &self.project)?;
+        let toolchain = TexToolchain::for_engine(settings.engine)?;
         let project = checked_project_directory(&self.projects, &self.project)?;
         let result = compile_project(
             &self.projects,
@@ -451,6 +451,7 @@ impl AssistantTools {
             "pdflatex" => LatexEngine::PdfLatex,
             "xelatex" => LatexEngine::XeLatex,
             "lualatex" => LatexEngine::LuaLatex,
+            "bloodtex" => LatexEngine::BloodTex,
             _ => return Err(invalid("Unsupported LaTeX engine")),
         };
         let previous = self.project.latex_engine().ok();

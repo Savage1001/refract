@@ -564,6 +564,17 @@ fn build(
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
     }
+    if settings.engine == LatexEngine::BloodTex {
+        return build_bloodtex(
+            dir,
+            &output,
+            toolchain.bin(),
+            settings,
+            cancel,
+            &mut runner,
+            &mut capture,
+        );
+    }
     let key = build_cache::build_key(dir, settings, toolchain, cancel);
     if !force
         && let Some(key) = &key
@@ -659,6 +670,85 @@ fn build(
             && backup.restore(&output).is_ok()
         {
             build_cache::remember(dir, previous);
+        }
+    }
+    Ok(result)
+}
+
+/// The editor build writes the PDF and compressed SyncTeX in one pass.
+fn build_bloodtex(
+    dir: &Path,
+    output: &Path,
+    bin: &Path,
+    settings: &BuildSettings,
+    cancel: &AtomicBool,
+    runner: &mut impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
+    capture: &mut impl FnMut(&Path, Option<[u8; 32]>) -> Option<[u8; 32]>,
+) -> io::Result<BuildResult> {
+    use sha2::{Digest, Sha256};
+    let executable = bin.join("bloodtex-refract.exe");
+    let bytes = fs::read(&executable).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("Install BloodTex v0.0.8 at {} ({e})", executable.display()),
+        )
+    })?;
+    if Sha256::digest(bytes).as_slice()
+        != [
+            213, 106, 250, 38, 45, 72, 3, 168, 135, 233, 157, 50, 63, 21, 124, 124, 65, 76, 143,
+            99, 91, 246, 238, 254, 25, 206, 167, 217, 98, 82, 169, 82,
+        ]
+    {
+        return Err(io::Error::other(
+            "Expected the BloodTex v0.0.8 editor executable",
+        ));
+    }
+    clear_build_outputs(output, Start::default())?;
+    let relative: PathBuf = settings.root_file.split('/').collect();
+    let pdf = output.join("main.pdf");
+    let arguments = vec![
+        relative.into_os_string(),
+        OsString::from("-o"),
+        tool_path(&pdf).as_os_str().to_owned(),
+    ];
+    let mut command = Command::new(tool_path(&executable));
+    command.current_dir(tool_path(dir)).args(&arguments);
+    let output_result = runner(command, cancel)?;
+    let cancelled = cancel.load(Ordering::Relaxed);
+    let mut log = output_result.log;
+    if settings.draft_mode {
+        log.push_str("\nDraft mode is not available with BloodTex; compiled normally.");
+    }
+    if cancelled {
+        log.push_str("\nCompilation cancelled.");
+    }
+    let mut result = BuildResult {
+        arguments,
+        exit_code: if cancelled { None } else { output_result.code },
+        log,
+        pdf: None,
+        cached: false,
+        cancelled,
+    };
+    if cancelled {
+        remove_outputs(output, ["main.pdf"])?;
+        return Ok(result);
+    }
+    let mut header = [0; 5];
+    let produced = result.exit_code == Some(0)
+        && build_file(&pdf)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .is_ok()
+        && &header == b"%PDF-";
+    if produced {
+        result.pdf = Some(pdf.clone());
+        capture(&pdf, None);
+    } else {
+        remove_outputs(output, ["main.pdf"])?;
+        if result.exit_code == Some(0) {
+            result
+                .log
+                .insert_str(0, "Compilation finished without producing a PDF.\n");
         }
     }
     Ok(result)
@@ -1045,7 +1135,7 @@ where
         // These engine switches still typeset every page and measure each
         // graphic without changing the document's graphicx options.
         let option = match engine {
-            LatexEngine::PdfLatex | LatexEngine::LuaLatex => "-draftmode",
+            LatexEngine::PdfLatex | LatexEngine::LuaLatex | LatexEngine::BloodTex => "-draftmode",
             LatexEngine::XeLatex => "-no-pdf",
         };
         arguments.insert(arguments.len() - 1, option.into());
