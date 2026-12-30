@@ -1,6 +1,6 @@
 # BloodTex editor build
 
-The Windows x64 installer ships the official [BloodTex v0.0.10 editor executable](https://github.com/Savage1001/BloodTex/releases/tag/v0.0.10) with its MIT and font license notices. Binary PDF streaming is part of BloodTex starting with v0.0.9. Refract checks the executable digest before launching it.
+The Windows x64 installer ships the official [BloodTex v0.0.11 editor executable](https://github.com/Savage1001/BloodTex/releases/tag/v0.0.11) with its MIT and font license notices. Binary PDF streaming is part of BloodTex starting with v0.0.9. Refract checks the executable digest before launching it.
 
 Refract sets `REFRACT_PDF_STDOUT=1` for the compiler child only. In this mode a normal compile writes raw PDF bytes to stdout and diagnostics to stderr. The `-o` argument still names the job for SyncTeX and auxiliary files. Without the environment variable the CLI retains its normal output behavior.
 
