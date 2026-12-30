@@ -1279,6 +1279,10 @@ impl Library {
                     );
                 }
             }
+            pdf_view::forget_warm_preview(
+                window.window_handle().window_id(),
+                previous.build.preview.entity_id(),
+            );
             previous
                 .build
                 .preview

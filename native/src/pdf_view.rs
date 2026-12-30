@@ -21,7 +21,10 @@ use std::{
     io,
     ops::Range,
     rc::Rc,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -50,9 +53,15 @@ fn remember_warm_preview(
 ) -> Vec<WeakEntity<PdfViewport>> {
     WARM_INACTIVE_PREVIEWS.with(|cache| {
         let mut cache = cache.borrow_mut();
+        // Prune dead viewports and closed windows across the whole map so
+        // closed WindowIds never linger.
+        cache.retain(|_, entries| {
+            entries.retain(|entry| entry.upgrade().is_some());
+            !entries.is_empty()
+        });
         let entries = cache.entry(window_id).or_default();
         let id = preview.entity_id();
-        entries.retain(|entry| entry.entity_id() != id && entry.upgrade().is_some());
+        entries.retain(|entry| entry.entity_id() != id);
         entries.push(preview);
         let overflow = entries.len().saturating_sub(MAX_WARM_INACTIVE_PREVIEWS);
         if overflow > 0 {
@@ -63,7 +72,7 @@ fn remember_warm_preview(
     })
 }
 
-fn forget_warm_preview(window_id: WindowId, entity_id: EntityId) {
+pub(super) fn forget_warm_preview(window_id: WindowId, entity_id: EntityId) {
     WARM_INACTIVE_PREVIEWS.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(entries) = cache.get_mut(&window_id) {
@@ -155,6 +164,7 @@ pub(super) struct PdfViewport {
     failed_pages: BTreeMap<u32, String>,
     visible: Range<usize>,
     viewport: Size<Pixels>,
+    last_scale_factor: f32,
     measurement: Rc<Cell<Option<PdfMeasurement>>>,
     generation: u64,
     document: Option<Arc<RetainedPdf>>,
@@ -235,7 +245,14 @@ enum PdfUpdate {
 pub(super) struct PdfPageTask {
     generation: u64,
     document_generation: u64,
+    cancel: Arc<AtomicBool>,
     _task: Task<()>,
+}
+
+impl Drop for PdfPageTask {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// An in-flight lazy text extraction.
@@ -384,46 +401,64 @@ impl Library {
     /// Keep visible page bitmaps warm (bounded by `MAX_WARM_INACTIVE_PREVIEWS`
     /// per window) when switching tabs or hiding the preview pane so returning
     /// is instant without showing "Rendering PDF". Offscreen pages are still
-    /// released immediately.
+    /// released immediately. When the preview becomes visible again, remove it
+    /// from the inactive LRU so active frames are never evicted.
     pub(super) fn sync_pdf_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.pdf_is_visible(window)
-            && let Some(selection) = &self.selection
-        {
-            let inactive_tab = !self.is_active_tab();
-            let preview_entity = selection.build.preview.clone();
-            let has_frames = preview_entity.update(cx, |preview, cx| {
-                if inactive_tab {
-                    preview.suspend_keeping_visible(window);
-                } else {
-                    preview.hide_keeping_visible(window);
-                }
-                cx.notify();
-                !preview.frames.is_empty()
-            });
-            let window_id = window.window_handle().window_id();
-            let evicted = if has_frames {
-                remember_warm_preview(window_id, preview_entity.downgrade())
+        let Some(selection) = &self.selection else {
+            return;
+        };
+        let window_id = window.window_handle().window_id();
+        let preview_entity = selection.build.preview.clone();
+        if self.pdf_is_visible(window) {
+            forget_warm_preview(window_id, preview_entity.entity_id());
+            return;
+        }
+        let inactive_tab = !self.is_active_tab();
+        let (has_frames, changed) = preview_entity.update(cx, |preview, cx| {
+            let had_work = !preview.page_tasks.is_empty()
+                || !preview.text_tasks.is_empty()
+                || !preview.failed_pages.is_empty()
+                || preview.early_page.is_some();
+            let before_frames = preview.frames.len();
+            if inactive_tab {
+                preview.suspend_keeping_visible(window);
             } else {
-                forget_warm_preview(window_id, preview_entity.entity_id());
-                Vec::new()
-            };
-            for old in evicted {
-                let _ = old.update(cx, |preview, cx| {
-                    preview.release(window);
-                    cx.notify();
-                });
+                preview.hide_keeping_visible(window);
             }
+            let changed = had_work || preview.frames.len() != before_frames;
+            if changed {
+                cx.notify();
+            }
+            (!preview.frames.is_empty(), changed)
+        });
+        let _ = changed;
+        let evicted = if has_frames {
+            remember_warm_preview(window_id, preview_entity.downgrade())
+        } else {
+            forget_warm_preview(window_id, preview_entity.entity_id());
+            Vec::new()
+        };
+        for old in evicted {
+            let _ = old.update(cx, |preview, cx| {
+                preview.release(window);
+                cx.notify();
+            });
         }
     }
 
     pub(super) fn request_pdf_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(selection) = &self.selection {
-            let window_id = window.window_handle().window_id();
-            forget_warm_preview(window_id, selection.build.preview.entity_id());
             let visible = self.pdf_is_visible(window);
+            if visible {
+                let window_id = window.window_handle().window_id();
+                forget_warm_preview(window_id, selection.build.preview.entity_id());
+            }
             let sidebar_moving = selection.sidebar_slide.get().is_some();
             let sequence = self.project_open_sequence;
             selection.build.preview.update(cx, |preview, cx| {
+                if visible && preview.refresh_scale_factor(window.scale_factor(), window) {
+                    cx.notify();
+                }
                 if preview.apply_sync_jump(window) {
                     cx.notify();
                 }
@@ -455,11 +490,38 @@ impl PdfViewport {
             return;
         }
         let (generation, document_generation) = (self.generation, self.document_generation);
-        // Renders queued for a superseded zoom or document are abandoned
-        // here; if one still completes, its generation check discards it.
-        self.page_tasks.retain(|_, task| {
-            task.generation == generation && task.document_generation == document_generation
+        // Renders queued for a superseded zoom/document or pages scrolled out
+        // of the cached range are dropped here; `Drop` flips their cancel
+        // flag so the PDF worker skips them immediately without rasterizing.
+        let cached_range = self.cached_range();
+        self.page_tasks.retain(|&index, task| {
+            task.generation == generation
+                && task.document_generation == document_generation
+                && cached_range.contains(&(index as usize))
         });
+        // If visible pages need slots and non-visible prefetch tasks hold
+        // them, cancel those prefetch tasks so visible pages render first.
+        let visible_needed = self
+            .visible
+            .clone()
+            .filter(|&index| {
+                let index = index as u32;
+                self.page_needs_render(index) && !self.page_tasks.contains_key(&index)
+            })
+            .count();
+        let free_slots = max_concurrent_page_renders().saturating_sub(self.page_tasks.len());
+        let mut to_evict = visible_needed.saturating_sub(free_slots);
+        if to_evict > 0 {
+            let visible = self.visible.clone();
+            self.page_tasks.retain(|&index, _| {
+                if to_evict > 0 && !visible.contains(&(index as usize)) {
+                    to_evict -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         self.text_tasks
             .retain(|_, task| task.document_generation == document_generation);
         let page_inflight: BTreeSet<u32> = self.page_tasks.keys().copied().collect();
@@ -615,6 +677,9 @@ impl PdfViewport {
         } else {
             None
         };
+        let page_cancel =
+            matches!(slot, PdfTaskSlot::Page(_)).then(|| Arc::new(AtomicBool::new(false)));
+        let run_cancel = page_cancel.clone();
         let background = cx.background_executor().spawn(async move {
             match work {
                 PdfWork::ReadDocument(document, first) => {
@@ -641,7 +706,16 @@ impl PdfViewport {
                 }
                 PdfWork::RenderPage(document, request) => PdfUpdate::Page(
                     request,
-                    raster_retained_pdf_at_generation(&document, request, cache_generation),
+                    if let Some(cancel) = run_cancel {
+                        raster_retained_pdf_cancellable(
+                            &document,
+                            request,
+                            cache_generation,
+                            cancel,
+                        )
+                    } else {
+                        raster_retained_pdf_at_generation(&document, request, cache_generation)
+                    },
                 ),
                 PdfWork::ExtractText(document, index) => PdfUpdate::TextPage(
                     index,
@@ -793,6 +867,7 @@ impl PdfViewport {
                     PdfPageTask {
                         generation,
                         document_generation,
+                        cancel: page_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
                         _task: task,
                     },
                 );
@@ -827,6 +902,19 @@ impl PdfViewport {
     /// only the preview, and only when the visible range, page, or
     /// viewport actually changed (the cached subtree otherwise replays
     /// with the new scroll offset for free).
+    fn refresh_scale_factor(&mut self, scale_factor: f32, window: &mut Window) -> bool {
+        let changed = self.last_scale_factor != 0.
+            && self.last_scale_factor != scale_factor
+            && !self.sizes.is_empty();
+        self.last_scale_factor = scale_factor;
+        if changed {
+            self.drop_early_page(window);
+            self.generation = self.generation.wrapping_add(1);
+            self.failed_pages.clear();
+        }
+        changed
+    }
+
     fn scroll_changed(
         &mut self,
         measurement: &Rc<Cell<Option<PdfMeasurement>>>,
@@ -839,6 +927,7 @@ impl PdfViewport {
         }
         let before = (self.page, self.zoom.percentage());
         let before_visible = self.visible.clone();
+        let scale_changed = self.refresh_scale_factor(window.scale_factor(), window);
         let viewport_changed = self.viewport != viewport;
         if viewport_changed {
             self.viewport = viewport;
@@ -854,7 +943,7 @@ impl PdfViewport {
         let sidebar_moving = self.owner_sidebar_moving(cx);
         let sequence = self.owner_project_sequence(cx);
         self.start_frame(window, cx, visible, sidebar_moving, sequence);
-        if viewport_changed || self.visible != before_visible {
+        if viewport_changed || scale_changed || self.visible != before_visible {
             cx.notify();
         }
     }
@@ -918,6 +1007,10 @@ impl PdfViewport {
 
     fn suspend_keeping_visible(&mut self, window: &mut Window) {
         self.finish_fit_zoom(window);
+        // Cancel queued renders on the shared worker so the tab we switched to
+        // is not head-of-line blocked, while keeping already-rendered visible
+        // bitmaps warm for an instant switch back.
+        forget_cached_documents();
         self.release_offscreen(window);
         self.clear_suspended_state();
     }
@@ -1985,8 +2078,8 @@ mod windows_pdf;
 #[cfg(windows)]
 use windows_pdf::{
     cache_generation, forget_cached_documents, raster_retained_pdf_at_generation,
-    raster_retained_pdf_uncancellable, read_cached_links, read_page_sizes_at_generation,
-    read_retained_text,
+    raster_retained_pdf_cancellable, raster_retained_pdf_uncancellable, read_cached_links,
+    read_page_sizes_at_generation, read_retained_text,
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1994,7 +2087,8 @@ mod portable_pdf;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use portable_pdf::{
     cache_generation, forget_cached_documents, raster_retained_pdf_at_generation,
-    raster_retained_pdf_uncancellable, read_document_metadata, read_retained_text,
+    raster_retained_pdf_cancellable, raster_retained_pdf_uncancellable, read_document_metadata,
+    read_retained_text,
 };
 
 /// Serializes every in-process test that submits jobs to the Windows
@@ -2014,8 +2108,8 @@ pub(super) fn pdf_worker_test_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Drop the active backend's cached PDF parse (project-close lifecycle;
-/// hide/replace call the backend function directly).
+/// Drop the active backend's cached PDF parse (project-close, tab-suspend,
+/// and replace paths clear the backend worker caches).
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) fn forget_cached_pdf() {
     forget_cached_documents();
@@ -2084,6 +2178,19 @@ fn raster_retained_pdf_at_generation(
     _: &RetainedPdf,
     _: PageRequest,
     _: u64,
+) -> io::Result<RasterizedPage> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Inline PDF rendering is unavailable on this platform.",
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn raster_retained_pdf_cancellable(
+    _: &RetainedPdf,
+    _: PageRequest,
+    _: u64,
+    _: Arc<AtomicBool>,
 ) -> io::Result<RasterizedPage> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -3305,9 +3412,96 @@ mod tests {
             }
             assert!(views[0].read(app).frames.is_empty());
             assert!(views[1].read(app).frames.contains_key(&0));
-            forget_warm_preview(window_id, views[1].entity_id());
+
+            // Changing DPI invalidates warm frames (bumping generation) while
+            // keeping them visible as placeholders until re-rendered.
+            views[1].update(app, |view, _| {
+                view.last_scale_factor = 1.0;
+                let before_gen = view.generation;
+                assert!(view.refresh_scale_factor(2.0, window));
+                assert_eq!(view.generation, before_gen.wrapping_add(1));
+                assert!(view.frames.contains_key(&0));
+                assert!(!view.refresh_scale_factor(2.0, window));
+            });
+
             for view in &views {
                 forget_warm_preview(window_id, view.entity_id());
+            }
+            WARM_INACTIVE_PREVIEWS.with(|cache| {
+                assert!(!cache.borrow().contains_key(&window_id));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn scrolling_past_pages_cancels_inflight_renders_and_preempts_prefetch(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = pdf_worker_test_lock();
+        let cx = cx.add_empty_window();
+        let page_size = PageSize {
+            width: 320.,
+            height: 480.,
+        };
+        cx.update(|window, app| {
+            let view = app.new(|_| {
+                let mut view = PdfViewport {
+                    viewport: size(px(320. + 2. * INSET), px(100.)),
+                    ..PdfViewport::default()
+                };
+                view.set_document(Ok(vec![page_size; 20]), window);
+                view
+            });
+            let offscreen_cancel = Arc::new(AtomicBool::new(false));
+            let prefetch_cancel = Arc::new(AtomicBool::new(false));
+            view.update(app, |view, cx| {
+                view.go_to_page(10, window);
+                assert!(view.visible.contains(&9) || view.visible.contains(&10));
+                view.page_tasks.insert(
+                    0,
+                    PdfPageTask {
+                        generation: view.generation,
+                        document_generation: view.document_generation,
+                        cancel: offscreen_cancel.clone(),
+                        _task: cx.background_executor().spawn(async {}),
+                    },
+                );
+                let visible_first = view.visible.start as u32;
+                let prefetch_page = visible_first.saturating_sub(1);
+                view.page_tasks.insert(
+                    prefetch_page,
+                    PdfPageTask {
+                        generation: view.generation,
+                        document_generation: view.document_generation,
+                        cancel: prefetch_cancel.clone(),
+                        _task: cx.background_executor().spawn(async {}),
+                    },
+                );
+                view.start_frame(window, cx, true, false, 0);
+                // Offscreen page 0 was dropped immediately, flipping its cancel flag.
+                assert!(!view.page_tasks.contains_key(&0));
+                assert!(offscreen_cancel.load(Ordering::Relaxed));
+                // Nearby prefetch page stays only if a slot wasn't needed by a visible page.
+                if view.page_tasks.contains_key(&prefetch_page) {
+                    assert!(!prefetch_cancel.load(Ordering::Relaxed));
+                } else {
+                    assert!(prefetch_cancel.load(Ordering::Relaxed));
+                }
+            });
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            {
+                let cancelled = Arc::new(AtomicBool::new(true));
+                let result = raster_retained_pdf_cancellable(
+                    &RetainedPdf::Bytes(Arc::new(b"%PDF-1.4\n".to_vec())),
+                    PageRequest::project_file(0),
+                    cache_generation(),
+                    cancelled,
+                );
+                let Err(error) = result else {
+                    panic!("expected Interrupted error for cancelled render");
+                };
+                assert_eq!(error.kind(), io::ErrorKind::Interrupted);
             }
         });
     }

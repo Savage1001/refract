@@ -48,6 +48,18 @@ pub(super) fn raster_retained_pdf_at_generation(
     )?)
 }
 
+pub(super) fn raster_retained_pdf_cancellable(
+    document: &RetainedPdf,
+    request: PageRequest,
+    generation: u64,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<RasterizedPage> {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "superseded"));
+    }
+    raster_retained_pdf_at_generation(document, request, generation)
+}
+
 /// Asset page renders must survive the preview superseding its document,
 /// so they never abort for staleness.
 pub(super) fn raster_retained_pdf_uncancellable(
