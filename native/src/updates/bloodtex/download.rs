@@ -156,8 +156,10 @@ mod tests {
 
     #[test]
     fn selects_only_new_stable_releases_with_verified_editor_assets() {
+        let mut version = bundled_version();
+        version.patch += 1;
         let mut release = serde_json::json!({
-            "tag_name": "v0.0.11",
+            "tag_name": format!("v{version}"),
             "prerelease": false,
             "draft": false,
             "assets": [
@@ -168,7 +170,6 @@ mod tests {
         let select = |release: &serde_json::Value, current: &Version| {
             assets(&serde_json::from_value(release.clone()).unwrap(), current)
         };
-        let version = Version::new(0, 0, 11);
         let (exe, _) = select(&release, &bundled_version()).unwrap().unwrap();
         assert_eq!(&exe.version, &version);
         assert!(select(&release, &version).unwrap().is_none());
@@ -205,7 +206,8 @@ mod tests {
                 },
             }
         };
-        let version = Version::new(0, 0, 11);
+        let mut version = bundled_version();
+        version.patch += 1;
         let exe = fs::read(&previous.path).unwrap();
         let prepared = stage(version.clone(), &exe);
         let expected = prepared.stage.path().join(EXE).canonicalize().unwrap();
@@ -216,7 +218,9 @@ mod tests {
         assert_eq!(executable.path, expected);
         assert_ne!(executable.path, previous.path);
         assert!(previous.path.is_file());
-        assert!(stage(Version::new(0, 0, 12), b"damaged").install().is_err());
+        let mut damaged_version = version.clone();
+        damaged_version.patch += 1;
+        assert!(stage(damaged_version, b"damaged").install().is_err());
         assert_eq!(current_version(profile.path()), version);
         bundled(&bundled_bin).unwrap(); // Release the cached profile executable for cleanup.
     }
