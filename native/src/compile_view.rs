@@ -32,6 +32,8 @@ pub(super) struct RunningBuild {
     cancel: Arc<AtomicBool>,
     finished: async_channel::Receiver<()>,
     _task: Task<()>,
+    show_banner: bool,
+    _banner_delay: Task<()>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -200,9 +202,25 @@ impl Library {
         self.build_task = Some(RunningBuild {
             cancel,
             finished,
+            show_banner: false,
+            _banner_delay: Self::delay_compile_banner(cx),
             _task: task,
         });
         cx.notify();
+    }
+
+    // Dropping the running build cancels its timer, including on replacement.
+    fn delay_compile_banner(cx: &Context<Self>) -> Task<()> {
+        let delay = cx.background_executor().timer(Duration::from_secs(1));
+        cx.spawn(async move |library, cx| {
+            delay.await;
+            let _ = library.update(cx, |library, cx| {
+                if let Some(build) = &mut library.build_task {
+                    build.show_banner = true;
+                    cx.notify();
+                }
+            });
+        })
     }
 
     pub(super) fn interrupt_build_for_write(&mut self) {
@@ -237,6 +255,8 @@ impl Library {
         self.build_task = Some(RunningBuild {
             cancel: cancel.clone(),
             finished,
+            show_banner: false,
+            _banner_delay: Self::delay_compile_banner(cx),
             _task: cx.background_executor().spawn(async {}),
         });
         (cancel, release)
@@ -306,7 +326,11 @@ impl Library {
         } else {
             "PDF preview"
         };
-        let visible = retained && (compiling || build.queued);
+        let visible = retained
+            && self
+                .build_task
+                .as_ref()
+                .is_some_and(|task| task.show_banner);
         let mut banner = build.banner.get();
         let now = cx.background_executor().now();
         if cx.reduce_motion() || !window.is_visible() || !retained {
@@ -811,6 +835,12 @@ mod tests {
             })
         });
         cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(999));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("compile-banner").is_none());
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert!(cx.update(|_, app| library.read(app).build_task.as_ref().unwrap().show_banner));
         assert!(cx.debug_bounds("cancel-compile").is_none());
         let button = cx
             .debug_bounds("compile")
