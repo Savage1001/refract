@@ -360,7 +360,7 @@ fn caption_corner(scale: f32) -> Pixels {
 }
 
 #[cfg(not(test))]
-fn hwnd(window: &Window) -> Option<HWND> {
+pub(super) fn hwnd(window: &Window) -> Option<HWND> {
     let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
     else {
         return None;
@@ -369,7 +369,7 @@ fn hwnd(window: &Window) -> Option<HWND> {
 }
 
 #[cfg(test)]
-fn hwnd(_: &Window) -> Option<HWND> {
+pub(super) fn hwnd(_: &Window) -> Option<HWND> {
     // GPUI's synthetic test windows have no OS handle.
     None
 }
