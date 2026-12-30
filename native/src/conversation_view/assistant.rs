@@ -338,7 +338,7 @@ fn check_turn_cancellation(cancel: &AtomicBool) -> io::Result<()> {
 }
 
 enum TurnNotice {
-    EngineChanged(Project),
+    EngineChanged(Box<Project>),
     Saved,
     Progress(&'static str),
     Permission(PermissionRequest),
@@ -408,7 +408,7 @@ fn run_turn(
         cancel.clone(),
     )
     .with_engine_change_handler(move |project| {
-        let _ = engine_notices.try_send(TurnNotice::EngineChanged(project));
+        let _ = engine_notices.try_send(TurnNotice::EngineChanged(Box::new(project)));
     });
     let engine_instructions = tools.engine_instructions();
     let instructions = tools.instructions();
@@ -1257,7 +1257,7 @@ impl Library {
                     // Chat streaming only needs to notify the pane.
                     match notice {
                         TurnNotice::EngineChanged(project) => {
-                            library.apply_assistant_engine_change(project, window, cx);
+                            library.apply_assistant_engine_change(*project, window, cx);
                         }
                         TurnNotice::Saved => {
                             let saved = pane_entity.update(cx, |pane, cx| {
