@@ -364,11 +364,21 @@ impl SettingsDialog {
                     )
                     .child(settings_divider(palette))
                     .child(self.update_version_row(
-                        library,
+                        library.clone(),
                         palette,
                         app,
                         reveal_scroll(reveal, ScrollEdge::Updates, scroll),
                     )),
+                palette,
+            ))
+            .child(settings_section(
+                "BLOODTEX",
+                card().child(self.bloodtex.render(
+                    library,
+                    palette,
+                    app,
+                    reveal_scroll(reveal, ScrollEdge::BloodTex, scroll),
+                )),
                 palette,
             ))
             .into_any_element()

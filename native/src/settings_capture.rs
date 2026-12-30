@@ -22,6 +22,18 @@ use std::{
     sync::Arc,
 };
 
+const BLOODTEX_STATES: [&str; 9] = [
+    "idle",
+    "checking",
+    "downloading",
+    "ready",
+    "installing",
+    "current",
+    "installed",
+    "error",
+    "unsupported",
+];
+
 const TITLES: [&str; 3] = [
     "Spectral methods for fluid dynamics",
     "Conference paper - autumn notes",
@@ -44,7 +56,7 @@ fn ensure_fixture_projects(scratch: &Path) -> Result<PathBuf, Box<dyn Error>> {
     Ok(projects)
 }
 
-pub(super) fn run() -> Result<(), Box<dyn Error>> {
+pub(super) fn run(bloodtex: bool) -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(2).collect();
     let [scratch, output] = args.as_slice() else {
         return Err(
@@ -85,7 +97,7 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
     let home = cx.update(|app| tabs.read(app).home.clone());
     cx.simulate_window_scale_factor_change(handle, 2.);
 
-    let scenes: [(&str, SettingsFixture, &[&str]); 6] = [
+    let storage: [(&str, SettingsFixture, &[&str]); 6] = [
         (
             "default",
             SettingsFixture::StorageDefault,
@@ -117,18 +129,36 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
             &["settings-projects-dir-error"],
         ),
     ];
+    let bloodtex_scenes = BLOODTEX_STATES.map(|state| {
+        let ids: &[&str] = if state == "ready" {
+            &["check-bloodtex-updates", "install-bloodtex-update"]
+        } else {
+            &["check-bloodtex-updates"]
+        };
+        (state, SettingsFixture::BloodTex(state), ids)
+    });
+    let (section, scenes): (&str, &[_]) = if bloodtex {
+        ("bloodtex", &bloodtex_scenes)
+    } else {
+        ("storage", &storage)
+    };
     for theme in [ThemeMode::Light, ThemeMode::Dark] {
-        for (scene, fixture, ids) in scenes {
+        for &(scene, fixture, ids) in scenes {
             cx.update_window(handle, |_, window, app| {
                 gpui_component::Theme::change(theme, Some(window), app);
                 home.update(app, |view, cx| {
                     view.open_settings_fixture(fixture, window, cx);
-                    view.focus_settings_storage(window, cx);
+                    focus_section(view, fixture, window, cx);
                 });
             })?;
             cx.run_until_parked();
             cx.update_window(handle, |_, window, app| window.render_frame(app))?;
             cx.run_until_parked();
+            if bloodtex {
+                cx.update_window(handle, |_, _, app| {
+                    home.update(app, |view, cx| view.scroll_settings_to_bloodtex(cx));
+                })?;
+            }
             cx.update_window(handle, |_, window, app| {
                 window.render_frame(app);
                 for id in ids {
@@ -138,8 +168,9 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
             })?;
             if screenshots {
                 let image = cx.capture_screenshot(handle)?;
-                image
-                    .save(output.join(format!("settings-storage-{scene}-{}.png", theme.name())))?;
+                image.save(
+                    output.join(format!("settings-{section}-{scene}-{}.png", theme.name())),
+                )?;
             }
             cx.update_window(handle, |_, window, app| window.press("escape", app))?;
             cx.run_until_parked();
@@ -155,7 +186,7 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
 /// open one fixture state in a visible window and stay open until the
 /// window is closed (an external screenshot script drives this).
 /// Args: `--show-settings-storage <scratch> <state> <light|dark>`.
-pub(super) fn show() -> Result<(), Box<dyn Error>> {
+pub(super) fn show(bloodtex: bool) -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(2).collect();
     let [scratch, state, theme] = args.as_slice() else {
         return Err(io::Error::other(
@@ -163,14 +194,22 @@ pub(super) fn show() -> Result<(), Box<dyn Error>> {
         )
         .into());
     };
-    let fixture = match state.to_str() {
-        Some("default") => SettingsFixture::StorageDefault,
-        Some("custom") => SettingsFixture::StorageCustom,
-        Some("confirmation") => SettingsFixture::StorageConfirmation,
-        Some("progress") => SettingsFixture::StorageProgress,
-        Some("completed") => SettingsFixture::StorageCompleted,
-        Some("error") => SettingsFixture::StorageError,
-        _ => return Err(io::Error::other("Unknown storage fixture state").into()),
+    let fixture = if bloodtex {
+        let state = BLOODTEX_STATES
+            .into_iter()
+            .find(|name| state == *name)
+            .ok_or_else(|| io::Error::other("Unknown BloodTex fixture state"))?;
+        SettingsFixture::BloodTex(state)
+    } else {
+        match state.to_str() {
+            Some("default") => SettingsFixture::StorageDefault,
+            Some("custom") => SettingsFixture::StorageCustom,
+            Some("confirmation") => SettingsFixture::StorageConfirmation,
+            Some("progress") => SettingsFixture::StorageProgress,
+            Some("completed") => SettingsFixture::StorageCompleted,
+            Some("error") => SettingsFixture::StorageError,
+            _ => return Err(io::Error::other("Unknown storage fixture state").into()),
+        }
     };
     let dark = theme.to_str() == Some("dark");
     let projects = ensure_fixture_projects(Path::new(scratch))?;
@@ -205,8 +244,18 @@ pub(super) fn show() -> Result<(), Box<dyn Error>> {
                         }
                         home.update(app, |view, cx| {
                             view.open_settings_fixture(fixture, window, cx);
-                            view.focus_settings_storage(window, cx);
+                            focus_section(view, fixture, window, cx);
                         });
+                        if bloodtex {
+                            let home = home.clone();
+                            window.on_next_frame(move |window, _| {
+                                window.on_next_frame(move |_, app| {
+                                    home.update(app, |view, cx| {
+                                        view.scroll_settings_to_bloodtex(cx)
+                                    });
+                                });
+                            });
+                        }
                     });
                     window.activate_window();
                 })
@@ -214,4 +263,17 @@ pub(super) fn show() -> Result<(), Box<dyn Error>> {
         }
     });
     Ok(())
+}
+
+fn focus_section(
+    view: &mut super::Library,
+    fixture: SettingsFixture,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<super::Library>,
+) {
+    if matches!(fixture, SettingsFixture::BloodTex(_)) {
+        view.focus_settings_bloodtex(window, cx);
+    } else {
+        view.focus_settings_storage(window, cx);
+    }
 }

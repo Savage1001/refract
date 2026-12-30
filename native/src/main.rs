@@ -2451,16 +2451,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return macos_capture::run();
     }
     #[cfg(all(feature = "ui-tests", not(test), any(windows, target_os = "macos")))]
-    if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new("--capture-settings-storage"))
+    match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
     {
-        return settings_capture::run();
-    }
-    #[cfg(all(feature = "ui-tests", not(test), any(windows, target_os = "macos")))]
-    if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new("--show-settings-storage"))
-    {
-        return settings_capture::show();
+        Some("--capture-settings-storage") => return settings_capture::run(false),
+        Some("--capture-settings-bloodtex") => return settings_capture::run(true),
+        Some("--show-settings-storage") => return settings_capture::show(false),
+        Some("--show-settings-bloodtex") => return settings_capture::show(true),
+        _ => {}
     }
     let (profile, projects_dir) = bootstrap::profile_and_projects_dir().ok_or_else(|| {
         io::Error::new(

@@ -273,7 +273,7 @@ pub fn compile_project_draft_preview(
             build_bloodtex(
                 stage.path(),
                 &output,
-                toolchain.bin(),
+                toolchain,
                 &settings,
                 cancel,
                 false,
@@ -919,7 +919,7 @@ fn build(
         return build_bloodtex(
             dir,
             &output,
-            toolchain.bin(),
+            toolchain,
             settings,
             cancel,
             true,
@@ -1029,8 +1029,8 @@ fn build(
     Ok(result)
 }
 
-/// The editor build writes the PDF and compressed SyncTeX in one pass.
-const BLOODTEX_VERSION: &str = "0.0.10";
+#[cfg(test)]
+use crate::updates::bloodtex::BUNDLED_VERSION as BLOODTEX_VERSION;
 
 enum StreamedPdf {
     Memory(Vec<u8>),
@@ -1066,133 +1066,16 @@ fn read_bloodtex_pdf(
     Ok(StreamedPdf::Large(file))
 }
 
-const BLOODTEX_SHA256: [u8; 32] = [
-    116, 111, 161, 219, 9, 175, 105, 77, 56, 244, 81, 36, 228, 9, 5, 182, 121, 210, 98, 64, 142,
-    24, 121, 85, 54, 77, 64, 121, 140, 81, 205, 76,
-];
-
-#[cfg(windows)]
-struct VerifiedBloodTex {
-    path: PathBuf,
-    // Keeping a read-only handle without write/delete sharing lets Windows
-    // prevent overwriting, deleting, or renaming the verified executable or
-    // its parent directory while the cached verdict is reused.
-    _file: File,
-}
-
-#[cfg(windows)]
-fn verify_bloodtex_executable(executable: &Path) -> io::Result<PathBuf> {
-    use sha2::{Digest, Sha256};
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::sync::Mutex;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
-
-    static CACHE: Mutex<Option<VerifiedBloodTex>> = Mutex::new(None);
-    let missing = |e: io::Error| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "Install BloodTex v{BLOODTEX_VERSION} at {} ({e})",
-                executable.display()
-            ),
-        )
-    };
-    let rejected = || {
-        io::Error::other(format!(
-            "Expected the BloodTex v{BLOODTEX_VERSION} editor executable at {}",
-            executable.display()
-        ))
-    };
-    // Reject symlinks/reparse points on the executable itself before
-    // canonicalizing, and return the pinned canonical path to spawn.
-    let link_meta = fs::symlink_metadata(executable).map_err(missing)?;
-    if !link_meta.is_file() || is_link(&link_meta) {
-        return Err(rejected());
-    }
-    let canonical = executable.canonicalize().map_err(missing)?;
-    {
-        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.as_ref().is_some_and(|entry| entry.path == canonical) {
-            return Ok(canonical);
-        }
-    }
-    let mut file = File::options()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&canonical)
-        .map_err(missing)?;
-    let metadata = file.metadata().map_err(missing)?;
-    if !metadata.is_file() || is_link(&metadata) {
-        return Err(rejected());
-    }
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer).map_err(missing)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    if hasher.finalize().as_slice() != BLOODTEX_SHA256 {
-        return Err(rejected());
-    }
-    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(VerifiedBloodTex {
-        path: canonical.clone(),
-        _file: file,
-    });
-    Ok(canonical)
-}
-
-#[cfg(not(windows))]
-fn verify_bloodtex_executable(executable: &Path) -> io::Result<PathBuf> {
-    use sha2::{Digest, Sha256};
-    let missing = |e: io::Error| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "Install BloodTex v{BLOODTEX_VERSION} at {} ({e})",
-                executable.display()
-            ),
-        )
-    };
-    let rejected = || {
-        io::Error::other(format!(
-            "Expected the BloodTex v{BLOODTEX_VERSION} editor executable at {}",
-            executable.display()
-        ))
-    };
-    let link_meta = fs::symlink_metadata(executable).map_err(missing)?;
-    if !link_meta.is_file() || is_link(&link_meta) {
-        return Err(rejected());
-    }
-    let mut file = File::open(executable).map_err(missing)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer).map_err(missing)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    if hasher.finalize().as_slice() != BLOODTEX_SHA256 {
-        return Err(rejected());
-    }
-    executable.canonicalize().map_err(missing)
-}
-
 fn build_bloodtex(
     dir: &Path,
     output: &Path,
-    bin: &Path,
+    toolchain: &TexToolchain,
     settings: &BuildSettings,
     cancel: &AtomicBool,
     persist_pdf: bool,
     capture: &mut impl FnMut(&Path, Option<[u8; 32]>, Option<Vec<u8>>) -> Option<[u8; 32]>,
 ) -> io::Result<BuildResult> {
-    let executable = verify_bloodtex_executable(&bin.join("bloodtex-refract.exe"))?;
+    let executable = toolchain.bloodtex()?;
     clear_build_outputs(output, Start::default())?;
     let relative: PathBuf = settings.root_file.split('/').collect();
     let pdf = output.join("main.pdf");
@@ -1201,7 +1084,7 @@ fn build_bloodtex(
         OsString::from("-o"),
         tool_path(&pdf).as_os_str().to_owned(),
     ];
-    let mut command = Command::new(tool_path(&executable));
+    let mut command = Command::new(tool_path(&executable.path));
     command.current_dir(tool_path(dir)).args(&arguments);
     command.env("REFRACT_PDF_STDOUT", "1");
     let (output_result, stream) = process::run_pdf(command, cancel, |reader| {

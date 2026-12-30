@@ -209,7 +209,7 @@ fn is_windows_install(executable: &Path) -> bool {
             .is_ok_and(|version| version.trim() == installed_version().to_string())
 }
 
-fn client(timeout: Duration) -> io::Result<Client> {
+pub(super) fn client(timeout: Duration) -> io::Result<Client> {
     https_builder(Duration::from_secs(15), timeout)
         .user_agent("Refract-updater")
         .build()
@@ -226,7 +226,7 @@ fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_verified(
+pub(super) fn copy_verified(
     mut source: impl Read,
     mut output: impl Write,
     candidate: &UpdateCandidate,
@@ -246,7 +246,7 @@ fn copy_verified(
         read += count as u64;
         if read > candidate.size {
             return Err(io::Error::other(
-                "Update installer exceeds its expected size",
+                "Update download exceeds its expected size",
             ));
         }
         let bytes = &buffer[..count];
@@ -267,7 +267,7 @@ fn copy_verified(
             != candidate.sha256
     {
         return Err(io::Error::other(
-            "Update installer checksum or size mismatch",
+            "Update download checksum or size mismatch",
         ));
     }
     Ok(())

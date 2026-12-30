@@ -101,7 +101,10 @@ fn bundled_bloodtex_compiles_without_an_installed_tex_distribution() {
         crate::ProjectSetting::Engine(LatexEngine::BloodTex),
     )
     .unwrap();
-    let toolchain = TexToolchain::for_engine(LatexEngine::BloodTex).unwrap();
+    let toolchain = TexToolchain::from_bin(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../resources/bloodtex"),
+    )
+    .unwrap();
     let cancel = AtomicBool::new(false);
     let (result, preview) =
         compile_project_with_preview(&fixture.projects, &project, &toolchain, &cancel, false)
@@ -150,7 +153,10 @@ fn draft_preview_compiles_unsaved_overlay_without_touching_saved_files() {
     let child_text = "Included child";
     fs::write(fixture.dir.join("main.tex"), saved_main).unwrap();
     fs::write(fixture.dir.join("child.tex"), child_text).unwrap();
-    let toolchain = TexToolchain::for_engine(LatexEngine::BloodTex).unwrap();
+    let toolchain = TexToolchain::from_bin(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../resources/bloodtex"),
+    )
+    .unwrap();
     let cancel = AtomicBool::new(false);
     let overlay = vec![(
         "main.tex".to_owned(),
