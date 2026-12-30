@@ -21,7 +21,10 @@ KEYS = (
 )
 ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "Savage1001/refract")
+BLOODTEX = "bloodtex-refract.exe"
 NOTICES = {
+    "BloodTex-MIT.txt": "resources/bloodtex/BloodTex-MIT.txt",
+    "BloodTex-OFL.txt": "resources/bloodtex/BloodTex-OFL.txt",
     "LICENSE": "LICENSE",
     "Inter-OFL.txt": "resources/fonts/Inter-OFL.txt",
     "KaTeX-OFL.txt": "native/licenses/KaTeX-OFL.txt",
@@ -157,6 +160,9 @@ def verify_installer(directory, installer, version, full_lifecycle=True):
     execute(installer, f"/D={folder}", environment)
     assert_registry(True)
     assert executable.is_file() and uninstaller.is_file()
+    compiler = folder / BLOODTEX
+    expected = (ROOT / "resources/bloodtex" / BLOODTEX).read_bytes()
+    assert compiler.read_bytes() == expected
     for name, source in NOTICES.items():
         assert (folder / name).read_bytes() == (ROOT / source).read_bytes(), name
     assert installed_version.read_text().strip() == version
@@ -201,7 +207,7 @@ def verify_installer(directory, installer, version, full_lifecycle=True):
 
     def verify_removal():
         assert_registry(False)
-        for name in ["Refract.exe", uninstaller.name, installed_version.name, *NOTICES]:
+        for name in ["Refract.exe", uninstaller.name, installed_version.name, BLOODTEX, *NOTICES]:
             assert not (folder / name).exists(), name
         assert project.read_text() == "Fixture project"
         assert tex_marker.read_text() == "Existing toolchain"
@@ -213,8 +219,10 @@ def verify_installer(directory, installer, version, full_lifecycle=True):
     shortcut = profile.parent / "Microsoft/Windows/Start Menu/Programs/Refract.lnk"
     assert shortcut.is_file()
     shortcut.unlink()
+    compiler.unlink()
     execute(installer, "--updated --force-run", environment, silent=False)
     verify_relaunch(executable, environment)
+    assert compiler.read_bytes() == expected
     assert not shortcut.exists()
     assert installed_version.read_text().strip() == version
     assert tex_marker.read_text() == "Existing toolchain"
@@ -249,6 +257,9 @@ def verify_installer(directory, installer, version, full_lifecycle=True):
     execute(installer, "--updated", environment)
     assert_registry(True)
     assert installed_version.read_text().strip() == version
+    assert compiler.read_bytes() == expected
+    for name, source in NOTICES.items():
+        assert (folder / name).read_bytes() == (ROOT / source).read_bytes(), name
     assert not previous_payload.exists()
     assert project.read_text() == "Fixture project"
     assert track.read_text() == '{"track":"beta"}\n'

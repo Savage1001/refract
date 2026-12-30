@@ -28,10 +28,50 @@ use std::{
 #[cfg(all(test, feature = "ui-tests"))]
 pub(super) type Compiler = fn(&Path, &Project, &AtomicBool, bool) -> io::Result<BuildResult>;
 
+#[cfg(all(test, feature = "ui-tests"))]
+pub(super) type PreviewCompiler = fn(
+    &Path,
+    &Project,
+    &[(String, Arc<str>)],
+    &AtomicBool,
+) -> io::Result<Option<refract_native::tex::RetainedPdf>>;
+
 pub(super) struct RunningBuild {
     cancel: Arc<AtomicBool>,
     finished: async_channel::Receiver<()>,
     _task: Task<()>,
+    show_banner: bool,
+    _banner_delay: Task<()>,
+}
+
+pub(super) struct RunningPreview {
+    revision: u64,
+    cancel: Arc<AtomicBool>,
+    finished: async_channel::Receiver<()>,
+    pending_cancel: Option<Task<()>>,
+    _task: Task<()>,
+}
+
+fn max_concurrent_previews() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 4))
+        .unwrap_or(2)
+}
+
+fn is_newer_revision(revision: u64, baseline: u64) -> bool {
+    revision != baseline && revision.wrapping_sub(baseline) < (1u64 << 63)
+}
+
+impl RunningPreview {
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for RunningPreview {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -144,6 +184,9 @@ impl Library {
         }
 
         let project = selection.project.clone();
+        self.cancel_realtime_preview();
+        self.saved_build_revision = self.preview_revision;
+        self.displayed_preview_revision = self.preview_revision;
         let id = project.id.clone();
         let sequence = self.project_open_sequence;
         let projects = self.projects_dir.clone();
@@ -159,9 +202,18 @@ impl Library {
                 (build, preview)
             });
             #[cfg(not(all(test, feature = "ui-tests")))]
-            let result = TexToolchain::discover().and_then(|toolchain| {
-                compile_project_with_preview(&projects, &project, &toolchain, &run_cancel, force)
-            });
+            let result = project
+                .latex_engine()
+                .and_then(TexToolchain::for_engine)
+                .and_then(|toolchain| {
+                    compile_project_with_preview(
+                        &projects,
+                        &project,
+                        &toolchain,
+                        &run_cancel,
+                        force,
+                    )
+                });
             result.map_err(|error| error.to_string())
         });
         let (finished_sender, finished) = async_channel::bounded(1);
@@ -172,28 +224,263 @@ impl Library {
             };
             finished_sender.close();
             let _ = library.update_in(cx, |library, window, cx| {
-                library.build_task = None;
-                if let Some(selection) = &mut library.selection
-                    && selection.project.id == id
-                    && library.project_open_sequence == sequence
-                    && !selection.build.queued
-                {
-                    selection.build.set_outcome(Some(result));
-                    if let Some(preview) = preview.filter(|preview| {
-                        !matches!(preview, Err(error) if error.kind() == io::ErrorKind::Interrupted)
-                    }) {
-                        library.load_built_pdf(preview, window, cx);
-                    }
-                }
-                library.resume_after_write(window, cx);
+                library.finish_build(&id, sequence, result, preview, window, cx);
             });
         });
         self.build_task = Some(RunningBuild {
             cancel,
             finished,
+            show_banner: false,
+            _banner_delay: Self::delay_compile_banner(cx),
             _task: task,
         });
         cx.notify();
+    }
+
+    fn finish_build(
+        &mut self,
+        id: &str,
+        sequence: u64,
+        result: Result<BuildResult, String>,
+        preview: Option<io::Result<refract_native::tex::RetainedPdf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.build_task = None;
+        if let Some(selection) = &mut self.selection
+            && selection.project.id == id
+            && self.project_open_sequence == sequence
+            && !selection.build.queued
+        {
+            selection.build.set_outcome(Some(result));
+            if let Some(preview) = preview.filter(|preview| {
+                !matches!(preview, Err(error) if error.kind() == io::ErrorKind::Interrupted)
+            }) {
+                self.load_built_pdf(preview, window, cx);
+            }
+        }
+        self.resume_after_write(window, cx);
+        if self.preview_dirty
+            && self.build_task.is_none()
+            && self.can_start_preview()
+            && !self.preparing_exit()
+            && !self.has_pending_navigation()
+        {
+            self.start_realtime_preview(window, cx);
+        }
+    }
+
+    fn active_preview_count(&self) -> usize {
+        self.preview_build_tasks
+            .iter()
+            .filter(|preview| !preview.cancel.load(Ordering::Relaxed))
+            .count()
+    }
+
+    fn can_start_preview(&self) -> bool {
+        let max = max_concurrent_previews();
+        self.active_preview_count() < max && self.preview_build_tasks.len() < max * 2
+    }
+
+    /// Schedule an immediate live preview compile from in-memory editor
+    /// buffers, independent of the 500 ms disk autosave debounce. Runs up to
+    /// `max_concurrent_previews()` overlapping compiles so rapid keystrokes
+    /// pipeline continuously instead of waiting for the previous compile.
+    pub(super) fn schedule_realtime_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
+        #[cfg(all(test, feature = "ui-tests"))]
+        if self.test_preview_compiler.is_none() {
+            return;
+        }
+        if self.preparing_exit() || self.has_pending_navigation() {
+            return;
+        }
+        self.preview_dirty = true;
+        self.preview_revision = self.preview_revision.wrapping_add(1);
+        if !self.can_start_preview() {
+            // All preview slots are busy: cap the oldest non-cancelled compile
+            // at 250 ms so slow compilers yield slots to newer edits.
+            if let Some(oldest) = self.preview_build_tasks.iter_mut().find(|preview| {
+                preview.pending_cancel.is_none() && !preview.cancel.load(Ordering::Relaxed)
+            }) {
+                let delay = cx.background_executor().timer(Duration::from_millis(250));
+                let cancel = oldest.cancel.clone();
+                oldest.pending_cancel = Some(cx.background_executor().spawn(async move {
+                    delay.await;
+                    cancel.store(true, Ordering::Relaxed);
+                }));
+            }
+            return;
+        }
+        if self.preview_dispatch.is_some() || self.build_task.is_some() {
+            return;
+        }
+        // Dispatch once after the input handler releases the editor so
+        // synchronous edits in the same turn coalesce into one compile,
+        // while separate keystrokes launch in parallel immediately.
+        self.preview_dispatch = Some(cx.spawn_in(window, async move |library, cx| {
+            let _ = library.update_in(cx, |library, window, cx| {
+                library.preview_dispatch = None;
+                library.start_realtime_preview(window, cx);
+            });
+        }));
+    }
+
+    fn start_realtime_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.preview_dirty
+            || !self.can_start_preview()
+            || self.build_task.is_some()
+            || self.preparing_exit()
+            || self.has_pending_navigation()
+        {
+            return;
+        }
+        #[cfg(all(test, feature = "ui-tests"))]
+        let Some(compiler) = self.test_preview_compiler else {
+            self.preview_dirty = false;
+            return;
+        };
+        let Some(selection) = &self.selection else {
+            self.preview_dirty = false;
+            return;
+        };
+        let overlay: Vec<(String, Arc<str>)> = selection
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let document = tab.editor.as_ref()?.as_ref().ok()?;
+                if !document.dirty && document.revision == document.saved_revision {
+                    return None;
+                }
+                if document.matches_saved(cx) {
+                    return None;
+                }
+                let text: Arc<str> = Arc::from(document.state.read(cx).value().as_str());
+                Some((tab.path.as_str().to_owned(), text))
+            })
+            .collect();
+        self.preview_dirty = false;
+        if overlay.is_empty() {
+            return;
+        }
+        let project = selection.project.clone();
+        let id = project.id.clone();
+        let sequence = self.project_open_sequence;
+        let projects = self.projects_dir.clone();
+        let revision = self.preview_revision;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run_cancel = cancel.clone();
+        let (finished_sender, finished) = async_channel::bounded(1);
+        let compile = cx.background_executor().spawn(async move {
+            #[cfg(all(test, feature = "ui-tests"))]
+            let result = compiler(&projects, &project, &overlay, &run_cancel);
+            #[cfg(not(all(test, feature = "ui-tests")))]
+            let result = project
+                .latex_engine()
+                .and_then(TexToolchain::for_engine)
+                .and_then(|toolchain| {
+                    refract_native::tex::compile_project_draft_preview(
+                        &projects,
+                        &project,
+                        &toolchain,
+                        &overlay,
+                        &run_cancel,
+                    )
+                });
+            finished_sender.close();
+            result
+        });
+        let task = cx.spawn_in(window, async move |library, cx| {
+            let result = compile.await;
+            let _ = library.update_in(cx, |library, window, cx| {
+                library.finish_realtime_preview(&id, sequence, revision, result, window, cx);
+            });
+        });
+        self.preview_build_tasks.push(RunningPreview {
+            revision,
+            cancel,
+            finished,
+            pending_cancel: None,
+            _task: task,
+        });
+    }
+
+    fn finish_realtime_preview(
+        &mut self,
+        id: &str,
+        sequence: u64,
+        revision: u64,
+        result: io::Result<Option<refract_native::tex::RetainedPdf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_build_tasks
+            .retain(|preview| preview.revision != revision);
+        let newer_than_saved = is_newer_revision(revision, self.saved_build_revision);
+        let newer_than_displayed = is_newer_revision(revision, self.displayed_preview_revision);
+        let still_dirty = self.selection.as_ref().is_some_and(|selection| {
+            selection.tabs.iter().any(|tab| {
+                tab.editor
+                    .as_ref()
+                    .and_then(|editor| editor.as_ref().ok())
+                    .is_some_and(|document| {
+                        (document.dirty || document.revision != document.saved_revision)
+                            && !document.matches_saved(cx)
+                    })
+            })
+        });
+        if !self.preparing_exit()
+            && self.build_task.is_none()
+            && newer_than_saved
+            && newer_than_displayed
+            && still_dirty
+            && self
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.project.id == id)
+            && self.project_open_sequence == sequence
+            && let Ok(Some(pdf)) = result
+        {
+            self.displayed_preview_revision = revision;
+            // Any older still-running preview can never be displayed now:
+            // cancel it in place while keeping its handle so exit/move waits
+            // for cleanup.
+            for preview in &self.preview_build_tasks {
+                if !is_newer_revision(preview.revision, revision) {
+                    preview.cancel();
+                }
+            }
+            self.load_built_pdf(Ok(pdf), window, cx);
+        }
+        if self.preview_dirty
+            && self.build_task.is_none()
+            && self.can_start_preview()
+            && !self.preparing_exit()
+            && !self.has_pending_navigation()
+        {
+            self.start_realtime_preview(window, cx);
+        }
+    }
+
+    pub(super) fn cancel_realtime_preview(&mut self) {
+        self.preview_dirty = false;
+        self.preview_dispatch = None;
+        for preview in self.preview_build_tasks.drain(..) {
+            preview.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // Dropping the running build cancels its timer, including on replacement.
+    fn delay_compile_banner(cx: &Context<Self>) -> Task<()> {
+        let delay = cx.background_executor().timer(Duration::from_secs(1));
+        cx.spawn(async move |library, cx| {
+            delay.await;
+            let _ = library.update(cx, |library, cx| {
+                if let Some(build) = &mut library.build_task {
+                    build.show_banner = true;
+                    cx.notify();
+                }
+            });
+        })
     }
 
     pub(super) fn interrupt_build_for_write(&mut self) {
@@ -209,10 +496,21 @@ impl Library {
     // before changing paths, and keep the next build queued until the write finishes.
     pub(super) fn prepare_entry_write(&mut self) -> impl Future<Output = ()> + use<> {
         self.interrupt_build_for_write();
+        let preview_finished: Vec<_> = self
+            .preview_build_tasks
+            .iter()
+            .map(|preview| preview.finished.clone())
+            .collect();
+        self.cancel_realtime_preview();
+        self.saved_build_revision = self.preview_revision;
+        self.displayed_preview_revision = self.preview_revision;
         let finished = self.build_task.as_ref().map(|build| build.finished.clone());
         async move {
             if let Some(finished) = finished {
                 let _ = finished.recv().await;
+            }
+            for preview_finished in preview_finished {
+                let _ = preview_finished.recv().await;
             }
         }
     }
@@ -228,12 +526,15 @@ impl Library {
         self.build_task = Some(RunningBuild {
             cancel: cancel.clone(),
             finished,
+            show_banner: false,
+            _banner_delay: Self::delay_compile_banner(cx),
             _task: cx.background_executor().spawn(async {}),
         });
         (cancel, release)
     }
 
     pub(super) fn stop_build(&mut self) {
+        self.cancel_realtime_preview();
         if let Some(build) = &self.build_task {
             build.cancel.store(true, Ordering::Relaxed);
         }
@@ -253,8 +554,9 @@ impl Library {
         } else if let Some(selection) = &mut self.selection {
             selection.build.invalidate(cx);
             selection.build.force_next = true;
-            // Compiling reads the project from disk: flush debounced edits
+            // Compiling reads the project from disk: flush queued edits
             // now (the build then waits for the save like any other lane).
+            self.cancel_realtime_preview();
             self.flush_pending_saves(window, cx);
             self.start_queued_build(window, cx);
             cx.notify();
@@ -297,7 +599,11 @@ impl Library {
         } else {
             "PDF preview"
         };
-        let visible = retained && (compiling || build.queued);
+        let visible = retained
+            && self
+                .build_task
+                .as_ref()
+                .is_some_and(|task| task.show_banner);
         let mut banner = build.banner.get();
         let now = cx.background_executor().now();
         if cx.reduce_motion() || !window.is_visible() || !retained {
@@ -802,6 +1108,12 @@ mod tests {
             })
         });
         cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(999));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("compile-banner").is_none());
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert!(cx.update(|_, app| library.read(app).build_task.as_ref().unwrap().show_banner));
         assert!(cx.debug_bounds("cancel-compile").is_none());
         let button = cx
             .debug_bounds("compile")
@@ -822,6 +1134,358 @@ mod tests {
             })
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn realtime_preview_runs_before_500ms_save_debounce_and_leaves_disk_untouched(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        fn fixture_preview(
+            _projects: &Path,
+            _project: &Project,
+            overlay: &[(String, Arc<str>)],
+            cancel: &AtomicBool,
+        ) -> io::Result<Option<refract_native::tex::RetainedPdf>> {
+            assert!(!cancel.load(Ordering::Relaxed));
+            let text = overlay
+                .iter()
+                .find(|(path, _)| path == "main.tex")
+                .map(|(_, content)| content.as_ref())
+                .expect("main.tex overlay");
+            let pdf = format!("%PDF-preview\n{text}");
+            Ok(Some(refract_native::tex::disk_pdf_fixture(pdf.as_bytes())?))
+        }
+
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let source_path = projects.join(&project.id).join("main.tex");
+        let initial = fs::read_to_string(&source_path).unwrap();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_compile);
+                view.test_preview_compiler = Some(fixture_preview);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let initial_generation = cx.update(|_, app| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app)
+                .document_generation()
+        });
+        cx.update(|window, app| {
+            let editor = library.read(app).active_editor().unwrap();
+            editor.update(app, |editor, cx| {
+                editor.set_cursor_position(gpui_component::input::Position::new(0, 0), window, cx);
+                editor.focus(window, cx);
+            });
+        });
+
+        // Typing updates the preview immediately without waiting for the
+        // 500 ms disk save debounce.
+        cx.simulate_input("LIVE");
+        assert_eq!(
+            fs::read_to_string(&source_path).unwrap(),
+            initial,
+            "disk file must remain untouched during the 500 ms debounce"
+        );
+        cx.update(|_, app| {
+            let library = library.read(app);
+            assert!(library.save_debounce_timer.is_some());
+            let selection = library.selection.as_ref().unwrap();
+            assert!(
+                selection.build.outcome.is_none(),
+                "live preview must not publish outcome or enable download"
+            );
+            assert!(
+                selection.build.preview.read(app).document_generation() > initial_generation,
+                "live preview must update immediately"
+            );
+        });
+
+        // Still unsaved at 499 ms.
+        cx.executor().advance_clock(Duration::from_millis(499));
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&source_path).unwrap(), initial);
+
+        // At 500 ms the debounced save writes to disk and runs the canonical build.
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(
+            fs::read_to_string(&source_path).unwrap(),
+            format!("LIVE{initial}")
+        );
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            let pdf = selection.build.pdf().expect("saved build should finish");
+            assert!(fs::read_to_string(pdf).unwrap().contains("LIVE"));
+            assert!(!selection.build.queued);
+        });
+    }
+
+    #[gpui::test]
+    fn realtime_preview_caps_slow_compile_at_250ms_and_restarts_with_latest_buffer(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        fn fixture_preview(
+            _projects: &Path,
+            _project: &Project,
+            overlay: &[(String, Arc<str>)],
+            cancel: &AtomicBool,
+        ) -> io::Result<Option<refract_native::tex::RetainedPdf>> {
+            assert!(!cancel.load(Ordering::Relaxed));
+            let text = overlay
+                .iter()
+                .find(|(path, _)| path == "main.tex")
+                .map(|(_, content)| content.as_ref())
+                .expect("main.tex overlay");
+            let pdf = format!("%PDF-preview\n{text}");
+            Ok(Some(refract_native::tex::disk_pdf_fixture(pdf.as_bytes())?))
+        }
+
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let id = project.id.clone();
+        let source_path = projects.join(&project.id).join("main.tex");
+        let initial = fs::read_to_string(&source_path).unwrap();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_preview_compiler = Some(fixture_preview);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let (sequence, initial_generation) = cx.update(|_, app| {
+            let library = library.read(app);
+            (
+                library.project_open_sequence,
+                library
+                    .selection
+                    .as_ref()
+                    .unwrap()
+                    .build
+                    .preview
+                    .read(app)
+                    .document_generation(),
+            )
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut senders = Vec::new();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                // Fill every concurrent preview slot so the next edit caps
+                // the oldest running preview at 250 ms.
+                for slot in 0..max_concurrent_previews() {
+                    let (tx, finished) = async_channel::bounded(1);
+                    senders.push(tx);
+                    let slot_cancel = if slot == 0 {
+                        cancel.clone()
+                    } else {
+                        Arc::new(AtomicBool::new(false))
+                    };
+                    view.preview_build_tasks.push(RunningPreview {
+                        revision: slot as u64,
+                        cancel: slot_cancel,
+                        finished,
+                        pending_cancel: None,
+                        _task: cx.background_executor().spawn(async {}),
+                    });
+                }
+                let editor = view.active_editor().unwrap();
+                editor.update(cx, |editor, cx| {
+                    editor.set_cursor_position(
+                        gpui_component::input::Position::new(0, 0),
+                        window,
+                        cx,
+                    );
+                    editor.focus(window, cx);
+                });
+            });
+        });
+
+        // Typing while all preview slots are busy does not cancel immediately.
+        cx.update(|window, app| {
+            window.dispatch_keystroke(Keystroke::parse("X").unwrap(), app);
+            window.dispatch_keystroke(Keystroke::parse("Y").unwrap(), app);
+        });
+        assert!(!cancel.load(Ordering::Relaxed));
+        cx.executor().advance_clock(Duration::from_millis(249));
+        cx.run_until_parked();
+        assert!(!cancel.load(Ordering::Relaxed));
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert!(cancel.load(Ordering::Relaxed));
+
+        // Finishing the cancelled oldest preview does not publish stale output
+        // and immediately launches a preview with the newest buffer ("XY...").
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.finish_realtime_preview(&id, sequence, 0, Ok(None), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fs::read_to_string(&source_path).unwrap(),
+            initial,
+            "disk file must still be untouched before 500 ms"
+        );
+        cx.update(|_, app| {
+            let preview = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
+            assert!(preview.document_generation() > initial_generation);
+        });
+    }
+
+    #[gpui::test]
+    fn parallel_previews_display_newer_frame_and_cancel_older_runs(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        fn fixture_preview(
+            _projects: &Path,
+            _project: &Project,
+            overlay: &[(String, Arc<str>)],
+            cancel: &AtomicBool,
+        ) -> io::Result<Option<refract_native::tex::RetainedPdf>> {
+            assert!(!cancel.load(Ordering::Relaxed));
+            let text = overlay
+                .iter()
+                .find(|(path, _)| path == "main.tex")
+                .map(|(_, content)| content.as_ref())
+                .expect("main.tex overlay");
+            let pdf = format!("%PDF-preview\n{text}");
+            Ok(Some(refract_native::tex::disk_pdf_fixture(pdf.as_bytes())?))
+        }
+
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let id = project.id.clone();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_preview_compiler = Some(fixture_preview);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let (sequence, initial_generation) = cx.update(|_, app| {
+            let library = library.read(app);
+            (
+                library.project_open_sequence,
+                library
+                    .selection
+                    .as_ref()
+                    .unwrap()
+                    .build
+                    .preview
+                    .read(app)
+                    .document_generation(),
+            )
+        });
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let (_tx1, finished1) = async_channel::bounded(1);
+        let (_tx2, finished2) = async_channel::bounded(1);
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                let editor = view.active_editor().unwrap();
+                editor.update(cx, |editor, cx| {
+                    editor.set_cursor_position(
+                        gpui_component::input::Position::new(0, 0),
+                        window,
+                        cx,
+                    );
+                    editor.focus(window, cx);
+                });
+                view.preview_revision = 2;
+                view.preview_build_tasks.push(RunningPreview {
+                    revision: 1,
+                    cancel: cancel1.clone(),
+                    finished: finished1,
+                    pending_cancel: None,
+                    _task: cx.background_executor().spawn(async {}),
+                });
+                view.preview_build_tasks.push(RunningPreview {
+                    revision: 2,
+                    cancel: cancel2.clone(),
+                    finished: finished2,
+                    pending_cancel: None,
+                    _task: cx.background_executor().spawn(async {}),
+                });
+            });
+        });
+        cx.update(|window, app| {
+            window.dispatch_keystroke(Keystroke::parse("A").unwrap(), app);
+        });
+        // Neither older preview is cancelled just because another edit landed.
+        assert!(!cancel1.load(Ordering::Relaxed));
+        assert!(!cancel2.load(Ordering::Relaxed));
+
+        // Revision 2 finishes first: it displays immediately and cancels rev 1.
+        let pdf2 = refract_native::tex::disk_pdf_fixture(b"%PDF-rev2\n").unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.finish_realtime_preview(&id, sequence, 2, Ok(Some(pdf2)), window, cx);
+                assert_eq!(view.displayed_preview_revision, 2);
+                assert!(cancel1.load(Ordering::Relaxed));
+            });
+        });
+        let gen_after_rev2 = cx.update(|_, app| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app)
+                .document_generation()
+        });
+        assert!(gen_after_rev2 > initial_generation);
+
+        // Revision 1 finishes later: discarded because rev 2 is already shown.
+        let pdf1 = refract_native::tex::disk_pdf_fixture(b"%PDF-rev1\n").unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.finish_realtime_preview(&id, sequence, 1, Ok(Some(pdf1)), window, cx);
+                assert_eq!(view.displayed_preview_revision, 2);
+            });
+        });
+        let gen_after_rev1 = cx.update(|_, app| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app)
+                .document_generation()
+        });
+        assert_eq!(gen_after_rev1, gen_after_rev2);
     }
 
     #[gpui::test]

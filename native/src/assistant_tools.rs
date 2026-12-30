@@ -161,7 +161,11 @@ impl AssistantTools {
                 SELECT_ENGINE,
                 json!({
                     "type":"object","required":["engine"],"additionalProperties":false,
-                    "properties":{"engine":{"enum":["pdflatex","xelatex","lualatex"]}}
+                    "properties":{"engine":{"enum": if cfg!(all(windows, target_arch = "x86_64")) {
+                        vec!["pdflatex","xelatex","lualatex","bloodtex"]
+                    } else {
+                        vec!["pdflatex","xelatex","lualatex"]
+                    }}}
                 }),
             ),
             definition(
@@ -421,8 +425,8 @@ impl AssistantTools {
 
     fn build(&self, log_limit: usize, force: bool) -> io::Result<Value> {
         self.successful_build.store(false, Ordering::Release);
-        let toolchain = TexToolchain::discover()?;
         let settings = build_settings(&self.projects, &self.project)?;
+        let toolchain = TexToolchain::for_engine(settings.engine)?;
         let project = checked_project_directory(&self.projects, &self.project)?;
         let result = compile_project(
             &self.projects,
@@ -451,6 +455,8 @@ impl AssistantTools {
             "pdflatex" => LatexEngine::PdfLatex,
             "xelatex" => LatexEngine::XeLatex,
             "lualatex" => LatexEngine::LuaLatex,
+            "bloodtex" if cfg!(all(windows, target_arch = "x86_64")) => LatexEngine::BloodTex,
+            "bloodtex" => return Err(invalid("BloodTex requires Windows x64")),
             _ => return Err(invalid("Unsupported LaTeX engine")),
         };
         let previous = self.project.latex_engine().ok();

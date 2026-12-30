@@ -70,7 +70,7 @@ def scope(paths, full=False):
         "visual": visual,
         "library": desktop or changed("native/src/legacy_profile*", *PROJECT_STORE, *LATEX),
         "latex": desktop or changed(*LATEX),
-        "tex": desktop or changed(*TEX, "scripts/native-windows/*"),
+        "tex": desktop or changed(*TEX, "scripts/native-windows/*", "resources/bloodtex/*"),
         "installer": desktop or changed(*TEX, *UPDATER, *ACCOUNT, "native/src/pdf_*"),
         "account": desktop or changed(*ACCOUNT),
         "dependency-policy": policy or graph or changed("native/deny.toml"),
@@ -83,7 +83,7 @@ def scope(paths, full=False):
         ),
         "windows-lifecycle": package or changed(
             "scripts/native-windows/*", ".github/workflows/native-windows-package.yml",
-            "resources/logo.ico", "native/Refract.rc",
+            "resources/logo.ico", "resources/bloodtex/*", "native/Refract.rc",
         ),
         "macos-lifecycle": package or changed(
             "scripts/native-macos/*", ".github/workflows/native-macos-package.yml",
