@@ -24,10 +24,12 @@ use windows::{
     Graphics::Imaging::BitmapEncoder,
     Storage::{
         StorageFile,
-        Streams::{DataReader, DataWriter, InMemoryRandomAccessStream},
+        Streams::{Buffer, DataReader, DataWriter, InMemoryRandomAccessStream, InputStreamOptions},
     },
-    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
-    core::{HRESULT, HSTRING},
+    Win32::System::WinRT::{
+        IBufferByteAccess, RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
+    },
+    core::{HRESULT, HSTRING, Interface},
 };
 
 #[cfg(test)]
@@ -49,6 +51,19 @@ static WINRT_DPI_SCALE_MILLI: AtomicU32 = AtomicU32::new(0);
 /// WinRT, or through a scoped hayro parse that caches nothing.
 static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static PDF_WORKER: OnceLock<Mutex<Option<mpsc::Sender<PdfJob>>>> = OnceLock::new();
+/// Shared queue for the 2-thread Windows MTA render pool. Real app preview
+/// scheduling submits up to 4 concurrent `RenderPage` jobs; two MTA workers
+/// overlap WinRT rasterization and BMP decode without oversubscribing.
+const PDF_RENDER_WORKERS: usize = 2;
+struct RenderPool {
+    state: Mutex<RenderPoolState>,
+    available: std::sync::Condvar,
+}
+struct RenderPoolState {
+    jobs: std::collections::VecDeque<PdfJob>,
+    alive_workers: usize,
+}
+static PDF_RENDER_POOL: OnceLock<Arc<RenderPool>> = OnceLock::new();
 
 /// Dedicated hayro worker for links and page text. WinRT owns rendering
 /// and page geometry, but it cannot share its parsed document with the
@@ -182,7 +197,7 @@ pub(super) fn read_page_sizes_at_generation(
     generation: u64,
 ) -> io::Result<Vec<PageSize>> {
     let (reply, result) = mpsc::channel();
-    dispatch(PdfJob::PageSizes {
+    dispatch_pool(PdfJob::PageSizes {
         key: RetainedKey::from_retained(document),
         generation,
         reply,
@@ -247,7 +262,7 @@ fn dispatch_render(
         return Err(io::Error::new(io::ErrorKind::Interrupted, "superseded"));
     }
     let (reply, result) = mpsc::channel();
-    dispatch(PdfJob::Render {
+    dispatch_pool(PdfJob::Render {
         key: RetainedKey::from_retained(document),
         generation,
         abort_if_superseded,
@@ -322,8 +337,236 @@ pub(super) fn forget_cached_documents() {
     if let Some(worker) = PDF_WORKER.get() {
         forget_worker(worker, generation);
     }
+    if let Some(pool) = PDF_RENDER_POOL.get() {
+        // Idle render workers check CACHE_GENERATION on wake and drop their
+        // cached PdfDocument + scratch buffer immediately.
+        let _state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+        drop(_state);
+        pool.available.notify_all();
+    }
     if let Some(worker) = HAYRO_WORKER.get() {
         forget_hayro_worker(worker, generation);
+    }
+}
+
+fn render_pool() -> Arc<RenderPool> {
+    PDF_RENDER_POOL
+        .get_or_init(|| {
+            Arc::new(RenderPool {
+                state: Mutex::new(RenderPoolState {
+                    jobs: std::collections::VecDeque::new(),
+                    alive_workers: 0,
+                }),
+                available: std::sync::Condvar::new(),
+            })
+        })
+        .clone()
+}
+
+fn ensure_render_pool_started() -> io::Result<Arc<RenderPool>> {
+    let pool = render_pool();
+    let mut state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+    while state.alive_workers < PDF_RENDER_WORKERS {
+        let index = state.alive_workers;
+        let worker_pool = pool.clone();
+        thread::Builder::new()
+            .name(format!("refract-pdf-render-{index}"))
+            .spawn(move || {
+                pdf_render_pool_worker(worker_pool, &CACHE_GENERATION, &DOCUMENT_OPEN_COUNT)
+            })
+            .map_err(io::Error::other)?;
+        state.alive_workers += 1;
+    }
+    drop(state);
+    Ok(pool)
+}
+
+fn dispatch_pool(job: PdfJob) -> io::Result<()> {
+    let pool = ensure_render_pool_started()?;
+    {
+        let mut state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.jobs.push_back(job);
+    }
+    pool.available.notify_one();
+    Ok(())
+}
+
+struct RenderWorkerGuard(Arc<RenderPool>);
+
+impl Drop for RenderWorkerGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.alive_workers = state.alive_workers.saturating_sub(1);
+        // If the last live worker exits (e.g. panic or RoInitialize failure)
+        // while callers are waiting, drain and fail queued jobs instead of
+        // hanging receivers indefinitely.
+        if state.alive_workers == 0 {
+            let msg = "The Windows PDF worker stopped unexpectedly.";
+            while let Some(job) = state.jobs.pop_front() {
+                match job {
+                    PdfJob::Render { reply, .. } => {
+                        let _ = reply.send(Err(io::Error::other(msg)));
+                    }
+                    PdfJob::PageSizes { reply, .. } => {
+                        let _ = reply.send(Err(io::Error::other(msg)));
+                    }
+                    PdfJob::Forget { .. } => {}
+                    #[cfg(test)]
+                    PdfJob::Gate { started, reply, .. } => {
+                        let _ = started.send(());
+                        let _ = reply.send(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn pdf_render_pool_worker(
+    pool: Arc<RenderPool>,
+    cache_generation: &AtomicU64,
+    open_count: &AtomicU64,
+) {
+    let _guard = RenderWorkerGuard(pool.clone());
+    let apartment = match Apartment::initialize() {
+        Ok(apartment) => apartment,
+        Err(error) => {
+            // Drain currently queued jobs with an explicit error and exit so
+            // RenderWorkerGuard decrements alive_workers instead of poisoning
+            // a pool slot forever.
+            let message = format!("Could not initialize the Windows PDF render worker. {error}");
+            let mut state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+            while let Some(job) = state.jobs.pop_front() {
+                match job {
+                    PdfJob::Render { reply, .. } => {
+                        let _ = reply.send(Err(io::Error::other(message.clone())));
+                    }
+                    PdfJob::PageSizes { reply, .. } => {
+                        let _ = reply.send(Err(io::Error::other(message.clone())));
+                    }
+                    PdfJob::Forget { .. } => {}
+                    #[cfg(test)]
+                    PdfJob::Gate { started, reply, .. } => {
+                        let _ = started.send(());
+                        let _ = reply.send(());
+                    }
+                }
+            }
+            return;
+        }
+    };
+    let _apartment = apartment;
+    let mut cache: Option<CachedDocument> = None;
+    let mut scratch: Option<RenderScratch> = None;
+    let mut last_observed_generation = cache_generation.load(Ordering::Acquire);
+    loop {
+        let live_gen = cache_generation.load(Ordering::Acquire);
+        if live_gen > last_observed_generation {
+            last_observed_generation = live_gen;
+            if cache
+                .as_ref()
+                .is_some_and(|cached| cached.generation < live_gen)
+            {
+                cache = None;
+            }
+            if let Some(scratch) = &mut scratch {
+                scratch.clear_buffer();
+                let _ = scratch.reset_stream();
+            }
+        }
+        let job = {
+            let mut state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if let Some(job) = state.jobs.pop_front() {
+                    break Some(job);
+                }
+                if cache_generation.load(Ordering::Acquire) > last_observed_generation {
+                    break None;
+                }
+                state = pool
+                    .available
+                    .wait(state)
+                    .unwrap_or_else(|p| p.into_inner());
+            }
+        };
+        let Some(job) = job else {
+            continue;
+        };
+        match job {
+            PdfJob::Render {
+                key,
+                generation,
+                abort_if_superseded,
+                cancel,
+                request,
+                reply,
+            } => {
+                if abort_if_superseded
+                    && (generation < cache_generation.load(Ordering::Acquire)
+                        || cancel
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Relaxed)))
+                {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "superseded",
+                    )));
+                    continue;
+                }
+                let result = with_cached_document(
+                    &mut cache,
+                    key,
+                    generation,
+                    cache_generation,
+                    open_count,
+                    |document| {
+                        render_document_with_scratch(document, request, &mut scratch).map_err(
+                            |error| io::Error::other(format!("Couldn’t render PDF page. {error}")),
+                        )
+                    },
+                );
+                let _ = reply.send(result);
+            }
+            PdfJob::PageSizes {
+                key,
+                generation,
+                reply,
+            } => {
+                let _ = reply.send(with_cached_document(
+                    &mut cache,
+                    key,
+                    generation,
+                    cache_generation,
+                    open_count,
+                    page_sizes,
+                ));
+            }
+            PdfJob::Forget { generation } => {
+                if cache
+                    .as_ref()
+                    .is_some_and(|cached| cached.generation < generation)
+                {
+                    cache = None;
+                }
+                if generation > last_observed_generation {
+                    last_observed_generation = generation;
+                    if let Some(scratch) = &mut scratch {
+                        scratch.clear_buffer();
+                        let _ = scratch.reset_stream();
+                    }
+                }
+            }
+            #[cfg(test)]
+            PdfJob::Gate {
+                started,
+                release,
+                reply,
+            } => {
+                let _ = started.send(());
+                let _ = release.recv();
+                let _ = reply.send(());
+            }
+        }
     }
 }
 
@@ -357,6 +600,7 @@ fn forget_worker(worker: &Mutex<Option<mpsc::Sender<PdfJob>>>, generation: u64) 
     let _ = sender.send(PdfJob::Forget { generation });
 }
 
+#[cfg(test)]
 fn ensure_pdf_worker_started() -> io::Result<mpsc::Sender<PdfJob>> {
     let worker = PDF_WORKER.get_or_init(|| Mutex::new(None));
     let mut guard = worker
@@ -372,6 +616,7 @@ fn ensure_pdf_worker_started() -> io::Result<mpsc::Sender<PdfJob>> {
     }
 }
 
+#[cfg(test)]
 fn dispatch(job: PdfJob) -> io::Result<()> {
     let worker = PDF_WORKER.get_or_init(|| Mutex::new(None));
     let sender = ensure_pdf_worker_started()?;
@@ -393,6 +638,7 @@ fn dispatch(job: PdfJob) -> io::Result<()> {
     }
 }
 
+#[cfg(test)]
 fn spawn_pdf_worker() -> io::Result<mpsc::Sender<PdfJob>> {
     let (sender, receiver) = mpsc::channel();
     thread::Builder::new()
@@ -572,9 +818,59 @@ fn parse_hayro_pdf(key: &RetainedKey) -> io::Result<Pdf> {
     })
 }
 
+/// Maximum idle WinRT scratch BMP buffer retained per PDF worker thread.
+const MAX_SCRATCH_BUFFER_BYTES: u32 = 24 * 1024 * 1024;
+
+/// Reusable WinRT stream, render options (with cached BMP encoder ID), and
+/// readback buffer owned by a single MTA worker thread. Reusing them avoids
+/// per-page COM activation and multi-megabyte OS virtual allocations.
+struct RenderScratch {
+    stream: InMemoryRandomAccessStream,
+    options: PdfPageRenderOptions,
+    buffer: Option<(Buffer, u32)>,
+}
+
+impl RenderScratch {
+    fn new() -> windows::core::Result<Self> {
+        let stream = InMemoryRandomAccessStream::new()?;
+        let options = PdfPageRenderOptions::new()?;
+        // BMP is uncompressed: no zlib encode here and no PNG decode later.
+        options.SetBitmapEncoderId(BitmapEncoder::BmpEncoderId()?)?;
+        Ok(Self {
+            stream,
+            options,
+            buffer: None,
+        })
+    }
+
+    fn reset_stream(&self) -> windows::core::Result<()> {
+        self.stream.SetSize(0)?;
+        self.stream.Seek(0)
+    }
+
+    fn read_buffer(&mut self, len: u32) -> windows::core::Result<Buffer> {
+        if let Some((buf, cap)) = &self.buffer
+            && *cap >= len
+        {
+            buf.SetLength(0)?;
+            return Ok(buf.clone());
+        }
+        let buf = Buffer::Create(len)?;
+        if len <= MAX_SCRATCH_BUFFER_BYTES {
+            self.buffer = Some((buf.clone(), len));
+        }
+        Ok(buf)
+    }
+
+    fn clear_buffer(&mut self) {
+        self.buffer = None;
+    }
+}
+
 /// Owns the cached open document. Every `PdfDocument` is opened, used, and
 /// dropped on this one MTA thread, so no WinRT object crosses apartments
 /// and page renders reuse the open document until the retained PDF changes.
+#[cfg(test)]
 fn pdf_worker_loop(
     receiver: mpsc::Receiver<PdfJob>,
     cache_generation: &AtomicU64,
@@ -605,6 +901,7 @@ fn pdf_worker_loop(
     };
     let _apartment = apartment;
     let mut cache: Option<CachedDocument> = None;
+    let mut scratch: Option<RenderScratch> = None;
     while let Ok(job) = receiver.recv() {
         match job {
             PdfJob::PageSizes {
@@ -651,9 +948,9 @@ fn pdf_worker_loop(
                     cache_generation,
                     open_count,
                     |document| {
-                        render_document(document, request).map_err(|error| {
-                            io::Error::other(format!("Couldn’t render PDF page. {error}"))
-                        })
+                        render_document_with_scratch(document, request, &mut scratch).map_err(
+                            |error| io::Error::other(format!("Couldn’t render PDF page. {error}")),
+                        )
                     },
                 );
                 let _ = reply.send(result);
@@ -681,6 +978,10 @@ fn pdf_worker_loop(
                     .is_some_and(|cached| cached.generation < generation)
                 {
                     cache = None;
+                    if let Some(scratch) = &mut scratch {
+                        scratch.clear_buffer();
+                        let _ = scratch.reset_stream();
+                    }
                 }
             }
         }
@@ -803,9 +1104,18 @@ fn open_stream(bytes: &[u8]) -> windows::core::Result<(InMemoryRandomAccessStrea
     Ok((stream, document))
 }
 
+#[cfg(test)]
 fn render_document(
     document: &PdfDocument,
     request: PageRequest,
+) -> Result<RasterizedPage, Box<dyn std::error::Error>> {
+    render_document_with_scratch(document, request, &mut None)
+}
+
+fn render_document_with_scratch(
+    document: &PdfDocument,
+    request: PageRequest,
+    scratch: &mut Option<RenderScratch>,
 ) -> Result<RasterizedPage, Box<dyn std::error::Error>> {
     let count = document.PageCount()?;
     if count == 0 {
@@ -819,32 +1129,166 @@ fn render_document(
     let layout = page_layout(point_width, point_height, request)?;
     let pixels_wide = layout.pixel_width;
     let pixels_high = layout.pixel_height;
-    let bmp = render_bounded_bmp(pixels_wide, pixels_high, |width, height| {
-        render_bmp_stream(&page, width, height)
-    })?;
+    if scratch.is_none() {
+        *scratch = Some(RenderScratch::new()?);
+    }
+    let scratch_ref = scratch.as_mut().expect("scratch was just initialized");
+    let result = with_bounded_bmp_scratch(
+        pixels_wide,
+        pixels_high,
+        &WINRT_DPI_SCALE_MILLI,
+        scratch_ref,
+        &page,
+        |bytes| asset_image::decode_pdf_bmp(bytes, pixels_wide, pixels_high),
+    );
+    let image = match result {
+        Ok(image) => image?,
+        Err(error) => {
+            // Drop potentially corrupted WinRT stream/options so the next
+            // render on this worker starts clean.
+            *scratch = None;
+            return Err(error);
+        }
+    };
     Ok(RasterizedPage {
         current,
         count,
         width: layout.width,
         height: layout.height,
-        image: asset_image::decode_pdf_bmp(bmp, pixels_wide, pixels_high)?,
+        image,
     })
 }
 
-fn render_bounded_bmp(
+fn with_bounded_bmp_scratch<T>(
     width: u32,
     height: u32,
-    render: impl FnMut(u32, u32) -> windows::core::Result<InMemoryRandomAccessStream>,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    render_bounded_bmp_with_scale(width, height, &WINRT_DPI_SCALE_MILLI, render)
+    scale_cache: &AtomicU32,
+    scratch: &mut RenderScratch,
+    page: &PdfPage,
+    decode: impl FnOnce(&[u8]) -> T,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let max_bytes = u64::from(width) * u64::from(height) * 4 + 1024 * 1024;
+    let (mut requested_width, mut requested_height) =
+        pre_scaled_dimensions(width, height, scale_cache.load(Ordering::Relaxed));
+    for retry in [false, true] {
+        scratch.reset_stream()?;
+        scratch.options.SetDestinationWidth(requested_width)?;
+        scratch.options.SetDestinationHeight(requested_height)?;
+        page.RenderWithOptionsToStreamAsync(&scratch.stream, &scratch.options)?
+            .get()?;
+        let total = scratch.stream.Size()?;
+        if total < BMP_HEADER_LEN as u64 {
+            return Err("The PDF page image is incomplete.".into());
+        }
+        // When the output is already within the hard byte cap, read the whole
+        // BMP into the reusable buffer in a single WinRT call (skipping the
+        // extra DataReader + LoadAsync header round trip).
+        if total <= max_bytes {
+            let len = u32::try_from(total)?;
+            let read_target = scratch.read_buffer(len)?;
+            let buffer = scratch
+                .stream
+                .GetInputStreamAt(0)?
+                .ReadAsync(&read_target, len, InputStreamOptions::None)?
+                .get()?;
+            if buffer.Length()? != len {
+                return Err("The PDF page image is incomplete.".into());
+            }
+            let access = buffer.cast::<IBufferByteAccess>()?;
+            // SAFETY: this private, fully loaded buffer stays alive and unchanged
+            // through header validation and decode.
+            let ptr = unsafe { access.Buffer()? };
+            if ptr.is_null() || total > isize::MAX as u64 {
+                return Err("Invalid PDF page buffer.".into());
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            let (actual_width, actual_height) = parse_bmp_header(&bytes[..BMP_HEADER_LEN])?;
+            observe_winrt_scale(
+                scale_cache,
+                requested_width,
+                requested_height,
+                actual_width,
+                actual_height,
+            );
+            if !retry && (actual_width > width || actual_height > height) {
+                (requested_width, requested_height) = retry_dimensions(
+                    width,
+                    height,
+                    requested_width,
+                    requested_height,
+                    actual_width,
+                    actual_height,
+                );
+                continue;
+            }
+            return Ok(decode(bytes));
+        }
+        // Oversized output (likely HiDPI overshoot on first try): probe only
+        // the 54-byte header before rejecting or retrying.
+        let istream = scratch.stream.GetInputStreamAt(0)?;
+        let data = DataReader::CreateDataReader(&istream)?;
+        let mut header = [0; BMP_HEADER_LEN];
+        if data.LoadAsync(header.len() as u32)?.get()? != header.len() as u32 {
+            return Err("The PDF page image is incomplete.".into());
+        }
+        data.ReadBytes(&mut header)?;
+        let (actual_width, actual_height) = parse_bmp_header(&header)?;
+        observe_winrt_scale(
+            scale_cache,
+            requested_width,
+            requested_height,
+            actual_width,
+            actual_height,
+        );
+        if !retry && (actual_width > width || actual_height > height) {
+            (requested_width, requested_height) = retry_dimensions(
+                width,
+                height,
+                requested_width,
+                requested_height,
+                actual_width,
+                actual_height,
+            );
+            continue;
+        }
+        return Err("The rendered PDF page image exceeds the preview size limit.".into());
+    }
+    unreachable!("the second render either returns the BMP or reports an error")
 }
 
+fn parse_bmp_header(header: &[u8]) -> Result<(u32, u32), Box<dyn std::error::Error>> {
+    if &header[0..2] != b"BM" || u32::from_le_bytes(header[14..18].try_into().unwrap()) < 40 {
+        return Err("The PDF page did not render as a BMP.".into());
+    }
+    let raw_width = i32::from_le_bytes(header[18..22].try_into().unwrap());
+    let raw_height = i32::from_le_bytes(header[22..26].try_into().unwrap());
+    let Some(actual_width) = u32::try_from(raw_width).ok().filter(|w| *w > 0) else {
+        return Err("The rendered PDF page has invalid dimensions.".into());
+    };
+    let Some(actual_height) = Some(raw_height.unsigned_abs()).filter(|h| *h > 0) else {
+        return Err("The rendered PDF page has invalid dimensions.".into());
+    };
+    Ok((actual_width, actual_height))
+}
+
+#[cfg(test)]
 fn render_bounded_bmp_with_scale(
     width: u32,
     height: u32,
     scale_cache: &AtomicU32,
-    mut render: impl FnMut(u32, u32) -> windows::core::Result<InMemoryRandomAccessStream>,
+    render: impl FnMut(u32, u32) -> windows::core::Result<InMemoryRandomAccessStream>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    with_bounded_bmp(width, height, scale_cache, render, <[u8]>::to_vec)
+}
+
+#[cfg(test)]
+fn with_bounded_bmp<T>(
+    width: u32,
+    height: u32,
+    scale_cache: &AtomicU32,
+    mut render: impl FnMut(u32, u32) -> windows::core::Result<InMemoryRandomAccessStream>,
+    decode: impl FnOnce(&[u8]) -> T,
+) -> Result<T, Box<dyn std::error::Error>> {
     // A cached HiDPI ratio makes the first attempt land on the size the
     // retry below used to discover, so HiDPI pages render only once. The
     // retry stays as the fallback when the renderer still overshoots.
@@ -902,14 +1346,25 @@ fn render_bounded_bmp_with_scale(
         if total > u64::from(width) * u64::from(height) * 4 + 1024 * 1024 {
             return Err("The rendered PDF page image exceeds the preview size limit.".into());
         }
-        let remaining = (total - header.len() as u64) as u32;
-        if data.LoadAsync(remaining)?.get()? != remaining {
+        // Read from offset zero so the decoder can borrow the complete BMP.
+        let len = u32::try_from(total)?;
+        let buffer = target
+            .GetInputStreamAt(0)?
+            .ReadAsync(&Buffer::Create(len)?, len, InputStreamOptions::None)?
+            .get()?;
+        if buffer.Length()? != len {
             return Err("The PDF page image is incomplete.".into());
         }
-        let mut bmp = vec![0; total as usize];
-        bmp[..header.len()].copy_from_slice(&header);
-        data.ReadBytes(&mut bmp[header.len()..])?;
-        return Ok(bmp);
+        let access = buffer.cast::<IBufferByteAccess>()?;
+        // SAFETY: this private, fully loaded buffer stays alive and unchanged
+        // through decode. The callback cannot retain the borrowed slice.
+        let ptr = unsafe { access.Buffer()? };
+        if ptr.is_null() || total > isize::MAX as u64 {
+            return Err("Invalid PDF page buffer.".into());
+        }
+        return Ok(decode(unsafe {
+            std::slice::from_raw_parts(ptr, len as usize)
+        }));
     }
     unreachable!("the second render either returns the BMP or reports an error")
 }
@@ -968,6 +1423,8 @@ fn observe_winrt_scale(
     scale_cache.store(observed.max(SCALE_MILLI as u32), Ordering::Relaxed);
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn render_bmp_stream(
     page: &PdfPage,
     width: u32,
@@ -1589,32 +2046,50 @@ mod tests {
     fn superseded_page_size_read_does_not_recache_the_document() {
         let _guard = forget_test_lock();
         let retained = two_page_retained();
-        forget_cached_documents();
-        let generation = cache_generation();
-        // Sync with the worker and cache the document at this generation.
-        read_page_sizes(&retained).unwrap();
+        // Run on a dedicated single worker so open counts are deterministic
+        // (the shared pool distributes reads across two workers).
+        let generation = AtomicU64::new(1);
+        let opens = AtomicU64::new(0);
+        thread::scope(|scope| {
+            let (sender, receiver) = mpsc::channel();
+            let gen_ref = &generation;
+            let opens_ref = &opens;
+            scope.spawn(move || pdf_worker_loop(receiver, gen_ref, opens_ref));
+            let read_at = |job_gen: u64| {
+                let (reply, result) = mpsc::channel();
+                sender
+                    .send(PdfJob::PageSizes {
+                        key: RetainedKey::from_retained(&retained),
+                        generation: job_gen,
+                        reply,
+                    })
+                    .unwrap();
+                result.recv().unwrap().unwrap()
+            };
 
-        // A forget lands before the captured-generation read dispatch:
-        // it is answered scoped and must cache nothing.
-        forget_cached_documents();
-        assert_eq!(
-            read_page_sizes_at_generation(&retained, generation)
-                .unwrap()
-                .len(),
-            2
-        );
-        let opens = || DOCUMENT_OPEN_COUNT.load(Ordering::SeqCst);
-        let before = opens();
-        read_page_sizes(&retained).unwrap();
-        assert_eq!(opens(), before + 1, "superseded read recached the document");
-        let before = opens();
-        read_page_sizes(&retained).unwrap();
-        assert_eq!(
-            opens(),
-            before,
-            "current-generation read should hit the cache"
-        );
-        forget_cached_documents();
+            assert_eq!(read_at(1).len(), 2);
+            assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+            // Bump generation and send Forget before the stale read at gen 1:
+            // it must run scoped and leave the cache empty.
+            generation.store(2, Ordering::SeqCst);
+            sender.send(PdfJob::Forget { generation: 2 }).unwrap();
+            assert_eq!(read_at(1).len(), 2);
+            let before = opens.load(Ordering::SeqCst);
+            assert_eq!(read_at(2).len(), 2);
+            assert_eq!(
+                opens.load(Ordering::SeqCst),
+                before + 1,
+                "superseded read recached the document"
+            );
+            let before = opens.load(Ordering::SeqCst);
+            assert_eq!(read_at(2).len(), 2);
+            assert_eq!(
+                opens.load(Ordering::SeqCst),
+                before,
+                "current-generation read should hit the cache"
+            );
+        });
     }
 
     #[test]

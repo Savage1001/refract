@@ -20,10 +20,11 @@ pub(super) fn decode(bytes: Vec<u8>, kind: ImageKind) -> io::Result<Arc<RenderIm
 
 #[cfg(windows)]
 pub(super) fn decode_pdf_bmp(
-    bytes: Vec<u8>,
+    bytes: impl AsRef<[u8]>,
     width: u32,
     height: u32,
 ) -> io::Result<Arc<RenderImage>> {
+    let bytes = bytes.as_ref();
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid PDF BMP image");
     if width == 0 || height == 0 {
         return Err(invalid());
@@ -33,13 +34,13 @@ pub(super) fn decode_pdf_bmp(
     if bytes.len() < 54 || &bytes[0..2] != b"BM" {
         return Err(invalid());
     }
-    let data_offset = le_u32(&bytes, 10) as usize;
-    let dib_size = le_u32(&bytes, 14);
-    let raw_width = le_i32(&bytes, 18);
-    let raw_height = le_i32(&bytes, 22);
-    let planes = le_u16(&bytes, 26);
-    let bits_per_pixel = le_u16(&bytes, 28);
-    let compression = le_u32(&bytes, 30);
+    let data_offset = le_u32(bytes, 10) as usize;
+    let dib_size = le_u32(bytes, 14);
+    let raw_width = le_i32(bytes, 18);
+    let raw_height = le_i32(bytes, 22);
+    let planes = le_u16(bytes, 26);
+    let bits_per_pixel = le_u16(bytes, 28);
+    let compression = le_u32(bytes, 30);
     // Anything beyond the uncompressed 24/32bpp layout WinRT emits (a core
     // header, palette, or RLE compression) goes through the BMP decoder
     // instead; either way there is no compression format to inflate.
@@ -72,24 +73,41 @@ pub(super) fn decode_pdf_bmp(
     // leave it reserved, and PDF pages render opaque).
     let stride = row_stride as usize;
     let bgra = if bytes_per_pixel == 4 {
-        // 32-bit BMP rows have no padding. Reuse the stream allocation
-        // instead of allocating another full page for GPUI.
-        let mut pixels = bytes;
-        pixels.copy_within(data_offset..end as usize, 0);
-        pixels.truncate(pixel_bytes as usize);
-        if !top_down {
-            let half = (source_height as usize / 2) * stride;
-            let (first, rest) = pixels.split_at_mut(half);
-            for (top, bottom) in first
-                .chunks_exact_mut(stride)
-                .zip(rest.rchunks_exact_mut(stride))
-            {
-                top.swap_with_slice(bottom);
-            }
-        }
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            if pixel[3] == 0 {
-                pixel[3] = 255;
+        // Convert directly from the WinRT buffer into the final allocation.
+        // Both row directions have contiguous, unpadded BGRA pixels. Copy
+        // each row in full then patch reserved zero alpha in L1 cache; for
+        // large pages, parallelize across cores so first-touch page faults
+        // and copies overlap.
+        let src = &bytes[data_offset..end as usize];
+        let total_bytes = pixel_bytes as usize;
+        let row_count = source_height as usize;
+        let mut pixels = vec![0u8; total_bytes];
+        let copy_row = |row_idx: usize, dst_row: &mut [u8]| {
+            let src_row_idx = if top_down {
+                row_idx
+            } else {
+                row_count - 1 - row_idx
+            };
+            let start = src_row_idx * stride;
+            dst_row.copy_from_slice(&src[start..start + stride]);
+            fix_bgra_alpha_row(dst_row);
+        };
+        if total_bytes >= 4 * 1024 * 1024 {
+            use rayon::prelude::*;
+            let band_rows = 64usize;
+            let band_bytes = band_rows * stride;
+            pixels
+                .par_chunks_mut(band_bytes)
+                .enumerate()
+                .for_each(|(band_idx, band)| {
+                    let base_row = band_idx * band_rows;
+                    for (offset, dst_row) in band.chunks_exact_mut(stride).enumerate() {
+                        copy_row(base_row + offset, dst_row);
+                    }
+                });
+        } else {
+            for (row_idx, dst_row) in pixels.chunks_exact_mut(stride).enumerate() {
+                copy_row(row_idx, dst_row);
             }
         }
         pixels
@@ -120,11 +138,31 @@ pub(super) fn decode_pdf_bmp(
 }
 
 #[cfg(windows)]
-fn decode_pdf_bmp_fallback(
-    bytes: Vec<u8>,
-    width: u32,
-    height: u32,
-) -> io::Result<Arc<RenderImage>> {
+fn fix_bgra_alpha_row(row: &mut [u8]) {
+    const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+    let (pairs, rem) = row.as_chunks_mut::<8>();
+    for pair in pairs {
+        let v = u64::from_le_bytes(*pair);
+        let alpha = v & ALPHA_MASK;
+        if alpha == ALPHA_MASK {
+            continue;
+        }
+        if (alpha & 0xFF00_0000) == 0 {
+            pair[3] = 255;
+        }
+        if (alpha & 0xFF00_0000_0000_0000) == 0 {
+            pair[7] = 255;
+        }
+    }
+    for pixel in rem.as_chunks_mut::<4>().0 {
+        if pixel[3] == 0 {
+            pixel[3] = 255;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn decode_pdf_bmp_fallback(bytes: &[u8], width: u32, height: u32) -> io::Result<Arc<RenderImage>> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Bmp);
     reader.limits(limits());
     let decoder = reader.into_decoder().map_err(io::Error::other)?;

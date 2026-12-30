@@ -163,23 +163,38 @@ pub fn compile_project_draft_preview(
     }
     let dir = checked_project_directory(projects_dir, project)?;
     let settings = read_build_settings(&dir, project)?;
-    let mut normalized = Vec::with_capacity(overlay.len());
+    let mut normalized: Vec<(crate::ProjectFilePath, &Arc<str>)> =
+        Vec::with_capacity(overlay.len());
     let mut overlaid = std::collections::HashSet::with_capacity(overlay.len());
+    let mut index_by_key: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(overlay.len());
+    let fold_case = cfg!(any(windows, target_os = "macos"));
     for (relative, content) in overlay {
         let checked = crate::ProjectFilePath::new(relative)
             .map_err(|_| invalid("Invalid preview file path"))?;
         if checked.is_root() {
             return Err(invalid("Invalid preview file path"));
         }
-        let key = if cfg!(windows) {
+        let key = if fold_case {
             checked.as_str().to_lowercase()
         } else {
             checked.as_str().to_owned()
         };
-        overlaid.insert(key);
-        normalized.push((checked, content));
+        if let Some(&existing) = index_by_key.get(&key) {
+            normalized[existing] = (checked, content);
+        } else {
+            index_by_key.insert(key.clone(), normalized.len());
+            overlaid.insert(key);
+            normalized.push((checked, content));
+        }
     }
-    let previews_root = projects_dir.join(".refract-previews");
+    // Derive previews_root from the canonical project directory parent so
+    // `stage.path()` is canonical (required by `snapshot_without_digest`) and
+    // stays on the same volume for hardlinks.
+    let previews_root = dir
+        .parent()
+        .ok_or_else(|| invalid("Invalid preview staging directory"))?
+        .join(".refract-previews");
     match fs::create_dir(&previews_root) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -192,86 +207,173 @@ pub fn compile_project_draft_preview(
     let stage = tempfile::Builder::new()
         .prefix("preview-")
         .tempdir_in(&previews_root)?;
-    stage_project_tree(&dir, stage.path(), "", 0, &overlaid, cancel)?;
-    if cancel.load(Ordering::Relaxed) {
-        drop(stage);
-        let _ = fs::remove_dir(&previews_root);
-        return Ok(None);
-    }
-    for (checked, content) in normalized {
-        let dest = stage
-            .path()
-            .join(checked.as_str().split('/').collect::<PathBuf>());
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        match fs::remove_file(&dest) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let mut file = File::options().write(true).create_new(true).open(&dest)?;
-        file.write_all(content.as_bytes())?;
-    }
-    let output = stage.path().join(".refract-build");
-    fs::create_dir(&output)?;
-    let mut preview = None;
-    let mut capture = |path: &Path, streamed: Option<Vec<u8>>| {
-        if let Some(bytes) = streamed {
-            preview = Some(RetainedPdf::Bytes(Arc::new(bytes)));
-            return;
-        }
-        if let Ok((pdf, _)) = snapshot_with_digest(path, cancel) {
-            preview = Some(pdf);
-        }
-    };
-    let result = if settings.engine == LatexEngine::BloodTex {
-        build_bloodtex(
+    let run = (|| -> io::Result<Option<RetainedPdf>> {
+        let mut links = Vec::new();
+        let overlaid_dirs: std::collections::HashSet<&str> = overlaid
+            .iter()
+            .map(|path| path.rsplit_once('/').map_or("", |(dir, _)| dir))
+            .collect();
+        stage_project_tree(
+            &dir,
             stage.path(),
-            &output,
-            toolchain.bin(),
-            &settings,
+            Some(""),
+            0,
+            &overlaid,
+            &overlaid_dirs,
+            &mut links,
             cancel,
-            false,
-            &mut |path, _, streamed| {
-                capture(path, streamed);
-                None
-            },
-        )?
-    } else {
-        let root = validate_input(stage.path(), &settings.root_file)?;
-        execute_build(
-            stage.path(),
-            &output,
-            &root,
-            &settings,
-            toolchain,
-            cancel,
-            Start::default(),
-            &mut run_process,
-        )?
-        .0
-    };
-    if !result.cancelled && !cancel.load(Ordering::Relaxed) && result.exit_code == Some(0) {
-        if settings.engine != LatexEngine::BloodTex
-            && let Some(path) = result.pdf.as_deref()
-        {
-            capture(path, None);
+        )?;
+        if !cancel.load(Ordering::Relaxed) && !links.is_empty() {
+            workers::verify_files(&links, |(src, dst)| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                match fs::hard_link(src, dst) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error),
+                }
+            })?;
         }
-    } else {
-        preview = None;
-    }
-    drop(stage);
-    let _ = fs::remove_dir(&previews_root);
-    Ok(preview)
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        for (checked, content) in normalized {
+            let dest = stage
+                .path()
+                .join(checked.as_str().split('/').collect::<PathBuf>());
+            let create = || File::options().write(true).create_new(true).open(&dest);
+            let mut file = match create() {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    create()?
+                }
+                Err(error) => return Err(error),
+            };
+            file.write_all(content.as_bytes())?;
+        }
+        let output = stage.path().join(".refract-build");
+        fs::create_dir(&output)?;
+        let mut preview = None;
+        let mut capture = |path: &Path, streamed: Option<Vec<u8>>| {
+            if let Some(bytes) = streamed {
+                preview = Some(RetainedPdf::Bytes(Arc::new(bytes)));
+                return;
+            }
+            // Draft previews never record a build-cache digest, so skip hashing
+            // the PDF bytes on the critical path to first paint.
+            if let Ok((pdf, _)) = snapshot_without_digest(path, cancel) {
+                preview = Some(pdf);
+            }
+        };
+        let result = if settings.engine == LatexEngine::BloodTex {
+            build_bloodtex(
+                stage.path(),
+                &output,
+                toolchain.bin(),
+                &settings,
+                cancel,
+                false,
+                &mut |path, _, streamed| {
+                    capture(path, streamed);
+                    None
+                },
+            )?
+        } else {
+            let root = validate_input(stage.path(), &settings.root_file)?;
+            execute_build(
+                stage.path(),
+                &output,
+                &root,
+                &settings,
+                toolchain,
+                cancel,
+                Start::default(),
+                &mut run_process,
+            )?
+            .0
+        };
+        if !result.cancelled && !cancel.load(Ordering::Relaxed) && result.exit_code == Some(0) {
+            if settings.engine != LatexEngine::BloodTex
+                && let Some(path) = result.pdf.as_deref()
+            {
+                capture(path, None);
+            }
+        } else {
+            preview = None;
+        }
+        Ok(preview)
+    })();
+    cleanup_stage(stage, &previews_root);
+    run
 }
 
+/// Remove staged hardlinks and build outputs synchronously, unlinking files
+/// in parallel across `workers::pool()` before dropping the empty directories.
+fn cleanup_stage(stage: tempfile::TempDir, previews_root: &Path) {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    let mut stack = vec![stage.path().to_owned()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let meta = entry.metadata();
+            let is_real_dir = meta
+                .as_ref()
+                .map(|m| !is_link(m) && m.is_dir())
+                .unwrap_or(false);
+            let is_link_dir = meta
+                .as_ref()
+                .map(|m| is_link(m) && m.is_dir())
+                .unwrap_or(false);
+            if is_real_dir {
+                dirs.push(path.clone());
+                stack.push(path);
+            } else if is_link_dir {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    let _ = workers::verify_files(&files, |path| {
+        for attempt in 0..4 {
+            match fs::remove_file(path) {
+                Ok(()) => break,
+                Err(error)
+                    if attempt < 3
+                        && cfg!(windows)
+                        && matches!(error.raw_os_error(), Some(32 | 33)) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    });
+    for dir in dirs.into_iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+    drop(stage);
+    let _ = fs::remove_dir(previews_root);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stage_project_tree(
     source_root: &Path,
     stage_root: &Path,
-    prefix: &str,
+    prefix: Option<&str>,
     depth: usize,
     overlaid: &std::collections::HashSet<String>,
+    overlaid_dirs: &std::collections::HashSet<&str>,
+    links: &mut Vec<(PathBuf, PathBuf)>,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
     if depth >= crate::MAX_PROJECT_FILE_DEPTH {
@@ -282,6 +384,15 @@ fn stage_project_tree(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    let fold_case = cfg!(any(windows, target_os = "macos"));
+    let dir_has_overlay = prefix.is_some_and(|p| {
+        let prefix_key = if fold_case {
+            p.to_lowercase()
+        } else {
+            p.to_owned()
+        };
+        overlaid_dirs.contains(prefix_key.as_str())
+    });
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
@@ -299,7 +410,10 @@ fn stage_project_tree(
             continue;
         }
         let src_path = entry.path();
-        let meta = match fs::symlink_metadata(&src_path) {
+        // `entry.metadata()` reuses WIN32_FIND_DATA from FindNextFileW on
+        // Windows (no extra open/stat syscall per file) while preserving
+        // full reparse-point attributes for `is_link`.
+        let meta = match entry.metadata() {
             Ok(meta) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
@@ -310,39 +424,37 @@ fn stage_project_tree(
         let dst_path = stage_root.join(&name);
         if meta.is_dir() {
             let next_prefix = match (prefix, name_str) {
-                ("", Some(s)) => s.to_owned(),
-                (_, Some(s)) => format!("{prefix}/{s}"),
-                (_, None) => String::new(),
+                (Some(""), Some(s)) => Some(s.to_owned()),
+                (Some(p), Some(s)) => Some(format!("{p}/{s}")),
+                _ => None,
             };
             fs::create_dir(&dst_path)?;
             stage_project_tree(
                 &src_path,
                 &dst_path,
-                &next_prefix,
+                next_prefix.as_deref(),
                 depth + 1,
                 overlaid,
+                overlaid_dirs,
+                links,
                 cancel,
             )?;
         } else if meta.is_file() {
-            let is_overlaid = name_str.is_some_and(|s| {
-                let rel = if prefix.is_empty() {
-                    s.to_owned()
-                } else {
-                    format!("{prefix}/{s}")
+            let is_overlaid = dir_has_overlay
+                && match (prefix, name_str) {
+                    (Some(p), Some(s)) => {
+                        let rel = if p.is_empty() {
+                            s.to_owned()
+                        } else {
+                            format!("{p}/{s}")
+                        };
+                        let key = if fold_case { rel.to_lowercase() } else { rel };
+                        overlaid.contains(&key)
+                    }
+                    _ => false,
                 };
-                let key = if cfg!(windows) {
-                    rel.to_lowercase()
-                } else {
-                    rel
-                };
-                overlaid.contains(&key)
-            });
             if !is_overlaid {
-                match fs::hard_link(&src_path, &dst_path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
-                }
+                links.push((src_path, dst_path));
             }
         }
     }
@@ -544,13 +656,33 @@ fn snapshot_with_digest(path: &Path, cancel: &AtomicBool) -> io::Result<(Retaine
     if path.canonicalize()? != path {
         return Err(invalid("Invalid compiled PDF path"));
     }
-    snapshot_pdf(build_file(path)?, IN_MEMORY_PDF_LIMIT, cancel)
+    snapshot_pdf_mode(build_file(path)?, IN_MEMORY_PDF_LIMIT, cancel, true)
 }
 
+fn snapshot_without_digest(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<(RetainedPdf, [u8; 32])> {
+    if path.canonicalize()? != path {
+        return Err(invalid("Invalid compiled PDF path"));
+    }
+    snapshot_pdf_mode(build_file(path)?, IN_MEMORY_PDF_LIMIT, cancel, false)
+}
+
+#[cfg(any(test, feature = "ui-tests"))]
 fn snapshot_pdf(
+    file: File,
+    memory_limit: u64,
+    cancel: &AtomicBool,
+) -> io::Result<(RetainedPdf, [u8; 32])> {
+    snapshot_pdf_mode(file, memory_limit, cancel, true)
+}
+
+fn snapshot_pdf_mode(
     mut file: File,
     memory_limit: u64,
     cancel: &AtomicBool,
+    compute_digest: bool,
 ) -> io::Result<(RetainedPdf, [u8; 32])> {
     check_preview_cancel(cancel)?;
     let length = file.metadata()?.len();
@@ -576,12 +708,20 @@ fn snapshot_pdf(
                 return Err(invalid("The compiled PDF was truncated"));
             }
         }
-        let mut hash = blake3::Hasher::new();
-        for block in bytes.chunks(16 * 1024 * 1024) {
+        let digest = if compute_digest {
+            let mut hash = blake3::Hasher::new();
+            for block in bytes.chunks(16 * 1024 * 1024) {
+                check_preview_cancel(cancel)?;
+                workers::update_hash(&mut hash, block);
+            }
+            finish_output_hash(&file, length, hash, cancel)?
+        } else {
             check_preview_cancel(cancel)?;
-            workers::update_hash(&mut hash, block);
-        }
-        let digest = finish_output_hash(&file, length, hash, cancel)?;
+            if file.metadata()?.len() != length {
+                return Err(invalid("The build output changed during verification"));
+            }
+            [0; 32]
+        };
         return Ok((RetainedPdf::Bytes(Arc::new(bytes)), digest));
     }
 
@@ -890,7 +1030,7 @@ fn build(
 }
 
 /// The editor build writes the PDF and compressed SyncTeX in one pass.
-const BLOODTEX_VERSION: &str = "0.0.9";
+const BLOODTEX_VERSION: &str = "0.0.10";
 
 enum StreamedPdf {
     Memory(Vec<u8>),
@@ -927,8 +1067,8 @@ fn read_bloodtex_pdf(
 }
 
 const BLOODTEX_SHA256: [u8; 32] = [
-    53, 128, 181, 142, 227, 171, 150, 65, 104, 52, 55, 207, 71, 86, 34, 6, 6, 149, 155, 122, 66,
-    31, 227, 121, 93, 173, 2, 220, 220, 76, 109, 163,
+    116, 111, 161, 219, 9, 175, 105, 77, 56, 244, 81, 36, 228, 9, 5, 182, 121, 210, 98, 64, 142,
+    24, 121, 85, 54, 77, 64, 121, 140, 81, 205, 76,
 ];
 
 #[cfg(windows)]
