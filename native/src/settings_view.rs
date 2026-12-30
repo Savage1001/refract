@@ -1,7 +1,11 @@
 #[path = "settings_title_model.rs"]
 pub(crate) mod title_model;
 
+mod bloodtex;
 mod dialog;
+
+use self::bloodtex::BloodTexPanel;
+use refract_native::updates::bloodtex::PreparedBloodTex;
 
 use super::{Library, Navigation, Palette, monospace_font};
 use crate::account_settings_view::{AccountControls, AccountProfile, AccountSection};
@@ -246,6 +250,9 @@ pub(super) struct SettingsView {
     error: Option<String>,
     downloading: Option<u8>,
     updater: Option<DesktopUpdater>,
+    bloodtex: BloodTexPanel,
+    prepared_bloodtex: Option<PreparedBloodTex>,
+    bloodtex_work: Option<UpdateWork>,
     prepared: Option<PreparedUpdate>,
     pub(super) update_toast: Option<String>,
     work: Option<UpdateWork>,
@@ -287,6 +294,7 @@ pub(super) struct SettingsView {
 /// Transient render projection of [`SettingsView`], built fresh from live
 /// state for each dialog render. It is never stored or synced.
 struct SettingsDialog {
+    bloodtex: BloodTexPanel,
     active_tab: SettingsTab,
     keybinds_query: Entity<InputState>,
     general_focus: FocusHandle,
@@ -432,6 +440,7 @@ enum ScrollEdge {
     StorageConfirmation,
     Track,
     Updates,
+    BloodTex,
     KeybindsEmptyClear,
 }
 
@@ -516,6 +525,8 @@ impl SettingsScroll {
             .any(|focus| focus.is_focused(window))
         {
             Some(ScrollEdge::Updates)
+        } else if settings.bloodtex.is_focused(window) {
+            Some(ScrollEdge::BloodTex)
         } else {
             None
         };
@@ -704,6 +715,7 @@ impl SettingsView {
                 }
             });
         let updater = DesktopUpdater::installed(profile.dir());
+        let bloodtex = BloodTexPanel::new(profile.dir(), cx);
         let account = AccountControls::new(profile.dir(), account_profile, window, cx);
         let message = if updater.is_some() {
             "Checked automatically every 10 min"
@@ -763,6 +775,9 @@ impl SettingsView {
             error: None,
             downloading: None,
             updater,
+            bloodtex,
+            prepared_bloodtex: None,
+            bloodtex_work: None,
             prepared: None,
             update_toast: None,
             work: None,
@@ -846,6 +861,7 @@ impl SettingsView {
             check_focus: self.check_focus.clone(),
             restart_focus: self.restart_focus.clone(),
             install_version: self.install_version.clone(),
+            bloodtex: self.bloodtex.clone(),
             status: self.message.clone(),
             error: self.error.clone(),
             downloading: self.downloading,
@@ -2656,6 +2672,7 @@ pub(super) enum SettingsFixture {
     StorageProgress,
     StorageCompleted,
     StorageError,
+    BloodTex(&'static str),
 }
 
 #[cfg(all(
@@ -2733,6 +2750,28 @@ impl Library {
                         cleanup_warning: None,
                     });
                 }
+                SettingsFixture::BloodTex(state) => {
+                    use self::bloodtex::BloodTexStatus;
+                    dialog.bloodtex.version = refract_native::updates::bloodtex::BUNDLED_VERSION.into();
+                    dialog.bloodtex.status = match state {
+                        "idle" => BloodTexStatus::Idle,
+                        "checking" => BloodTexStatus::Checking,
+                        "downloading" => BloodTexStatus::Downloading(56),
+                        "ready" => BloodTexStatus::Ready("0.0.11".into()),
+                        "installing" => BloodTexStatus::Installing,
+                        "current" => BloodTexStatus::Current,
+                        "installed" => {
+                            dialog.bloodtex.version = "0.0.11".into();
+                            BloodTexStatus::Installed
+                        }
+                        "error" => BloodTexStatus::Error("Couldn't check for a BloodTex update. GitHub timed out.".into()),
+                        "unsupported" => {
+                            dialog.bloodtex.version.clear();
+                            BloodTexStatus::Unsupported
+                        }
+                        _ => unreachable!("unknown BloodTex fixture"),
+                    };
+                }
                 SettingsFixture::StorageError => {
                     dialog.storage_stats = Some(fixture_stats);
                     dialog.storage_error = Some(
@@ -2759,7 +2798,8 @@ impl Library {
                 | SettingsFixture::StorageConfirmation
                 | SettingsFixture::StorageProgress
                 | SettingsFixture::StorageCompleted
-                | SettingsFixture::StorageError => {
+                | SettingsFixture::StorageError
+                | SettingsFixture::BloodTex(_) => {
                     "Up to date · Checked automatically every 10 min"
                 }
             }
@@ -2773,6 +2813,19 @@ impl Library {
     #[allow(dead_code)] // Used by the macOS capture harness.
     pub(super) fn focus_settings_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.settings.check_focus, cx);
+    }
+
+    #[cfg(all(not(test), any(windows, target_os = "macos")))]
+    pub(super) fn focus_settings_bloodtex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.bloodtex.focus(window, cx);
+    }
+
+    #[cfg(all(not(test), any(windows, target_os = "macos")))]
+    pub(super) fn scroll_settings_to_bloodtex(&mut self, cx: &mut Context<Self>) {
+        if let Some(scroll) = &self.settings.scroll_handle {
+            scroll.set_offset(point(px(0.), -scroll.max_offset().y));
+            cx.notify();
+        }
     }
 
     /// Focus the storage move button so captures scroll STORAGE into view.

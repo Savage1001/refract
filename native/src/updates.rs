@@ -10,6 +10,8 @@ mod desktop;
 #[cfg(feature = "windows-updater")]
 pub use desktop::{DesktopUpdater, PreparedUpdate};
 
+pub mod bloodtex;
+
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MAX_INSTALLER_BYTES: u64 = 1024 * 1024 * 1024;
 const SETTINGS: &str = "update-settings.json";

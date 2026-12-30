@@ -41,6 +41,7 @@ impl LatexEngine {
 #[derive(Clone)]
 pub struct TexToolchain {
     bin: PathBuf,
+    managed_bloodtex: Option<std::sync::Arc<crate::updates::bloodtex::VerifiedBloodTex>>,
     #[cfg(target_os = "linux")]
     system_biber: Option<PathBuf>,
     /// Linux discovery via `PATH` found a system bin (`/usr/bin` or
@@ -135,6 +136,14 @@ impl TexToolchain {
             if !cfg!(all(windows, target_arch = "x86_64")) {
                 return Err(io::Error::other("BloodTex requires Windows x64"));
             }
+            if let Some((_, executable)) = crate::profile_path::Profile::discover()
+                .and_then(|profile| crate::updates::bloodtex::managed(profile.dir()))
+            {
+                let bin = executable.path.parent().ok_or_else(missing_toolchain)?;
+                let mut toolchain = Self::from_bin(bin.to_owned())?;
+                toolchain.managed_bloodtex = Some(executable);
+                return Ok(toolchain);
+            }
             let app = env::current_exe()?;
             let bin = app.parent().ok_or_else(missing_toolchain)?;
             #[cfg(debug_assertions)]
@@ -146,6 +155,15 @@ impl TexToolchain {
             Self::from_bin(bin.to_owned())
         } else {
             Self::discover()
+        }
+    }
+
+    pub(super) fn bloodtex(
+        &self,
+    ) -> io::Result<std::sync::Arc<crate::updates::bloodtex::VerifiedBloodTex>> {
+        match &self.managed_bloodtex {
+            Some(executable) => Ok(executable.clone()),
+            None => crate::updates::bloodtex::bundled(&self.bin),
         }
     }
 
@@ -175,6 +193,7 @@ impl TexToolchain {
         #[cfg(target_os = "linux")]
         let system_toolchain = bin == Path::new("/usr/bin") || bin == Path::new("/usr/sbin");
         Ok(Self {
+            managed_bloodtex: None,
             #[cfg(target_os = "linux")]
             system_biber: system_toolchain
                 .then(|| PathBuf::from("/usr/bin/vendor_perl/biber"))
@@ -219,6 +238,7 @@ impl TexToolchain {
             return Err(missing_toolchain());
         }
         Ok(Self {
+            managed_bloodtex: None,
             bin,
             #[cfg(target_os = "linux")]
             system_biber: None,
