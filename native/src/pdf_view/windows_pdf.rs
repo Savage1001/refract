@@ -122,6 +122,9 @@ enum PdfJob {
         /// cancel them (they render scoped instead; see
         /// `with_cached_document`).
         abort_if_superseded: bool,
+        /// Per-request scroll/eviction cancellation flag checked before
+        /// invoking WinRT so scrolled-past pages are skipped immediately.
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
         request: PageRequest,
         reply: mpsc::Sender<io::Result<RasterizedPage>>,
     },
@@ -206,7 +209,16 @@ pub(super) fn raster_retained_pdf_at_generation(
     request: PageRequest,
     generation: u64,
 ) -> io::Result<RasterizedPage> {
-    dispatch_render(document, request, true, generation)
+    dispatch_render(document, request, true, generation, None)
+}
+
+pub(super) fn raster_retained_pdf_cancellable(
+    document: &RetainedPdf,
+    request: PageRequest,
+    generation: u64,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<RasterizedPage> {
+    dispatch_render(document, request, true, generation, Some(cancel))
 }
 
 /// Like `raster_retained_pdf`, but a cache forget does not abort the
@@ -217,7 +229,7 @@ pub(super) fn raster_retained_pdf_uncancellable(
     document: &RetainedPdf,
     request: PageRequest,
 ) -> io::Result<RasterizedPage> {
-    dispatch_render(document, request, false, cache_generation())
+    dispatch_render(document, request, false, cache_generation(), None)
 }
 
 fn dispatch_render(
@@ -225,12 +237,21 @@ fn dispatch_render(
     request: PageRequest,
     abort_if_superseded: bool,
     generation: u64,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> io::Result<RasterizedPage> {
+    if abort_if_superseded
+        && cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "superseded"));
+    }
     let (reply, result) = mpsc::channel();
     dispatch(PdfJob::Render {
         key: RetainedKey::from_retained(document),
         generation,
         abort_if_superseded,
+        cancel,
         request,
         reply,
     })?;
@@ -294,8 +315,8 @@ pub(super) fn read_cached_links(
 /// that drop runs, so callers may release their own reference
 /// immediately. A no-op send when no worker has started yet:
 /// forgetting must not start one just to clear an empty cache.
-/// Callers on project close/hide/replace use this before releasing
-/// the retained PDF itself.
+/// Callers on project close/tab-suspend/replace use this before releasing
+/// the retained PDF or moving focus to another tab.
 pub(super) fn forget_cached_documents() {
     let generation = CACHE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(worker) = PDF_WORKER.get() {
@@ -604,13 +625,19 @@ fn pdf_worker_loop(
                 key,
                 generation,
                 abort_if_superseded,
+                cancel,
                 request,
                 reply,
             } => {
-                if abort_if_superseded && generation < cache_generation.load(Ordering::Acquire) {
+                if abort_if_superseded
+                    && (generation < cache_generation.load(Ordering::Acquire)
+                        || cancel
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Relaxed)))
+                {
                     // Superseded while queued (a forget bumped the
-                    // generation after this job was dispatched): answer
-                    // without invoking WinRT or touching the cache.
+                    // generation or the user scrolled past this page):
+                    // answer without invoking WinRT or touching the cache.
                     let _ = reply.send(Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "superseded",
@@ -1298,6 +1325,7 @@ mod tests {
             key: RetainedKey::from_retained(&retained),
             generation,
             abort_if_superseded: true,
+            cancel: None,
             request: PageRequest::project_file(1),
             reply: stale_reply,
         })
@@ -1307,6 +1335,7 @@ mod tests {
             key: RetainedKey::from_retained(&retained),
             generation,
             abort_if_superseded: false,
+            cancel: None,
             request: PageRequest::project_file(1),
             reply: shared_reply,
         })
@@ -1411,6 +1440,7 @@ mod tests {
                     key: key(),
                     generation: 8,
                     abort_if_superseded: true,
+                    cancel: None,
                     request: PageRequest::project_file(0),
                     reply,
                 })
