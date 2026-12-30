@@ -185,7 +185,7 @@ pub(super) struct PdfViewport {
     /// High-churn updates (scroll, page renders, text extraction) stay on
     /// this entity so they never re-render the whole Library.
     owner: Option<WeakEntity<Library>>,
-    document_task: Option<Task<()>>,
+    document_task: Option<PdfPageTask>,
     #[cfg(windows)]
     links_task: Option<Task<()>>,
     /// Bumped by every `load_links` call; a links load owns its task slot
@@ -239,7 +239,7 @@ enum PdfUpdate {
     TextPage(u32, TextPage),
 }
 
-/// An in-flight page render, tagged with the generations it was queued
+/// An in-flight document load or page render, tagged with the generations it was queued
 /// for so a stale completion (after a zoom or document change) can be
 /// told apart from its replacement.
 pub(super) struct PdfPageTask {
@@ -677,24 +677,45 @@ impl PdfViewport {
         } else {
             None
         };
-        let page_cancel =
-            matches!(slot, PdfTaskSlot::Page(_)).then(|| Arc::new(AtomicBool::new(false)));
+        let page_cancel = matches!(slot, PdfTaskSlot::Page(_) | PdfTaskSlot::Document)
+            .then(|| Arc::new(AtomicBool::new(false)));
         let run_cancel = page_cancel.clone();
         let background = cx.background_executor().spawn(async move {
             match work {
                 PdfWork::ReadDocument(document, first) => {
+                    let cancel = run_cancel.expect("document loads have a cancellation flag");
+                    let interrupted = || {
+                        PdfUpdate::Document(
+                            document.clone(),
+                            Err(io::ErrorKind::Interrupted.into()),
+                            Vec::new(),
+                            Default::default(),
+                        )
+                    };
+                    if cancel.load(Ordering::Relaxed) {
+                        return interrupted();
+                    }
                     let reusable = previous
                         .map(|(old, candidates)| reuse::unchanged(&old, &document, &candidates))
                         .unwrap_or_default();
                     if let (Some(request), Some(sender)) = (first, send.as_ref())
                         && !reusable.contains(&request.index)
-                        && let Ok(frame) =
-                            raster_retained_pdf_at_generation(&document, request, cache_generation)
+                        && let Ok(frame) = raster_retained_pdf_cancellable(
+                            &document,
+                            request,
+                            cache_generation,
+                            cancel.clone(),
+                        )
                         && frame.current == request.index
                     {
                         let _ = sender.try_send(frame);
                     }
                     drop(send);
+                    // A newer edit may have arrived during the first raster.
+                    // Avoid queuing stale metadata ahead of its replacement.
+                    if cancel.load(Ordering::Relaxed) {
+                        return interrupted();
+                    }
                     #[cfg(windows)]
                     let (sizes, links) = (
                         read_page_sizes_at_generation(&document, cache_generation),
@@ -757,7 +778,20 @@ impl PdfViewport {
                 // Free this job's slot, unless a newer job for the same
                 // page has already taken it.
                 match &update {
-                    PdfUpdate::Document(..) => preview.document_task = None,
+                    PdfUpdate::Document(..) => {
+                        if preview
+                            .document_task
+                            .as_ref()
+                            .is_some_and(|task| task.document_generation == document_generation)
+                        {
+                            preview.document_task = None;
+                        }
+                        if preview.owner_project_sequence(cx) != sequence
+                            && preview.document_generation == document_generation
+                        {
+                            preview.loading_document = false;
+                        }
+                    }
                     PdfUpdate::Page(request, _) => {
                         let current = preview.page_tasks.get(&request.index);
                         if current.is_some_and(|task| {
@@ -860,7 +894,14 @@ impl PdfViewport {
             });
         });
         match slot {
-            PdfTaskSlot::Document => self.document_task = Some(task),
+            PdfTaskSlot::Document => {
+                self.document_task = Some(PdfPageTask {
+                    generation,
+                    document_generation,
+                    cancel: page_cancel.expect("document loads have a cancellation flag"),
+                    _task: task,
+                })
+            }
             PdfTaskSlot::Page(index) => {
                 self.page_tasks.insert(
                     index,
@@ -3429,6 +3470,27 @@ mod tests {
             }
             WARM_INACTIVE_PREVIEWS.with(|cache| {
                 assert!(!cache.borrow().contains_key(&window_id));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn replacing_document_cancels_queued_first_raster(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, app| {
+            let view = app.new(|_| PdfViewport::default());
+            view.update(app, |view, cx| {
+                let document = Arc::new(RetainedPdf::Bytes(Arc::new(Vec::new())));
+                view.spawn_work(
+                    window,
+                    cx,
+                    PdfWork::ReadDocument(document, Some(PageRequest::project_file(0))),
+                    0,
+                );
+                let cancel = view.document_task.as_ref().unwrap().cancel.clone();
+                assert!(!cancel.load(Ordering::Relaxed));
+                view.document_task = None;
+                assert!(cancel.load(Ordering::Relaxed));
             });
         });
     }
