@@ -1,9 +1,9 @@
 use super::{Library, Palette, desktop_scrollbar};
 use gpui::{
-    App, Bounds, BoxShadow, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    Pixels, Point, Render, RenderImage, ScrollHandle, Size, Subscription, Task,
-    TestSupportExt as _, WeakEntity, Window, canvas, div, img, point, prelude::*, px, rgb, rgba,
-    size,
+    App, Bounds, BoxShadow, Context, EntityId, FocusHandle, KeyDownEvent, MouseButton,
+    MouseDownEvent, Pixels, Point, Render, RenderImage, ScrollHandle, Size, Subscription, Task,
+    TestSupportExt as _, WeakEntity, Window, WindowId, canvas, div, img, point, prelude::*, px,
+    rgb, rgba, size,
 };
 use gpui_component::tooltip::Tooltip;
 use refract_native::{
@@ -34,6 +34,46 @@ use selection::{PendingDrag, TextSelection};
 
 pub(super) const PDF_PANE_WIDTH: f32 = 352.;
 const NEARBY_PAGES: usize = 3;
+/// Maximum number of inactive/hidden PDF viewports that keep their currently
+/// visible page bitmaps warm for instant tab and pane switching. Offscreen
+/// prefetch pages are always released immediately on deactivate.
+const MAX_WARM_INACTIVE_PREVIEWS: usize = 4;
+
+thread_local! {
+    static WARM_INACTIVE_PREVIEWS: RefCell<HashMap<WindowId, Vec<WeakEntity<PdfViewport>>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn remember_warm_preview(
+    window_id: WindowId,
+    preview: WeakEntity<PdfViewport>,
+) -> Vec<WeakEntity<PdfViewport>> {
+    WARM_INACTIVE_PREVIEWS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let entries = cache.entry(window_id).or_default();
+        let id = preview.entity_id();
+        entries.retain(|entry| entry.entity_id() != id && entry.upgrade().is_some());
+        entries.push(preview);
+        let overflow = entries.len().saturating_sub(MAX_WARM_INACTIVE_PREVIEWS);
+        if overflow > 0 {
+            entries.drain(..overflow).collect()
+        } else {
+            Vec::new()
+        }
+    })
+}
+
+fn forget_warm_preview(window_id: WindowId, entity_id: EntityId) {
+    WARM_INACTIVE_PREVIEWS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entries) = cache.get_mut(&window_id) {
+            entries.retain(|entry| entry.entity_id() != entity_id && entry.upgrade().is_some());
+            if entries.is_empty() {
+                cache.remove(&window_id);
+            }
+        }
+    });
+}
 /// Background page renders in flight at once, scaled to the machine
 /// (2..=4) to match the portable worker pool's count. Visible pages are
 /// queued first; `NEARBY_PAGES` prefetch pages only take leftover slots.
@@ -341,26 +381,45 @@ impl Library {
         }
     }
 
-    /// Hide (release) the compiled PDF preview when it is not displayed.
-    /// Called from pane-visibility events instead of mutating during render.
+    /// Keep visible page bitmaps warm (bounded by `MAX_WARM_INACTIVE_PREVIEWS`
+    /// per window) when switching tabs or hiding the preview pane so returning
+    /// is instant without showing "Rendering PDF". Offscreen pages are still
+    /// released immediately.
     pub(super) fn sync_pdf_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.pdf_is_visible(window)
             && let Some(selection) = &self.selection
         {
             let inactive_tab = !self.is_active_tab();
-            selection.build.preview.update(cx, |preview, cx| {
+            let preview_entity = selection.build.preview.clone();
+            let has_frames = preview_entity.update(cx, |preview, cx| {
                 if inactive_tab {
-                    preview.suspend(window);
+                    preview.suspend_keeping_visible(window);
                 } else {
-                    preview.hide(window);
+                    preview.hide_keeping_visible(window);
                 }
                 cx.notify();
+                !preview.frames.is_empty()
             });
+            let window_id = window.window_handle().window_id();
+            let evicted = if has_frames {
+                remember_warm_preview(window_id, preview_entity.downgrade())
+            } else {
+                forget_warm_preview(window_id, preview_entity.entity_id());
+                Vec::new()
+            };
+            for old in evicted {
+                let _ = old.update(cx, |preview, cx| {
+                    preview.release(window);
+                    cx.notify();
+                });
+            }
         }
     }
 
     pub(super) fn request_pdf_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(selection) = &self.selection {
+            let window_id = window.window_handle().window_id();
+            forget_warm_preview(window_id, selection.build.preview.entity_id());
             let visible = self.pdf_is_visible(window);
             let sidebar_moving = selection.sidebar_slide.get().is_some();
             let sequence = self.project_open_sequence;
@@ -818,12 +877,26 @@ impl PdfViewport {
 }
 
 impl PdfViewport {
+    #[cfg(all(test, feature = "ui-tests"))]
     pub(super) fn hide(&mut self, window: &mut Window) {
         self.finish_fit_zoom(window);
         // Release the backend's cached parse with the bitmaps; showing the
         // preview again reopens the document.
         forget_cached_documents();
         self.release(window);
+        self.clear_hidden_state();
+    }
+
+    fn hide_keeping_visible(&mut self, window: &mut Window) {
+        self.finish_fit_zoom(window);
+        self.release_offscreen(window);
+        self.clear_hidden_state();
+        self.page_tasks.clear();
+        self.text_tasks.clear();
+        self.failed_pages.clear();
+    }
+
+    fn clear_hidden_state(&mut self) {
         self.measurement.set(None);
         self.page_edit = None;
         self.page_number_motion.set(None);
@@ -836,9 +909,20 @@ impl PdfViewport {
     }
 
     /// Release offscreen bitmaps without clearing a completed selection.
+    #[cfg(all(test, feature = "ui-tests"))]
     fn suspend(&mut self, window: &mut Window) {
         self.finish_fit_zoom(window);
         self.release(window);
+        self.clear_suspended_state();
+    }
+
+    fn suspend_keeping_visible(&mut self, window: &mut Window) {
+        self.finish_fit_zoom(window);
+        self.release_offscreen(window);
+        self.clear_suspended_state();
+    }
+
+    fn clear_suspended_state(&mut self) {
         self.measurement.set(None);
         self.page_edit = None;
         self.page_number_motion.set(None);
@@ -850,6 +934,18 @@ impl PdfViewport {
         self.page_tasks.clear();
         self.text_tasks.clear();
         self.failed_pages.clear();
+    }
+
+    fn release_offscreen(&mut self, window: &mut Window) {
+        self.drop_early_page(window);
+        let visible = self.visible.clone();
+        self.frames.retain(|&index, page| {
+            let keep = visible.contains(&(index as usize));
+            if !keep {
+                let _ = window.drop_image(page.raster.image.clone());
+            }
+            keep
+        });
     }
 
     fn drop_early_page(&mut self, window: &mut Window) {
@@ -3149,6 +3245,70 @@ mod tests {
             view.suspend(window);
             assert!(view.failed_pages.is_empty());
             assert_eq!(view.next_page_to_render(), Some(0));
+        });
+    }
+
+    #[gpui::test]
+    fn keeping_visible_pages_warm_drops_offscreen_and_caps_inactive_tabs(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = pdf_worker_test_lock();
+        let cx = cx.add_empty_window();
+        let make_frame = |index: u32| RasterizedPage {
+            current: index,
+            count: 3,
+            width: 320.,
+            height: 480.,
+            image: asset_image::frame_image(image::RgbaImage::new(4, 4)),
+        };
+        let page_size = PageSize {
+            width: 320.,
+            height: 480.,
+        };
+        cx.update(|window, app| {
+            let window_id = window.window_handle().window_id();
+            let views: Vec<_> = (0..=MAX_WARM_INACTIVE_PREVIEWS)
+                .map(|_| {
+                    app.new(|_| {
+                        let mut view = PdfViewport {
+                            viewport: size(px(320. + 2. * INSET), px(100.)),
+                            ..PdfViewport::default()
+                        };
+                        view.set_document(Ok(vec![page_size; 3]), window);
+                        view.accept_page(view.request(0, 1.), Ok(make_frame(0)), window);
+                        view.accept_page(view.request(2, 1.), Ok(make_frame(2)), window);
+                        view
+                    })
+                })
+                .collect();
+
+            // `suspend_keeping_visible` keeps visible page 0 and drops offscreen page 2.
+            views[0].update(app, |view, _| {
+                assert!(view.visible.contains(&0));
+                assert!(!view.visible.contains(&2));
+                view.suspend_keeping_visible(window);
+                assert!(view.frames.contains_key(&0));
+                assert!(!view.frames.contains_key(&2));
+            });
+
+            // `hide_keeping_visible` also keeps visible page 0 for instant pane toggling.
+            views[1].update(app, |view, _| {
+                view.hide_keeping_visible(window);
+                assert!(view.frames.contains_key(&0));
+                assert!(!view.frames.contains_key(&2));
+            });
+
+            // Evict the oldest inactive viewport once past `MAX_WARM_INACTIVE_PREVIEWS`.
+            for view in &views {
+                for evicted in remember_warm_preview(window_id, view.downgrade()) {
+                    let _ = evicted.update(app, |preview, _| preview.release(window));
+                }
+            }
+            assert!(views[0].read(app).frames.is_empty());
+            assert!(views[1].read(app).frames.contains_key(&0));
+            forget_warm_preview(window_id, views[1].entity_id());
+            for view in &views {
+                forget_warm_preview(window_id, view.entity_id());
+            }
         });
     }
 }
