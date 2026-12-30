@@ -8,7 +8,7 @@ use gpui_component::{
     scroll::ScrollbarAxis,
     select::{Select, SelectEvent, SelectItem, SelectState},
 };
-use refract_native::{ProjectSetting, tex::LatexEngine, update_project_setting};
+use refract_native::{Project, ProjectSetting, tex::LatexEngine, update_project_setting};
 use std::collections::VecDeque;
 
 #[derive(Clone)]
@@ -82,6 +82,48 @@ impl ProjectSettingsState {
 }
 
 impl Library {
+    pub(super) fn apply_assistant_engine_change(
+        &mut self,
+        project: Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selection) = self
+            .selection
+            .as_mut()
+            .filter(|s| s.project.id == project.id)
+        else {
+            return;
+        };
+        selection.project = project.clone();
+        selection.build.invalidate(cx);
+        if !selection.project_settings.engine_pending()
+            && let Some(info) = &selection.project_info
+            && let Ok(engine) = project.latex_engine()
+        {
+            info.engine.update(cx, |state, cx| {
+                state.set_selected_value(&engine, window, cx);
+            });
+        }
+        self.publish_project_settings(project, window, cx);
+        cx.notify();
+    }
+
+    fn publish_project_settings(
+        &mut self,
+        project: Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tab.as_ref().filter(|tab| !tab.is_home()) {
+            tab.defer(window, cx, move |tabs, _, cx| {
+                tabs.update_project(project, cx);
+            });
+        } else if let Some(Ok(projects)) = &mut self.projects {
+            self.catalog.replace_project(projects, project);
+        }
+    }
+
     pub(super) fn load_project_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(selection) = &mut self.selection else {
             return;
@@ -198,20 +240,8 @@ impl Library {
                     match updated {
                         Ok(project) => {
                             selection.project_settings.error = None;
-                            // Mirror project rename: a tabbed Library does
-                            // not own the Home catalog, so publish through
-                            // ProjectTabs (which also updates Home's
-                            // open-project record); standalone windows
-                            // replace their own catalog entry.
-                            if let Some(tab) = library.tab.as_ref().filter(|tab| !tab.is_home()) {
-                                let updated = project.clone();
-                                tab.defer(window, cx, move |tabs, _, cx| {
-                                    tabs.update_project(updated, cx);
-                                });
-                            } else if let Some(Ok(projects)) = &mut library.projects {
-                                library.catalog.replace_project(projects, project.clone());
-                            }
-                            selection.project = project;
+                            selection.project = project.clone();
+                            library.publish_project_settings(project, window, cx);
                         }
                         Err(error) => {
                             let revert_engine = matches!(setting, ProjectSetting::Engine(_))
@@ -401,10 +431,16 @@ mod tests {
     use gpui::{Modifiers, TestAppContext};
     use gpui_component::Root;
     use refract_native::{
-        Project, create_project,
+        assistant_tools::AssistantTools,
+        conversation::ConversationId,
+        create_project,
         tex::{BuildResult, build_settings},
     };
-    use std::{fs, io, path::Path, sync::atomic::AtomicBool};
+    use std::{
+        fs, io,
+        path::Path,
+        sync::{Arc, atomic::AtomicBool},
+    };
 
     fn fixture_compile(
         path: &Path,
@@ -431,6 +467,49 @@ mod tests {
             pdf: Some(pdf),
             cancelled: false,
         })
+    }
+
+    #[gpui::test]
+    fn project_info_tracks_agent_engine_changes_while_open(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx);
+                view.load_project_info(window, cx);
+            });
+        });
+        let (send, changes) = std::sync::mpsc::channel();
+        let mut tools = AssistantTools::new(
+            projects,
+            project,
+            ConversationId::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .with_engine_change_handler(move |project| send.send(project).unwrap());
+
+        for engine in [LatexEngine::XeLatex, LatexEngine::PdfLatex] {
+            tools
+                .call(
+                    "project_set_engine",
+                    serde_json::json!({"engine": engine.name()}),
+                )
+                .unwrap();
+            let project = changes.try_recv().unwrap();
+            cx.update(|window, app| {
+                library.update(app, |view, cx| {
+                    view.apply_assistant_engine_change(project, window, cx);
+                    let selection = view.selection.as_ref().unwrap();
+                    let selector = selection.project_info.as_ref().unwrap().engine.read(cx);
+                    assert_eq!(selector.selected_value(), Some(&engine));
+                    assert_eq!(selection.project.latex_engine().unwrap(), engine);
+                    assert!(!selection.project_settings.engine_pending());
+                });
+            });
+        }
     }
 
     #[gpui::test]

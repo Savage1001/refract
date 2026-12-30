@@ -45,6 +45,7 @@ pub struct AssistantTools {
     chat: ConversationId,
     cancel: Arc<AtomicBool>,
     successful_build: Arc<AtomicBool>,
+    on_engine_changed: Option<Box<dyn Fn(Project) + Send>>,
 }
 
 impl AssistantTools {
@@ -60,7 +61,16 @@ impl AssistantTools {
             chat,
             cancel,
             successful_build: Arc::new(AtomicBool::new(false)),
+            on_engine_changed: None,
         }
+    }
+
+    pub fn with_engine_change_handler(
+        mut self,
+        handler: impl Fn(Project) + Send + 'static,
+    ) -> Self {
+        self.on_engine_changed = Some(Box::new(handler));
+        self
     }
 
     pub fn build_status(&self) -> Arc<AtomicBool> {
@@ -468,6 +478,9 @@ impl AssistantTools {
                 ProjectSetting::Engine(selected),
             )?;
             self.successful_build.store(false, Ordering::Release);
+            if let Some(handler) = &self.on_engine_changed {
+                handler(self.project.clone());
+            }
         }
         Ok(
             json!({"engine":engine,"previousEngine":previous.map(LatexEngine::name),"changed":changed}),

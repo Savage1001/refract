@@ -338,6 +338,7 @@ fn check_turn_cancellation(cancel: &AtomicBool) -> io::Result<()> {
 }
 
 enum TurnNotice {
+    EngineChanged(Box<Project>),
     Saved,
     Progress(&'static str),
     Permission(PermissionRequest),
@@ -399,12 +400,16 @@ fn run_turn(
     let account_key = runtime.account_key();
     snapshot_project(&work.projects, &work.project)?;
     check_turn_cancellation(cancel)?;
+    let engine_notices = notices.clone();
     let tools = AssistantTools::new(
         work.projects.clone(),
         work.project.clone(),
         work.id.clone(),
         cancel.clone(),
-    );
+    )
+    .with_engine_change_handler(move |project| {
+        let _ = engine_notices.try_send(TurnNotice::EngineChanged(Box::new(project)));
+    });
     let engine_instructions = tools.engine_instructions();
     let instructions = tools.instructions();
     let successful_build = tools.build_status();
@@ -1241,7 +1246,7 @@ impl Library {
             .spawn(async move { run_turn(work, &background_cancel, notify) });
         self.entry_write_task = Some(cx.spawn_in(window, async move |library, cx| {
             while let Ok(notice) = events.recv().await {
-                let _ = library.update_in(cx, |library, _window, cx| {
+                let _ = library.update_in(cx, |library, window, cx| {
                     if library.project_open_sequence != sequence {
                         return;
                     }
@@ -1249,9 +1254,11 @@ impl Library {
                         return;
                     };
                     let pane_entity = selection.conversation.clone();
-                    // Streaming notices land on the pane entity only: the
-                    // Library (and its whole window render) is not notified.
+                    // Chat streaming only needs to notify the pane.
                     match notice {
+                        TurnNotice::EngineChanged(project) => {
+                            library.apply_assistant_engine_change(*project, window, cx);
+                        }
                         TurnNotice::Saved => {
                             let saved = pane_entity.update(cx, |pane, cx| {
                                 if let Some(sent) =
