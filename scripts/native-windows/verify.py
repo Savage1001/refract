@@ -257,7 +257,7 @@ def verify_installer(directory, installer, version, full_lifecycle=True):
     execute(installer, "--updated", environment)
     assert_registry(True)
     assert installed_version.read_text().strip() == version
-    assert compiler.read_bytes() == expected_compiler
+    assert compiler.read_bytes() == expected
     for name, source in NOTICES.items():
         assert (folder / name).read_bytes() == (ROOT / source).read_bytes(), name
     assert not previous_payload.exists()
