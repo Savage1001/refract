@@ -22,6 +22,7 @@ impl SelectItem for EngineChoice {
             LatexEngine::PdfLatex => "pdfLaTeX",
             LatexEngine::XeLatex => "XeLaTeX",
             LatexEngine::LuaLatex => "LuaLaTeX",
+            LatexEngine::BloodTex => "BloodTex (Experimental)",
         }
         .into()
     }
@@ -91,6 +92,8 @@ impl Library {
                 LatexEngine::PdfLatex,
                 LatexEngine::XeLatex,
                 LatexEngine::LuaLatex,
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                LatexEngine::BloodTex,
             ]
             .into_iter()
             .map(EngineChoice)
@@ -145,6 +148,8 @@ impl Library {
             queue.error = None;
         }
         selection.build.invalidate(cx);
+        self.cancel_realtime_preview();
+        self.saved_build_revision = self.preview_revision;
         self.start_pending_project_setting(window, cx);
         cx.notify();
     }

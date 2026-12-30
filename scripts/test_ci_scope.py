@@ -15,6 +15,7 @@ class ScopeTests(unittest.TestCase):
             "native/src/project_store.rs": {"library"},
             "native/src/project_thumbnails.rs": {"visual"},
             "scripts/native-windows/installer.nsi": {"tex", "windows-lifecycle"},
+            "resources/bloodtex/bloodtex-refract.exe": {"tex", "visual", "windows-lifecycle"},
             "native/src/updates/desktop.rs": lifecycle | {"installer"},
             "native/src/preferences.rs": lifecycle | {"visual", "installer"},
             "native/src/codex_account/unix_storage.rs": {"account", "installer"},

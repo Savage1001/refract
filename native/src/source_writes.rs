@@ -63,6 +63,7 @@ impl Library {
             });
         }
         if explicit {
+            self.cancel_realtime_preview();
             self.flush_pending_saves(window, cx);
             // An explicit save can drain the queue without a write (the
             // text already matches disk); resume on the next tick so a
@@ -78,6 +79,7 @@ impl Library {
             .detach();
         } else {
             self.schedule_save_debounce(window, cx);
+            self.schedule_realtime_preview(window, cx);
         }
     }
 
@@ -137,10 +139,13 @@ impl Library {
                 continue;
             };
             if document.matches_saved(cx) {
+                let cleared_error = document.save_error.take().is_some();
                 document.dirty = false;
                 document.saved_revision = document.revision;
-                if explicit && document.save_error.is_none() {
+                if explicit && !cleared_error {
                     self.show_toast("File saved", false, window, cx);
+                } else if cleared_error {
+                    cx.notify();
                 }
                 continue;
             }

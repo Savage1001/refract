@@ -21,6 +21,7 @@ on:
       - native/Cargo.lock
       - native/build.rs
       - native/licenses/**
+      - resources/bloodtex/**
       - native/src/main.rs
       - native/src/lib.rs
       - native/src/http_client.rs

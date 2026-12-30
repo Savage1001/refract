@@ -49,6 +49,7 @@ pub(crate) fn run_process_with_timeout(
         Some(timeout),
         PROCESS_LOG_LIMIT,
         "TeX step timed out",
+        None,
     )
     .map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
@@ -85,6 +86,7 @@ pub(super) fn query_process(
         Some(timeout),
         limit,
         "SyncTeX query timed out",
+        None,
     )?;
     if cancel.load(Ordering::Relaxed) {
         return Err(io::Error::new(
@@ -121,6 +123,48 @@ fn error_excerpt(output: &str) -> &str {
     output[..end].trim_end()
 }
 
+/// Keep binary stdout separate from the bounded diagnostic tail. Both
+/// readers must run while the compiler is alive or a full pipe can stall it.
+pub(super) fn run_pdf<T: Send>(
+    command: Command,
+    cancel: &AtomicBool,
+    read_pdf: impl FnOnce(io::PipeReader) -> io::Result<T> + Send,
+) -> io::Result<(ProcessOutput, io::Result<T>)> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok((
+            ProcessOutput {
+                code: None,
+                log: String::new(),
+            },
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Compilation cancelled",
+            )),
+        ));
+    }
+    let (reader, writer) = io::pipe()?;
+    thread::scope(|scope| {
+        let pdf = scope.spawn(move || read_pdf(reader));
+        let (code, diagnostics) = capture_process(
+            command,
+            cancel,
+            Some(STEP_TIMEOUT),
+            PROCESS_LOG_LIMIT,
+            "BloodTex timed out",
+            Some(writer),
+        )?;
+        let output = ProcessOutput {
+            code,
+            log: String::from_utf8_lossy(&diagnostics.bytes).into_owned(),
+        };
+        Ok((
+            output,
+            pdf.join()
+                .map_err(|_| io::Error::other("PDF reader failed"))?,
+        ))
+    })
+}
+
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 fn capture_process(
@@ -129,12 +173,14 @@ fn capture_process(
     timeout: Option<Duration>,
     limit: usize,
     timeout_message: &'static str,
+    stdout: Option<io::PipeWriter>,
 ) -> io::Result<(Option<i32>, CapturedOutput)> {
     let (reader, writer) = io::pipe()?;
-    command
-        .stdin(Stdio::null())
-        .stdout(writer.try_clone()?)
-        .stderr(writer);
+    let stdout = match stdout {
+        Some(pipe) => pipe,
+        None => writer.try_clone()?,
+    };
+    command.stdin(Stdio::null()).stdout(stdout).stderr(writer);
     let mut process = ManagedProcess::spawn(command)?;
     let started = Instant::now();
     thread::scope(|scope| {

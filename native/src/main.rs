@@ -255,9 +255,16 @@ struct Library {
     project_external_drop: Option<ProjectDropPreview>,
     save_queue: VecDeque<SourceSave>,
     build_task: Option<RunningBuild>,
+    preview_build_task: Option<compile_view::RunningPreview>,
+    preview_dispatch: Option<Task<()>>,
+    preview_dirty: bool,
+    preview_revision: u64,
+    saved_build_revision: u64,
     sync_task: Option<RunningSync>,
     #[cfg(all(test, feature = "ui-tests"))]
     test_compiler: Option<compile_view::Compiler>,
+    #[cfg(all(test, feature = "ui-tests"))]
+    test_preview_compiler: Option<compile_view::PreviewCompiler>,
     snapshot_task: Option<Task<()>>,
     snapshot_timer: Option<Task<()>>,
     snapshot_needed: bool,
@@ -768,9 +775,16 @@ impl Library {
             project_external_drop: None,
             save_queue: VecDeque::new(),
             build_task: None,
+            preview_build_task: None,
+            preview_dispatch: None,
+            preview_dirty: false,
+            preview_revision: 0,
+            saved_build_revision: 0,
             sync_task: None,
             #[cfg(all(test, feature = "ui-tests"))]
             test_compiler: None,
+            #[cfg(all(test, feature = "ui-tests"))]
+            test_preview_compiler: None,
             snapshot_task: None,
             snapshot_timer: None,
             snapshot_needed: false,
@@ -1239,6 +1253,7 @@ impl Library {
 
     fn release_project(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Project> {
         self.discard_warm_assistant();
+        self.cancel_realtime_preview();
         self.tree_task = None;
         self.divider_drag = None;
         self.entry_menu = None;
@@ -1431,6 +1446,8 @@ impl Library {
                 "Restore project",
             ),
         };
+        self.cancel_realtime_preview();
+        self.saved_build_revision = self.preview_revision;
         let answer = prompt_view::open(window, cx, message, detail, action, Some("Cancel"));
         let executor = cx.background_executor().clone();
         let path = self.projects_dir.clone();
@@ -1952,6 +1969,9 @@ impl Library {
         }
         if matches!(navigation, Navigation::CloseProjectTab) {
             self.cancel_project_turn(window, cx);
+        }
+        if !matches!(navigation, Navigation::CloseFile(_)) {
+            self.cancel_realtime_preview();
         }
         if (self.build_task.is_some() || self.sync_task.is_some())
             && !matches!(navigation, Navigation::CloseFile(_))

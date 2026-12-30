@@ -129,7 +129,7 @@ pub fn compile_project(
         cancel,
         force,
         run_process,
-        |_, _| None,
+        |_, _, _| None,
     )
 }
 
@@ -141,6 +141,212 @@ pub fn compile_project_with_preview(
     force: bool,
 ) -> io::Result<(BuildResult, Option<io::Result<RetainedPdf>>)> {
     compile_with_preview(projects_dir, project, toolchain, cancel, force, run_process)
+}
+
+/// Compile an isolated live preview from unsaved in-memory editor buffers
+/// overlaid onto the saved project tree via hardlinks. Never writes to saved
+/// project files, `.refract-build/main.pdf`, SyncTeX, or the build cache.
+///
+/// Stages under `<projects_dir>/.refract-previews/preview-*` (outside
+/// `.refract-build` and outside `<project_dir>`) so hardlinks can never
+/// trip `validate_build_directory`'s single-link check or expose sibling
+/// `.refract-*` files via `../`.
+pub fn compile_project_draft_preview(
+    projects_dir: &Path,
+    project: &Project,
+    toolchain: &TexToolchain,
+    overlay: &[(String, Arc<str>)],
+    cancel: &AtomicBool,
+) -> io::Result<Option<RetainedPdf>> {
+    if cancel.load(Ordering::Relaxed) || overlay.is_empty() {
+        return Ok(None);
+    }
+    let dir = checked_project_directory(projects_dir, project)?;
+    let settings = read_build_settings(&dir, project)?;
+    let mut normalized = Vec::with_capacity(overlay.len());
+    let mut overlaid = std::collections::HashSet::with_capacity(overlay.len());
+    for (relative, content) in overlay {
+        let checked = crate::ProjectFilePath::new(relative)
+            .map_err(|_| invalid("Invalid preview file path"))?;
+        if checked.is_root() {
+            return Err(invalid("Invalid preview file path"));
+        }
+        let key = if cfg!(windows) {
+            checked.as_str().to_lowercase()
+        } else {
+            checked.as_str().to_owned()
+        };
+        overlaid.insert(key);
+        normalized.push((checked, content));
+    }
+    let previews_root = projects_dir.join(".refract-previews");
+    match fs::create_dir(&previews_root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let previews_meta = fs::symlink_metadata(&previews_root)?;
+    if !previews_meta.is_dir() || is_link(&previews_meta) {
+        return Err(invalid("Invalid preview staging directory"));
+    }
+    let stage = tempfile::Builder::new()
+        .prefix("preview-")
+        .tempdir_in(&previews_root)?;
+    stage_project_tree(&dir, stage.path(), "", 0, &overlaid, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        drop(stage);
+        let _ = fs::remove_dir(&previews_root);
+        return Ok(None);
+    }
+    for (checked, content) in normalized {
+        let dest = stage
+            .path()
+            .join(checked.as_str().split('/').collect::<PathBuf>());
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::remove_file(&dest) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let mut file = File::options().write(true).create_new(true).open(&dest)?;
+        file.write_all(content.as_bytes())?;
+    }
+    let output = stage.path().join(".refract-build");
+    fs::create_dir(&output)?;
+    let mut preview = None;
+    let mut capture = |path: &Path, streamed: Option<Vec<u8>>| {
+        if let Some(bytes) = streamed {
+            preview = Some(RetainedPdf::Bytes(Arc::new(bytes)));
+            return;
+        }
+        if let Ok((pdf, _)) = snapshot_with_digest(path, cancel) {
+            preview = Some(pdf);
+        }
+    };
+    let result = if settings.engine == LatexEngine::BloodTex {
+        build_bloodtex(
+            stage.path(),
+            &output,
+            toolchain.bin(),
+            &settings,
+            cancel,
+            false,
+            &mut |path, _, streamed| {
+                capture(path, streamed);
+                None
+            },
+        )?
+    } else {
+        let root = validate_input(stage.path(), &settings.root_file)?;
+        execute_build(
+            stage.path(),
+            &output,
+            &root,
+            &settings,
+            toolchain,
+            cancel,
+            Start::default(),
+            &mut run_process,
+        )?
+        .0
+    };
+    if !result.cancelled && !cancel.load(Ordering::Relaxed) && result.exit_code == Some(0) {
+        if settings.engine != LatexEngine::BloodTex
+            && let Some(path) = result.pdf.as_deref()
+        {
+            capture(path, None);
+        }
+    } else {
+        preview = None;
+    }
+    drop(stage);
+    let _ = fs::remove_dir(&previews_root);
+    Ok(preview)
+}
+
+fn stage_project_tree(
+    source_root: &Path,
+    stage_root: &Path,
+    prefix: &str,
+    depth: usize,
+    overlaid: &std::collections::HashSet<String>,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    if depth >= crate::MAX_PROJECT_FILE_DEPTH {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(source_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let name = entry.file_name();
+        let name_str = name.to_str();
+        // Skip all `.refract*` reserved files/dirs (including chat,
+        // attachments, trash, and temp atomic-save files) at every level.
+        if name_str.is_some_and(crate::ProjectFilePath::is_refract_reserved) {
+            continue;
+        }
+        let src_path = entry.path();
+        let meta = match fs::symlink_metadata(&src_path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if is_link(&meta) {
+            continue;
+        }
+        let dst_path = stage_root.join(&name);
+        if meta.is_dir() {
+            let next_prefix = match (prefix, name_str) {
+                ("", Some(s)) => s.to_owned(),
+                (_, Some(s)) => format!("{prefix}/{s}"),
+                (_, None) => String::new(),
+            };
+            fs::create_dir(&dst_path)?;
+            stage_project_tree(
+                &src_path,
+                &dst_path,
+                &next_prefix,
+                depth + 1,
+                overlaid,
+                cancel,
+            )?;
+        } else if meta.is_file() {
+            let is_overlaid = name_str.is_some_and(|s| {
+                let rel = if prefix.is_empty() {
+                    s.to_owned()
+                } else {
+                    format!("{prefix}/{s}")
+                };
+                let key = if cfg!(windows) {
+                    rel.to_lowercase()
+                } else {
+                    rel
+                };
+                overlaid.contains(&key)
+            });
+            if !is_overlaid {
+                match fs::hard_link(&src_path, &dst_path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn compile_with_preview(
@@ -159,7 +365,11 @@ fn compile_with_preview(
         cancel,
         force,
         runner,
-        |path, expected| {
+        |path, expected, streamed| {
+            if let Some(bytes) = streamed {
+                preview = Some(Ok(RetainedPdf::Bytes(Arc::new(bytes))));
+                return None;
+            }
             preview = None;
             if let Some(held) = expected.and_then(|hash| build_cache::open_preview(path, hash)) {
                 // No new snapshot, so no digest of the current output.
@@ -189,7 +399,7 @@ fn compile_with_output(
     cancel: &AtomicBool,
     force: bool,
     runner: impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
-    capture: impl FnMut(&Path, Option<[u8; 32]>) -> Option<[u8; 32]>,
+    capture: impl FnMut(&Path, Option<[u8; 32]>, Option<Vec<u8>>) -> Option<[u8; 32]>,
 ) -> io::Result<BuildResult> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
@@ -547,7 +757,7 @@ fn build(
     cancel: &AtomicBool,
     force: bool,
     mut runner: impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
-    mut capture: impl FnMut(&Path, Option<[u8; 32]>) -> Option<[u8; 32]>,
+    mut capture: impl FnMut(&Path, Option<[u8; 32]>, Option<Vec<u8>>) -> Option<[u8; 32]>,
 ) -> io::Result<BuildResult> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
@@ -564,10 +774,25 @@ fn build(
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
     }
+    if settings.engine == LatexEngine::BloodTex {
+        build_cache::forget(&output);
+        return build_bloodtex(
+            dir,
+            &output,
+            toolchain.bin(),
+            settings,
+            cancel,
+            true,
+            &mut capture,
+        );
+    }
     let key = build_cache::build_key(dir, settings, toolchain, cancel);
     if !force
         && let Some(key) = &key
-        && let Some(result) = build_cache::try_reuse(dir, &output, key, cancel, &mut capture)
+        && let Some(result) =
+            build_cache::try_reuse(dir, &output, key, cancel, &mut |path, hash| {
+                capture(path, hash, None)
+            })
     {
         return Ok(result);
     }
@@ -621,7 +846,7 @@ fn build(
         (result, references) = run(Start::default())?;
     }
     if let Some(path) = result.pdf.as_deref() {
-        let digest = capture(path, None);
+        let digest = capture(path, None, None);
         let recorded = key.and_then(|key| {
             build_cache::record(dir, &output, key, &result, cancel, digest, references)
         });
@@ -660,6 +885,245 @@ fn build(
         {
             build_cache::remember(dir, previous);
         }
+    }
+    Ok(result)
+}
+
+/// The editor build writes the PDF and compressed SyncTeX in one pass.
+const BLOODTEX_VERSION: &str = "0.0.9";
+
+enum StreamedPdf {
+    Memory(Vec<u8>),
+    Large(tempfile::NamedTempFile),
+}
+
+fn read_bloodtex_pdf(
+    mut reader: impl Read,
+    output: &Path,
+    memory_limit: u64,
+) -> io::Result<StreamedPdf> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(memory_limit + 1)
+        .read_to_end(&mut bytes)?;
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(invalid("BloodTex did not return a PDF"));
+    }
+    if bytes.len() as u64 <= memory_limit {
+        return Ok(StreamedPdf::Memory(bytes));
+    }
+    // Preserve file-backed previews for large PDFs. Drain overflow so the
+    // compiler can exit and its diagnostic reader can finish.
+    let mut file = tempfile::NamedTempFile::new_in(output)?;
+    file.write_all(&bytes)?;
+    let remaining = MAX_SNAPSHOT_PDF_BYTES.saturating_sub(bytes.len() as u64);
+    drop(bytes);
+    if io::copy(&mut reader.by_ref().take(remaining + 1), &mut file)? > remaining {
+        io::copy(&mut reader, &mut io::sink())?;
+        return Err(invalid("The compiled PDF is too large to preview"));
+    }
+    Ok(StreamedPdf::Large(file))
+}
+
+const BLOODTEX_SHA256: [u8; 32] = [
+    53, 128, 181, 142, 227, 171, 150, 65, 104, 52, 55, 207, 71, 86, 34, 6, 6, 149, 155, 122, 66,
+    31, 227, 121, 93, 173, 2, 220, 220, 76, 109, 163,
+];
+
+#[cfg(windows)]
+struct VerifiedBloodTex {
+    path: PathBuf,
+    // Keeping a read-only handle without write/delete sharing lets Windows
+    // prevent overwriting, deleting, or renaming the verified executable or
+    // its parent directory while the cached verdict is reused.
+    _file: File,
+}
+
+#[cfg(windows)]
+fn verify_bloodtex_executable(executable: &Path) -> io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::Mutex;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+
+    static CACHE: Mutex<Option<VerifiedBloodTex>> = Mutex::new(None);
+    let missing = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "Install BloodTex v{BLOODTEX_VERSION} at {} ({e})",
+                executable.display()
+            ),
+        )
+    };
+    let rejected = || {
+        io::Error::other(format!(
+            "Expected the BloodTex v{BLOODTEX_VERSION} editor executable at {}",
+            executable.display()
+        ))
+    };
+    // Reject symlinks/reparse points on the executable itself before
+    // canonicalizing, and return the pinned canonical path to spawn.
+    let link_meta = fs::symlink_metadata(executable).map_err(missing)?;
+    if !link_meta.is_file() || is_link(&link_meta) {
+        return Err(rejected());
+    }
+    let canonical = executable.canonicalize().map_err(missing)?;
+    {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.as_ref().is_some_and(|entry| entry.path == canonical) {
+            return Ok(canonical);
+        }
+    }
+    let mut file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&canonical)
+        .map_err(missing)?;
+    let metadata = file.metadata().map_err(missing)?;
+    if !metadata.is_file() || is_link(&metadata) {
+        return Err(rejected());
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(missing)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    if hasher.finalize().as_slice() != BLOODTEX_SHA256 {
+        return Err(rejected());
+    }
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(VerifiedBloodTex {
+        path: canonical.clone(),
+        _file: file,
+    });
+    Ok(canonical)
+}
+
+#[cfg(not(windows))]
+fn verify_bloodtex_executable(executable: &Path) -> io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let missing = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "Install BloodTex v{BLOODTEX_VERSION} at {} ({e})",
+                executable.display()
+            ),
+        )
+    };
+    let rejected = || {
+        io::Error::other(format!(
+            "Expected the BloodTex v{BLOODTEX_VERSION} editor executable at {}",
+            executable.display()
+        ))
+    };
+    let link_meta = fs::symlink_metadata(executable).map_err(missing)?;
+    if !link_meta.is_file() || is_link(&link_meta) {
+        return Err(rejected());
+    }
+    let mut file = File::open(executable).map_err(missing)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(missing)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    if hasher.finalize().as_slice() != BLOODTEX_SHA256 {
+        return Err(rejected());
+    }
+    executable.canonicalize().map_err(missing)
+}
+
+fn build_bloodtex(
+    dir: &Path,
+    output: &Path,
+    bin: &Path,
+    settings: &BuildSettings,
+    cancel: &AtomicBool,
+    persist_pdf: bool,
+    capture: &mut impl FnMut(&Path, Option<[u8; 32]>, Option<Vec<u8>>) -> Option<[u8; 32]>,
+) -> io::Result<BuildResult> {
+    let executable = verify_bloodtex_executable(&bin.join("bloodtex-refract.exe"))?;
+    clear_build_outputs(output, Start::default())?;
+    let relative: PathBuf = settings.root_file.split('/').collect();
+    let pdf = output.join("main.pdf");
+    let arguments = vec![
+        relative.into_os_string(),
+        OsString::from("-o"),
+        tool_path(&pdf).as_os_str().to_owned(),
+    ];
+    let mut command = Command::new(tool_path(&executable));
+    command.current_dir(tool_path(dir)).args(&arguments);
+    command.env("REFRACT_PDF_STDOUT", "1");
+    let (output_result, stream) = process::run_pdf(command, cancel, |reader| {
+        read_bloodtex_pdf(reader, output, IN_MEMORY_PDF_LIMIT)
+    })?;
+    let cancelled = cancel.load(Ordering::Relaxed);
+    let mut log = output_result.log;
+    if settings.draft_mode {
+        log.push_str("\nDraft mode is not available with BloodTex; compiled normally.");
+    }
+    if cancelled {
+        log.push_str("\nCompilation cancelled.");
+    }
+    let mut result = BuildResult {
+        arguments,
+        exit_code: if cancelled { None } else { output_result.code },
+        log,
+        pdf: None,
+        cached: false,
+        cancelled,
+    };
+    let cleanup = SYNC_FILES.into_iter().chain(["main.pdf"]);
+    if cancelled {
+        remove_outputs(output, cleanup)?;
+        return Ok(result);
+    }
+    if result.exit_code == Some(0) {
+        // Publish only after successful completion, including SyncTeX.
+        // Persist the download under the build lock without reopening it.
+        let streamed = match stream {
+            Ok(streamed) => streamed,
+            Err(error) => {
+                remove_outputs(output, cleanup)?;
+                return Err(error);
+            }
+        };
+        let (memory, wrote_pdf) = match streamed {
+            StreamedPdf::Memory(bytes) => {
+                if persist_pdf {
+                    let mut file = File::options().write(true).create_new(true).open(&pdf)?;
+                    if let Err(error) = file.write_all(&bytes) {
+                        drop(file);
+                        remove_outputs(output, cleanup)?;
+                        return Err(error);
+                    }
+                }
+                (Some(bytes), persist_pdf)
+            }
+            StreamedPdf::Large(file) => {
+                file.persist_noclobber(&pdf).map_err(|error| error.error)?;
+                (None, true)
+            }
+        };
+        if wrote_pdf {
+            result.pdf = Some(pdf.clone());
+        }
+        capture(&pdf, None, memory);
+        if persist_pdf && cancel.load(Ordering::Relaxed) {
+            return Ok(cancelled_build());
+        }
+    } else {
+        remove_outputs(output, cleanup)?;
     }
     Ok(result)
 }
@@ -1045,7 +1509,7 @@ where
         // These engine switches still typeset every page and measure each
         // graphic without changing the document's graphicx options.
         let option = match engine {
-            LatexEngine::PdfLatex | LatexEngine::LuaLatex => "-draftmode",
+            LatexEngine::PdfLatex | LatexEngine::LuaLatex | LatexEngine::BloodTex => "-draftmode",
             LatexEngine::XeLatex => "-no-pdf",
         };
         arguments.insert(arguments.len() - 1, option.into());
@@ -1282,7 +1746,7 @@ fn validate_build_directory(dir: &Path) -> io::Result<()> {
     // A book can leave thousands of chapter .aux files. Check the same
     // handles as before, with bounded batches for large directories.
     let verify = |paths: &[PathBuf]| {
-        workers::verify_files(paths, |path| build_file(path).map(drop)).map(drop)
+        workers::verify_files(paths, |path| open_build_file(path, true).map(drop)).map(drop)
     };
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
@@ -1358,6 +1822,10 @@ fn lock_build_directory(dir: &Path) -> io::Result<BuildLock> {
 }
 
 fn build_file(path: &Path) -> io::Result<File> {
+    open_build_file(path, false)
+}
+
+fn open_build_file(path: &Path, _metadata_only: bool) -> io::Result<File> {
     let info = path.symlink_metadata()?;
     if !info.is_file() || is_link(&info) {
         return Err(invalid(
@@ -1377,6 +1845,12 @@ fn build_file(path: &Path) -> io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        if _metadata_only {
+            // Validation checks the handle and link count without reading
+            // content. Opening the previous PDF for data can block the next
+            // build for hundreds of milliseconds on Windows.
+            options.access_mode(windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES);
+        }
     }
     let file = options.open(path)?;
     let info = file.metadata()?;

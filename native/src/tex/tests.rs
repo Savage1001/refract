@@ -42,7 +42,7 @@ impl Fixture {
             cancel,
             false,
             runner,
-            |_, _| None,
+            |_, _, _| None,
         )
     }
 
@@ -60,6 +60,147 @@ impl Fixture {
             .unwrap();
         fixture
     }
+}
+
+#[test]
+fn bloodtex_rejects_an_unverified_editor_build() {
+    let fixture = Fixture::new();
+    let project = crate::update_project_setting(
+        &fixture.projects,
+        &fixture.project,
+        crate::ProjectSetting::Engine(LatexEngine::BloodTex),
+    )
+    .unwrap();
+    assert_eq!(project.latex_engine().unwrap(), LatexEngine::BloodTex);
+    let bin = tempfile::tempdir().unwrap();
+    fs::write(bin.path().join("bloodtex-refract.exe"), b"wrong version").unwrap();
+    let tools = TexToolchain::from_bin(bin.path().to_owned()).unwrap();
+    let error = compile_project(
+        &fixture.projects,
+        &project,
+        &tools,
+        &AtomicBool::new(false),
+        false,
+    )
+    .err()
+    .expect("unverified executable");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("BloodTex v{BLOODTEX_VERSION}"))
+    );
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64", debug_assertions))]
+fn bundled_bloodtex_compiles_without_an_installed_tex_distribution() {
+    let fixture = Fixture::new();
+    let project = crate::update_project_setting(
+        &fixture.projects,
+        &fixture.project,
+        crate::ProjectSetting::Engine(LatexEngine::BloodTex),
+    )
+    .unwrap();
+    let toolchain = TexToolchain::for_engine(LatexEngine::BloodTex).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (result, preview) =
+        compile_project_with_preview(&fixture.projects, &project, &toolchain, &cancel, false)
+            .unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.log);
+    assert_eq!(result.arguments[0], OsString::from("main.tex"));
+    let pdf = result.pdf.expect("BloodTex output PDF");
+    let banner = fs::read_to_string(pdf.with_extension("log")).unwrap();
+    assert!(banner.starts_with(&format!("This is BloodTex {BLOODTEX_VERSION} ")));
+    assert!(pdf.with_extension("synctex.gz").is_file());
+    let mut bytes = Vec::new();
+    build_file(&pdf).unwrap().read_to_end(&mut bytes).unwrap();
+    assert!(bytes.starts_with(b"%PDF-"));
+    let RetainedPdf::Bytes(streamed) = preview.unwrap().unwrap() else {
+        panic!("expected streamed preview")
+    };
+    assert_eq!(streamed.as_slice(), bytes);
+    assert!(!result.log.contains("%PDF-"));
+
+    // A failing second edit must not publish the previous PDF or treat a
+    // missing stdout header as a replacement for the source diagnostic.
+    fs::write(fixture.dir.join("main.tex"), r"\section{invalid").unwrap();
+    let (failed, preview) =
+        compile_project_with_preview(&fixture.projects, &project, &toolchain, &cancel, false)
+            .unwrap();
+    assert_eq!(failed.exit_code, Some(1));
+    assert!(
+        failed.log.contains("unmatched opening brace"),
+        "{}",
+        failed.log
+    );
+    assert!(preview.is_none() && failed.pdf.is_none() && !pdf.exists());
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64", debug_assertions))]
+fn draft_preview_compiles_unsaved_overlay_without_touching_saved_files() {
+    let fixture = Fixture::new();
+    let project = crate::update_project_setting(
+        &fixture.projects,
+        &fixture.project,
+        crate::ProjectSetting::Engine(LatexEngine::BloodTex),
+    )
+    .unwrap();
+    let saved_main = "\\documentclass{article}\n\\begin{document}\nSaved text\n\\end{document}\n";
+    let child_text = "Included child";
+    fs::write(fixture.dir.join("main.tex"), saved_main).unwrap();
+    fs::write(fixture.dir.join("child.tex"), child_text).unwrap();
+    let toolchain = TexToolchain::for_engine(LatexEngine::BloodTex).unwrap();
+    let cancel = AtomicBool::new(false);
+    let overlay = vec![(
+        "main.tex".to_owned(),
+        Arc::from(
+            "\\documentclass{article}\n\\begin{document}\nUnsaved live preview \\input{child.tex}\n\\end{document}\n",
+        ),
+    )];
+    let preview =
+        compile_project_draft_preview(&fixture.projects, &project, &toolchain, &overlay, &cancel)
+            .unwrap()
+            .expect("live preview PDF");
+    let RetainedPdf::Bytes(bytes) = preview else {
+        panic!("expected in-memory streamed preview")
+    };
+    assert!(bytes.starts_with(b"%PDF-"));
+    // Run a second live preview to exercise the cached executable verification
+    // while the read-only handle is held open on Windows.
+    let second =
+        compile_project_draft_preview(&fixture.projects, &project, &toolchain, &overlay, &cancel)
+            .unwrap()
+            .expect("cached live preview PDF");
+    let RetainedPdf::Bytes(second_bytes) = second else {
+        panic!("expected in-memory streamed preview")
+    };
+    assert!(second_bytes.starts_with(b"%PDF-"));
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("main.tex")).unwrap(),
+        saved_main
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("child.tex")).unwrap(),
+        child_text
+    );
+    assert!(!fixture.dir.join(".refract-build/main.pdf").exists());
+    let previews_root = fixture.projects.join(".refract-previews");
+    assert!(
+        !previews_root.exists() || fs::read_dir(&previews_root).unwrap().next().is_none(),
+        "staging temp dir must be cleaned up"
+    );
+}
+
+#[test]
+fn bloodtex_stream_rejects_non_pdf_and_spills_large_output() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(read_bloodtex_pdf(&b"diagnostic"[..], dir.path(), 8).is_err());
+    let bytes = b"%PDF-1.7\nlarge document";
+    let StreamedPdf::Large(file) = read_bloodtex_pdf(&bytes[..], dir.path(), 8).unwrap() else {
+        panic!("expected file")
+    };
+    assert_eq!(fs::read(file.path()).unwrap(), bytes);
 }
 
 #[test]
@@ -135,7 +276,7 @@ fn captures_the_pdf_while_the_build_lock_is_held() {
             fs::write(fixture.output.join("main.pdf"), b"%PDF-fixture")?;
             Ok(success("rendered"))
         },
-        |pdf, expected| {
+        |pdf, expected, _| {
             assert!(expected.is_none());
             let error = lock_build_directory(&fixture.output).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
@@ -188,7 +329,7 @@ fn reuses_only_verified_outputs_and_honors_forced_builds() {
                 )?;
                 Ok(success("rendered"))
             },
-            |path, _| {
+            |path, _, _| {
                 assert!(lock_build_directory(path.parent().unwrap()).is_err());
                 None
             },
@@ -600,7 +741,7 @@ fn uses_one_pass_only_when_warm_references_stay_stable() {
         &cancel,
         false,
         |_, _| panic!("a cancelled lookup started the engine"),
-        |_, expected| {
+        |_, expected, _| {
             assert!(expected.is_some());
             cancel.store(true, Ordering::Relaxed);
             None
@@ -630,7 +771,7 @@ fn uses_one_pass_only_when_warm_references_stay_stable() {
                 fs::write(fixture.output.join("main.pdf"), b"%PDF-new")?;
                 Ok(success("rendered"))
             },
-            |_, expected| {
+            |_, expected, _| {
                 assert!(expected.is_none());
                 cancel.store(true, Ordering::Relaxed);
                 None
@@ -1685,7 +1826,7 @@ fn defers_graphics_only_until_the_final_pass_and_preserves_the_engine() {
                 fs::write(f.output.join("main.synctex.gz"), b"final")?;
                 Ok(success("final"))
             },
-            |_, _| None,
+            |_, _, _| None,
         ).unwrap();
         assert_eq!(passes, [true, true, false]);
         assert!(!result.arguments.iter().any(|arg| arg == flag));
@@ -2025,7 +2166,7 @@ fn leaves_single_pass_and_user_draft_documents_alone() {
                 fs::write(f.output.join("main.pdf"), b"%PDF-final")?;
                 Ok(success("final"))
             },
-            |_, _| None,
+            |_, _, _| None,
         )
         .unwrap();
         assert!(result.pdf.is_some());

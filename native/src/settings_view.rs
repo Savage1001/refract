@@ -1716,6 +1716,11 @@ impl Library {
         self.flush_pending_saves(window, cx);
         self.interrupt_build_for_write();
         self.build_task = None;
+        self.preview_dirty = false;
+        self.preview_dispatch = None;
+        if let Some(preview) = &self.preview_build_task {
+            preview.cancel();
+        }
         // Drop the snapshot debounce (not any running snapshot): a
         // pending snapshot re-derives from the live directory after
         // the switch instead of stalling the move for its interval.
@@ -1740,6 +1745,8 @@ impl Library {
             && self.entry_write_task.is_none()
             && self.snapshot_task.is_none()
             && self.build_task.is_none()
+            && self.preview_dispatch.is_none()
+            && self.preview_build_task.is_none()
             && self.selection.as_ref().is_none_or(|selection| {
                 !selection.conversation.read(cx).has_active_turn()
                     && selection.tabs.iter().all(|tab| {

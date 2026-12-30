@@ -55,6 +55,8 @@ Open **Tools** for **Project Info**, **Versions**, **Comments**, and **Logs**. U
 
 While working in a project, use **Agent**, **Editor**, and **Preview** in the tab row to switch panes. Refract remembers the choice for each project. At widths up to 1,200 pixels, the PDF and writing panes share the same space. On wider windows, drag the divider between them or focus it and press the arrow keys. The sidebar has its own divider and collapse control.
 
+On Windows x64, select **BloodTex (Experimental)** in Project Info to compile with the bundled v0.0.9 editor build with [PDF streaming](../resources/bloodtex/README.md). The Windows installer places `bloodtex-refract.exe` beside Refract.exe. Debug builds can use the copy in `resources/bloodtex`. On Windows, Refract verifies its SHA-256 once per process and holds a read-only handle to prevent modification while cached. This engine runs a single pass with compressed SyncTeX and no external bibliography tools. Refract's draft setting falls back to a normal PDF build.
+
 Logs shows build errors and warnings and links file diagnostics to the reported source line. Open **Full build output** to filter the compiler messages or change line wrapping.
 
 Select **Chats** in the sidebar to open saved conversations. The three-dot menu offers **Rename** and **Regenerate title**. Refract uses Codex or OpenCode to generate a title after the first turn. In homepage **Settings**, use **Chat title model** to choose the model and reasoning effort for titles. Use **New chat** in the Conversation pane to create a conversation. Drag its top border or use **Expand chat** and **Show editor** to resize it. Draft text and attachments are saved per conversation in Refract. Drag files onto the agent sheet to attach them like the paperclip button (images, PDF, TeX, BibTeX, Markdown, text, CSV, and DOCX; up to 10 files of 20 MiB each); unsupported files explain why in a notification instead of attaching. Select the model name to search models, manage favorites, and change reasoning, an OpenCode variant, or an Antigravity thinking level.
@@ -105,6 +107,14 @@ On macOS and Linux, add `--features portable-pdf` to exercise PDF rasterization 
 The Windows job runs the native dependency helper on a fresh CI profile and verifies that the compiler finds the checksum-verified TinyTeX and SyncTeX install automatically. It runs the helper again to check reuse of the existing installation. The macOS job builds the helper and runs its fixture tests.
 
 ### Measuring document builds
+
+To measure Windows PDF preview work independently of TeX, set `REFRACT_PDF_BEFORE` and `REFRACT_PDF_AFTER` to two PDF paths with a single edit on page `floor(page_count / 2) + 1`. Run the windowless benchmark from the repository root.
+
+```sh
+cargo test --locked --manifest-path native/Cargo.toml --features ui-tests --bin refract-native benchmark_preview -- --ignored --nocapture
+```
+
+The first row measures the original layout-first worker sequence. The second checks for reusable pages, renders the middle page if needed, then reads the layout and refreshes the remaining cache. Each row reports cumulative median milliseconds over ten runs after two warmups. The cache covers up to three pages on either side. Timings start with in-memory snapshots and exclude compilation, UI scheduling, GPU upload and screen presentation. Use the same build profile for comparisons.
 
 With a local TeX toolchain installed, run the windowless benchmark from the repository root. It creates fresh temporary projects and prints CSV timings through the retained PDF snapshot. The four requests measure a first build, a saved text edit, another edit with **Compile** forced, and an unchanged preview. Project creation, source writes and page rendering are outside the timer.
 

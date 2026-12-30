@@ -26,6 +26,7 @@ use std::{
 };
 
 mod controls;
+mod reuse;
 mod selection;
 pub(super) use controls::init;
 use controls::{FitIndicator, PageEdit, PageNumberMotion};
@@ -110,6 +111,7 @@ pub(super) struct PdfViewport {
     highlight_cache: RefCell<selection::HighlightCache>,
     layout: PageStack,
     frames: BTreeMap<u32, CachedPage>,
+    early_page: Option<CachedPage>,
     failed_pages: BTreeMap<u32, String>,
     visible: Range<usize>,
     viewport: Size<Pixels>,
@@ -171,7 +173,7 @@ struct CachedPage {
 }
 
 enum PdfWork {
-    ReadDocument(Arc<RetainedPdf>),
+    ReadDocument(Arc<RetainedPdf>, Option<PageRequest>),
     RenderPage(Arc<RetainedPdf>, PageRequest),
     ExtractText(Arc<RetainedPdf>, u32),
 }
@@ -181,6 +183,7 @@ enum PdfUpdate {
         Arc<RetainedPdf>,
         io::Result<Vec<PageSize>>,
         Vec<Vec<PdfLink>>,
+        BTreeSet<u32>,
     ),
     Page(PageRequest, io::Result<RasterizedPage>),
     TextPage(u32, TextPage),
@@ -302,6 +305,9 @@ impl Library {
                             }
                             preview.document_generation =
                                 preview.document_generation.wrapping_add(1);
+                            // Release the old task immediately. Its worker may still
+                            // be inside WinRT, but it cannot publish a stale frame.
+                            preview.document_task = None;
                             preview.pending_document = Some(Arc::new(document));
                             preview.loading_document = true;
                             preview.error = None;
@@ -313,6 +319,8 @@ impl Library {
                     }
                     Err(error) => {
                         preview.document_generation = preview.document_generation.wrapping_add(1);
+                        preview.document_task = None;
+                        preview.drop_early_page(window);
                         preview.pending_document = None;
                         preview.loading_document = false;
                         preview.error = Some(error.to_string());
@@ -400,7 +408,14 @@ impl PdfViewport {
 
         let mut jobs: Vec<PdfWork> = Vec::new();
         if let Some(document) = self.pending_document.take() {
-            jobs.push(PdfWork::ReadDocument(document));
+            self.drop_early_page(window);
+            let first = (cfg!(windows)
+                && visible
+                && !sidebar_moving
+                && self.fit_zoom_motion.is_none()
+                && self.visible.contains(&(self.page as usize)))
+            .then(|| self.request(self.page, window.scale_factor()));
+            jobs.push(PdfWork::ReadDocument(document, first));
         } else if visible
             && !sidebar_moving
             && self.fit_zoom_motion.is_none()
@@ -517,13 +532,45 @@ impl PdfViewport {
         // re-cache the old document under the new generation.
         let cache_generation = cache_generation();
         let slot = match &work {
-            PdfWork::ReadDocument(_) => PdfTaskSlot::Document,
+            PdfWork::ReadDocument(..) => PdfTaskSlot::Document,
             PdfWork::RenderPage(_, request) => PdfTaskSlot::Page(request.index),
             PdfWork::ExtractText(_, index) => PdfTaskSlot::Text(*index),
         };
+        // Only repeat loads with a settled viewport can present a page
+        // before metadata. Never allocate a channel for normal raster jobs.
+        let (send, receive) = matches!(work, PdfWork::ReadDocument(_, Some(_)))
+            .then(|| async_channel::bounded(1))
+            .unzip();
+        let previous = if matches!(work, PdfWork::ReadDocument(..)) {
+            self.document.clone().map(|old| {
+                (
+                    old,
+                    self.frames
+                        .iter()
+                        .filter_map(|(&index, frame)| {
+                            (frame.generation == generation).then_some(index)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+        } else {
+            None
+        };
         let background = cx.background_executor().spawn(async move {
             match work {
-                PdfWork::ReadDocument(document) => {
+                PdfWork::ReadDocument(document, first) => {
+                    let reusable = previous
+                        .map(|(old, candidates)| reuse::unchanged(&old, &document, &candidates))
+                        .unwrap_or_default();
+                    if let (Some(request), Some(sender)) = (first, send.as_ref())
+                        && !reusable.contains(&request.index)
+                        && let Ok(frame) =
+                            raster_retained_pdf_at_generation(&document, request, cache_generation)
+                        && frame.current == request.index
+                    {
+                        let _ = sender.try_send(frame);
+                    }
+                    drop(send);
                     #[cfg(windows)]
                     let (sizes, links) = (
                         read_page_sizes_at_generation(&document, cache_generation),
@@ -531,7 +578,7 @@ impl PdfViewport {
                     );
                     #[cfg(not(windows))]
                     let (sizes, links) = read_document_metadata(&document, cache_generation);
-                    PdfUpdate::Document(document, sizes, links)
+                    PdfUpdate::Document(document, sizes, links, reusable)
                 }
                 PdfWork::RenderPage(document, request) => PdfUpdate::Page(
                     request,
@@ -544,6 +591,34 @@ impl PdfViewport {
             }
         });
         let task = cx.spawn_in(window, async move |preview, cx| {
+            if let Some(receive) = receive
+                && let Ok(raster) = receive.recv().await
+            {
+                let _ = preview.update_in(cx, |preview, window, cx| {
+                    if preview.owner_project_sequence(cx) == sequence
+                        && preview.page_completion_is_current(
+                            generation,
+                            document_generation,
+                            preview.owner_visible(window, cx),
+                            preview.owner_sidebar_moving(cx),
+                        )
+                        && raster.count as usize == preview.sizes.len()
+                        && preview.fits_viewport_budget(&raster)
+                        && preview.visible.contains(&(raster.current as usize))
+                        && preview
+                            .layout
+                            .pages
+                            .get(raster.current as usize)
+                            .is_some_and(|slot| {
+                                (raster.width - slot.width).abs() <= 1.
+                                    && (raster.height - slot.height).abs() <= 1.
+                            })
+                    {
+                        preview.early_page = Some(CachedPage { generation, raster });
+                        cx.notify();
+                    }
+                });
+            }
             let update = background.await;
             let _ = preview.update_in(cx, |preview, window, cx| {
                 // Free this job's slot, unless a newer job for the same
@@ -579,10 +654,10 @@ impl PdfViewport {
                 let mut inserted_text: Option<u32> = None;
                 if preview.owner_project_sequence(cx) == sequence {
                     match update {
-                        PdfUpdate::Document(document, sizes, links)
+                        PdfUpdate::Document(document, sizes, links, reusable)
                             if preview.document_generation == document_generation =>
                         {
-                            if preview.set_document(sizes, window) {
+                            if preview.commit_document(sizes, generation, &reusable, window) {
                                 preview.committed_document_generation = document_generation;
                                 preview.links = links;
                                 #[cfg(windows)]
@@ -777,7 +852,14 @@ impl PdfViewport {
         self.failed_pages.clear();
     }
 
+    fn drop_early_page(&mut self, window: &mut Window) {
+        if let Some(page) = self.early_page.take() {
+            let _ = window.drop_image(page.raster.image);
+        }
+    }
+
     pub(super) fn release(&mut self, window: &mut Window) {
+        self.drop_early_page(window);
         for frame in std::mem::take(&mut self.frames).into_values() {
             let _ = window.drop_image(frame.raster.image);
         }
@@ -864,6 +946,9 @@ impl PdfViewport {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return,
             Err(error) => error.to_string(),
         };
+        if let Some(old) = self.frames.remove(&request.index) {
+            let _ = window.drop_image(old.raster.image);
+        }
         self.failed_pages.insert(request.index, error);
     }
 
@@ -1015,7 +1100,18 @@ impl PdfViewport {
         ordered
     }
 
+    #[cfg(all(test, feature = "ui-tests"))]
     fn set_document(&mut self, result: io::Result<Vec<PageSize>>, window: &mut Window) -> bool {
+        self.commit_document(result, self.generation, &BTreeSet::new(), window)
+    }
+
+    fn commit_document(
+        &mut self,
+        result: io::Result<Vec<PageSize>>,
+        generation: u64,
+        reusable: &BTreeSet<u32>,
+        window: &mut Window,
+    ) -> bool {
         self.loading_document = false;
         if self.viewport.height <= px(0.) || self.viewport.width <= px(0.) {
             self.viewport = size(
@@ -1043,18 +1139,66 @@ impl PdfViewport {
                 self.pending_sync = None;
                 self.text_selection = None;
                 self.invalidate_highlight_cache();
-                self.release(window);
+                let same_size = |index: u32| {
+                    self.sizes
+                        .get(index as usize)
+                        .zip(sizes.get(index as usize))
+                        .is_some_and(|(a, b)| a.width == b.width && a.height == b.height)
+                };
+                if let Some(mut page) = self.early_page.take() {
+                    let index = page.raster.current;
+                    if page.generation.wrapping_add(1) == self.generation && same_size(index) {
+                        page.generation = self.generation;
+                        if let Some(old) = self.frames.insert(index, page) {
+                            let _ = window.drop_image(old.raster.image);
+                        }
+                    } else {
+                        let _ = window.drop_image(page.raster.image);
+                    }
+                }
+                for (&index, page) in &mut self.frames {
+                    if generation.wrapping_add(1) == self.generation
+                        && page.generation == generation
+                        && reusable.contains(&index)
+                        && same_size(index)
+                    {
+                        page.generation = self.generation;
+                    }
+                }
                 self.failed_pages.clear();
                 self.error = None;
                 let old_offset = self.scroll.offset();
                 self.sizes = sizes;
                 self.layout = layout;
+                let new_budget = self.pixel_budget() as usize;
+                self.frames.retain(|_, page| {
+                    let keep = page
+                        .raster
+                        .image
+                        .as_bytes(0)
+                        .is_some_and(|bytes| bytes.len() / 4 <= new_budget);
+                    if !keep {
+                        let _ = window.drop_image(page.raster.image.clone());
+                    }
+                    keep
+                });
                 self.scroll_to(-f32::from(old_offset.x), -f32::from(old_offset.y));
                 self.apply_sync_jump(window);
                 self.update_visible(window);
+                // A previous image is only a placeholder for a visible
+                // page awaiting replacement. Never scroll into stale pages.
+                self.frames.retain(|&index, frame| {
+                    let keep = frame.generation == self.generation
+                        || self.visible.contains(&(index as usize));
+                    if !keep {
+                        let _ = window.drop_image(frame.raster.image.clone());
+                    }
+                    keep
+                });
                 true
             }
             Err(error) => {
+                self.drop_early_page(window);
                 self.clear_sync();
                 self.error = Some(error.to_string());
                 false
@@ -1087,6 +1231,7 @@ impl PdfViewport {
     }
 
     fn resize_pages(&mut self, zoom: Zoom, window: &mut Window) {
+        self.drop_early_page(window);
         self.fit_zoom_motion = None;
         if self.sizes.is_empty() {
             self.zoom = zoom;
@@ -1149,6 +1294,7 @@ impl PdfViewport {
             let target = self.page_width() * f32::from(zoom.percentage()) / 100.;
             if from != target || screen_y != target_y {
                 self.zoom = zoom;
+                self.drop_early_page(window);
                 self.fit_zoom_motion = Some(FitZoomMotion {
                     start: cx.background_executor().now(),
                     from,
@@ -1217,6 +1363,13 @@ impl PdfViewport {
         let top = -f32::from(self.scroll.offset().y);
         let height = f32::from(self.viewport.height);
         self.visible = self.layout.visible(top, height);
+        if self
+            .early_page
+            .as_ref()
+            .is_some_and(|early| !self.visible.contains(&(early.raster.current as usize)))
+        {
+            self.drop_early_page(window);
+        }
         if let Some(index) = self.layout.nearest(top + height / 2.) {
             self.page = index as u32;
         }
@@ -1303,6 +1456,11 @@ impl PdfViewport {
 
     pub(super) fn has_content(&self) -> bool {
         self.loading_document || !self.layout.pages.is_empty() || self.error.is_some()
+    }
+
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn document_generation(&self) -> u64 {
+        self.document_generation
     }
 
     pub(super) fn has_document(&self) -> bool {
@@ -1424,7 +1582,12 @@ impl PdfViewport {
                                                 index as u32,
                                                 slot,
                                                 left,
-                                                self.frames.get(&(index as u32)),
+                                                self.early_page
+                                                    .as_ref()
+                                                    .filter(|page| {
+                                                        page.raster.current as usize == index
+                                                    })
+                                                    .or_else(|| self.frames.get(&(index as u32))),
                                                 self.links
                                                     .get(index)
                                                     .map(Vec::as_slice)
@@ -1531,6 +1694,12 @@ fn render_page_slot(
     palette: Palette,
     cx: &Context<PdfViewport>,
 ) -> impl IntoElement + ParentElement {
+    let interactive = preview.document.is_some()
+        && preview
+            .early_page
+            .as_ref()
+            .is_none_or(|early| early.raster.current != index)
+        && frame.is_none_or(|page| page.generation == preview.generation);
     let page = index + 1;
     let point_width = slot.size.width;
     let point_height = slot.size.height;
@@ -1574,7 +1743,7 @@ fn render_page_slot(
             img(frame.raster.image.clone()).w(px(width)).h(px(height))
         }))
         .children(selection::highlights(preview, index, slot))
-        .when(preview.document.is_some(), |image| {
+        .when(interactive, |image| {
             let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
             let layout = bounds.clone();
             let selection_bounds = bounds.clone();
@@ -2742,6 +2911,60 @@ mod tests {
             );
             assert_eq!(view.failed_pages.len(), 1);
             assert_eq!(view.next_page_to_render(), Some(1));
+        });
+    }
+
+    #[gpui::test]
+    fn revision_only_promotes_verified_or_fresh_frames(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let mut view = PdfViewport {
+                viewport: size(px(368.), px(100.)),
+                ..PdfViewport::default()
+            };
+            let sizes = vec![
+                PageSize {
+                    width: 320.,
+                    height: 480.
+                };
+                4
+            ];
+            view.set_document(Ok(sizes.clone()), window);
+            let frame = |current| RasterizedPage {
+                current,
+                count: 4,
+                width: 320.,
+                height: 480.,
+                image: asset_image::frame_image(image::RgbaImage::new(32, 48)),
+            };
+            for index in 0..3 {
+                view.accept_page(view.request(index, 1.), Ok(frame(index)), window);
+            }
+            let fresh = frame(0);
+            let image = fresh.image.clone();
+            view.early_page = Some(CachedPage {
+                generation: view.generation,
+                raster: fresh,
+            });
+            view.commit_document(
+                Ok(sizes.clone()),
+                view.generation,
+                &BTreeSet::from([1]),
+                window,
+            );
+            assert!(Arc::ptr_eq(&view.frames[&0].raster.image, &image));
+            assert_eq!(view.next_page_to_render(), Some(2));
+            let mut changed = sizes;
+            changed[0].width += 1.;
+            view.commit_document(
+                Ok(changed),
+                view.generation,
+                &BTreeSet::from([0, 1, 2]),
+                window,
+            );
+            assert!(!view.has_current_frame(0));
+            assert!(view.has_current_frame(1));
+            assert!(!view.has_current_frame(2));
         });
     }
 
