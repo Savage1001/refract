@@ -88,8 +88,8 @@ fn bloodtex_rejects_an_unverified_editor_build() {
 }
 
 #[test]
-#[ignore = "requires the Windows x64 BloodTex v0.0.8 editor release"]
-fn installed_bloodtex_compiles_without_an_installed_tex_distribution() {
+#[cfg(all(windows, target_arch = "x86_64", debug_assertions))]
+fn bundled_bloodtex_compiles_without_an_installed_tex_distribution() {
     let fixture = Fixture::new();
     let project = crate::update_project_setting(
         &fixture.projects,

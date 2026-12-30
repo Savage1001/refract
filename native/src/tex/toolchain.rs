@@ -135,9 +135,15 @@ impl TexToolchain {
             if !cfg!(all(windows, target_arch = "x86_64")) {
                 return Err(io::Error::other("BloodTex requires Windows x64"));
             }
-            let base = env::var_os("LOCALAPPDATA")
-                .ok_or_else(|| io::Error::other("Missing LOCALAPPDATA"))?;
-            Self::from_bin(PathBuf::from(base).join("Refract/BloodTex/0.0.8"))
+            let app = env::current_exe()?;
+            let bin = app.parent().ok_or_else(missing_toolchain)?;
+            #[cfg(debug_assertions)]
+            if !bin.join("bloodtex-refract.exe").exists() {
+                return Self::from_bin(
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../resources/bloodtex"),
+                );
+            }
+            Self::from_bin(bin.to_owned())
         } else {
             Self::discover()
         }

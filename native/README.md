@@ -55,7 +55,7 @@ Open **Tools** for **Project Info**, **Versions**, **Comments**, and **Logs**. U
 
 While working in a project, use **Agent**, **Editor**, and **Preview** in the tab row to switch panes. Refract remembers the choice for each project. At widths up to 1,200 pixels, the PDF and writing panes share the same space. On wider windows, drag the divider between them or focus it and press the arrow keys. The sidebar has its own divider and collapse control.
 
-On Windows x64, select **BloodTex (Experimental)** in Project Info to compile with the standalone v0.0.8 editor build. Install the intact release executable at `%LOCALAPPDATA%\Refract\BloodTex\0.0.8\bloodtex-refract.exe`. Refract verifies its SHA-256 before each build. This engine runs a single pass with compressed SyncTeX and no external bibliography tools. Refract's draft setting falls back to a normal PDF build.
+On Windows x64, select **BloodTex (Experimental)** in Project Info to compile with the standalone v0.0.8 editor build. The Windows installer places `bloodtex-refract.exe` beside Refract.exe. Debug builds can use the copy in `resources/bloodtex`. Refract verifies its SHA-256 before each build. This engine runs a single pass with compressed SyncTeX and no external bibliography tools. Refract's draft setting falls back to a normal PDF build.
 
 Logs shows build errors and warnings and links file diagnostics to the reported source line. Open **Full build output** to filter the compiler messages or change line wrapping.
 
