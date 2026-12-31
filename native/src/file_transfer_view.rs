@@ -10,7 +10,7 @@ use std::{
 };
 
 #[cfg(windows)]
-mod zip_save_dialog;
+mod save_dialog;
 
 enum Transfer {
     File(ProjectFilePath),
@@ -151,20 +151,27 @@ impl Library {
                 .unwrap_or_default()
         };
         #[cfg(windows)]
-        let zip_destination = match transfer {
-            Transfer::Zip => crate::window_chrome::hwnd(window)
-                .map(|owner| zip_save_dialog::prompt(owner, transfer.suggested_name())),
+        let native_destination = match &transfer {
+            Transfer::Zip => Some(save_dialog::FileType::Zip),
+            Transfer::Pdf(_) => Some(save_dialog::FileType::Pdf),
+            Transfer::File(path) if path.name().to_ascii_lowercase().ends_with(".pdf") => {
+                Some(save_dialog::FileType::Pdf)
+            }
             _ => None,
-        };
+        }
+        .and_then(|kind| {
+            crate::window_chrome::hwnd(window)
+                .map(|owner| save_dialog::prompt(owner, transfer.suggested_name(), kind))
+        });
         #[cfg(not(windows))]
-        let zip_destination = None::<std::future::Ready<Result<Option<PathBuf>, String>>>;
-        let destination = zip_destination
+        let native_destination = None::<std::future::Ready<Result<Option<PathBuf>, String>>>;
+        let destination = native_destination
             .is_none()
             .then(|| cx.prompt_for_new_path(&directory, Some(transfer.suggested_name())));
         let success = transfer.success_message();
         let executor = cx.background_executor().clone();
         self.entry_write_task = Some(cx.spawn_in(window, async move |library, cx| {
-            let destination = match zip_destination {
+            let destination = match native_destination {
                 Some(destination) => destination.await,
                 None => match destination.expect("GPUI save picker").await {
                     Ok(result) => result.map_err(|error| error.to_string()),
