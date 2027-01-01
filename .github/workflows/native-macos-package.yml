@@ -21,6 +21,7 @@ on:
       - native/Cargo.lock
       - native/build.rs
       - native/licenses/**
+      - resources/bloodtex/**
       - native/src/main.rs
       - native/src/lib.rs
       - native/src/http_client.rs
@@ -103,6 +104,9 @@ jobs:
           lipo "$bundle/Contents/MacOS/Refract" -verify_arch arm64
           lipo "$bundle/Contents/MacOS/refract-install-dependencies" -verify_arch arm64
           codesign --verify --deep --strict "$bundle"
+          for file in bloodtex-refract.exe BloodTex-MIT.txt BloodTex-OFL.txt; do
+            cmp "resources/bloodtex/$file" "$bundle/Contents/Resources/bloodtex/$file"
+          done
           for tool in pdflatex xelatex lualatex synctex kpsewhich bibtex biber; do
             test -x "$tex/$tool"
           done
