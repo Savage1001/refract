@@ -169,6 +169,9 @@ pub(super) struct PdfViewport {
     generation: u64,
     document: Option<Arc<RetainedPdf>>,
     pending_document: Option<Arc<RetainedPdf>>,
+    queued_live: Option<(u64, RetainedPdf)>,
+    live_document: bool,
+    live_settle: Option<Task<()>>,
     document_generation: u64,
     committed_document_generation: u64,
     loading_document: bool,
@@ -335,10 +338,37 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.load_pdf_result(result, false, window, cx);
+    }
+
+    pub(super) fn load_live_pdf(
+        &mut self,
+        pdf: RetainedPdf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_pdf_result(Ok(pdf), true, window, cx);
+    }
+
+    fn load_pdf_result(
+        &mut self,
+        result: io::Result<RetainedPdf>,
+        live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(selection) = &self.selection {
             let active_tab = self.is_active_tab();
             let preview_entity = selection.build.preview.clone();
             preview_entity.update(cx, |preview, cx| {
+                preview.queued_live = None;
+                if live && preview.live_document && preview.document_task.is_some() {
+                    // Preserve the in-flight frame. Superseding it on every
+                    // keystroke can starve the viewer during fast typing.
+                    preview.queued_live = result.ok().map(|pdf| (self.project_open_sequence, pdf));
+                    return;
+                }
+                preview.live_document = live;
                 match result {
                     Ok(document) => {
                         // An unchanged PDF (a cache hit, or output the edit did
@@ -354,6 +384,7 @@ impl Library {
                         if unchanged {
                             preview.loading_document = false;
                         } else {
+                            preview.live_settle = None;
                             // The new revision supersedes the cached portable
                             // document and its render cache; the background
                             // reader reopens it under the new generation below.
@@ -375,6 +406,7 @@ impl Library {
                         }
                     }
                     Err(error) => {
+                        preview.live_settle = None;
                         preview.document_generation = preview.document_generation.wrapping_add(1);
                         preview.document_task = None;
                         preview.drop_early_page(window);
@@ -546,6 +578,9 @@ impl PdfViewport {
             // take slots the visible pages do not need.
             let slots = max_concurrent_page_renders().saturating_sub(page_inflight.len());
             for index in self.next_pages_to_render(&page_inflight, slots) {
+                if self.live_settle.is_some() && !self.visible.contains(&(index as usize)) {
+                    continue;
+                }
                 jobs.push(PdfWork::RenderPage(
                     document.clone(),
                     self.request(index, window.scale_factor()),
@@ -554,6 +589,9 @@ impl PdfViewport {
             let text_slots = MAX_CONCURRENT_TEXT_EXTRACTIONS.saturating_sub(text_inflight.len());
             if text_slots > 0 {
                 for index in self.next_text_pages(&text_inflight, text_slots) {
+                    if self.live_settle.is_some() && !self.text_requests.contains(&index) {
+                        continue;
+                    }
                     self.text_requests.remove(&index);
                     jobs.push(PdfWork::ExtractText(document.clone(), index));
                 }
@@ -679,6 +717,7 @@ impl PdfViewport {
         };
         let page_cancel = matches!(slot, PdfTaskSlot::Page(_) | PdfTaskSlot::Document)
             .then(|| Arc::new(AtomicBool::new(false)));
+        let live = self.live_document;
         let run_cancel = page_cancel.clone();
         let background = cx.background_executor().spawn(async move {
             match work {
@@ -695,9 +734,13 @@ impl PdfViewport {
                     if cancel.load(Ordering::Relaxed) {
                         return interrupted();
                     }
-                    let reusable = previous
-                        .map(|(old, candidates)| reuse::unchanged(&old, &document, &candidates))
-                        .unwrap_or_default();
+                    let compare = || {
+                        previous
+                            .as_ref()
+                            .map(|(old, candidates)| reuse::unchanged(old, &document, candidates))
+                            .unwrap_or_default()
+                    };
+                    let reusable = if live { Default::default() } else { compare() };
                     if let (Some(request), Some(sender)) = (first, send.as_ref())
                         && !reusable.contains(&request.index)
                         && let Ok(frame) = raster_retained_pdf_cancellable(
@@ -785,6 +828,12 @@ impl PdfViewport {
                             .is_some_and(|task| task.document_generation == document_generation)
                         {
                             preview.document_task = None;
+                            if let Some((queued_sequence, pdf)) = preview.queued_live.take()
+                                && queued_sequence == sequence
+                                && preview.owner_project_sequence(cx) == sequence
+                            {
+                                preview.pending_document = Some(Arc::new(pdf));
+                            }
                         }
                         if preview.owner_project_sequence(cx) != sequence
                             && preview.document_generation == document_generation
@@ -828,7 +877,39 @@ impl PdfViewport {
                                 preview.committed_document_generation = document_generation;
                                 preview.links = links;
                                 #[cfg(windows)]
-                                preview.load_links(window, cx, document.clone(), sequence);
+                                if preview.pending_document.is_none() {
+                                    if preview.live_document {
+                                        // Don't parse links, extract text or prefetch offscreen pages
+                                        // for a revision that the next keystroke will replace.
+                                        let timer = cx
+                                            .background_executor()
+                                            .timer(std::time::Duration::from_millis(100));
+                                        let pdf = document.clone();
+                                        preview.live_settle =
+                                            Some(cx.spawn_in(window, async move |view, cx| {
+                                                timer.await;
+                                                let _ = view.update_in(cx, |view, window, cx| {
+                                                    view.live_settle = None;
+                                                    if view.document_generation
+                                                        == document_generation
+                                                        && view.owner_project_sequence(cx)
+                                                            == sequence
+                                                    {
+                                                        view.load_links(window, cx, pdf, sequence);
+                                                        view.start_frame(
+                                                            window,
+                                                            cx,
+                                                            view.owner_visible(window, cx),
+                                                            view.owner_sidebar_moving(cx),
+                                                            sequence,
+                                                        );
+                                                    }
+                                                });
+                                            }));
+                                    } else {
+                                        preview.load_links(window, cx, document.clone(), sequence);
+                                    }
+                                }
                                 preview.document = Some(document);
                                 // Page count (and possibly the clamped current
                                 // page) changed: the toolbar lives in the
@@ -877,6 +958,17 @@ impl PdfViewport {
                             });
                         }
                     }
+                }
+                if preview.pending_document.is_some()
+                    && preview.document_task.is_none()
+                    && preview.live_document
+                {
+                    if visible {
+                        forget_cached_documents();
+                    }
+                    preview.document_generation = preview.document_generation.wrapping_add(1);
+                    preview.loading_document = true;
+                    preview.error = None;
                 }
                 preview.start_frame(window, cx, visible, sidebar_moving, sequence);
                 // Deferred navigations may be waiting on this work; that
@@ -2814,6 +2906,40 @@ mod tests {
         let preview = preview_of(app, library);
         let pane = preview.read(app);
         (pane.pending_drag, pane.text_selection)
+    }
+
+    #[gpui::test]
+    fn live_frames_keep_the_latest_waiting_pdf(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = pdf_worker_test_lock();
+        let (library, cx, _profile) = open_two_page_preview(cx, "Live revisions");
+        let preview = cx.update(|_, app| preview_of(app, &library));
+        let revision = |n: u8| {
+            let mut bytes = two_page_pdf();
+            bytes.extend_from_slice(&[b'\n', b'%', n, b'\n']);
+            RetainedPdf::Bytes(Arc::new(bytes))
+        };
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.load_live_pdf(revision(b'1'), window, cx);
+                let first = preview.read(cx).document_generation;
+                view.load_live_pdf(revision(b'2'), window, cx);
+                view.load_live_pdf(revision(b'3'), window, cx);
+                assert_eq!(preview.read(cx).document_generation, first);
+                assert!(preview.read(cx).queued_live.is_some());
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let pane = preview.read(app);
+            assert!(pane.queued_live.is_none());
+            assert!(
+                pane.document
+                    .as_ref()
+                    .unwrap()
+                    .same_content(&revision(b'3'))
+            );
+        });
     }
 
     #[gpui::test]

@@ -248,6 +248,62 @@ impl Library {
             && self.project_open_sequence == sequence
             && !selection.build.queued
         {
+            // Prime one private snapshot on the first successful open. A
+            // second worker is still created only when edits overlap.
+            #[cfg(not(all(test, feature = "ui-tests")))]
+            if !self.preview_dirty
+                && self.preview_build_tasks.is_empty()
+                && !selection.project_settings.engine_pending()
+                && selection.build.outcome_generation == 0
+                && result.as_ref().is_ok_and(|r| r.pdf.is_some())
+                && selection.project.latex_engine().ok() == Some(LatexEngine::BloodTex)
+                && let Some(saved) = selection
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.path.as_str() == selection.project.root_file())
+                    .and_then(|tab| tab.editor.as_ref()?.as_ref().ok())
+                    .map(|editor| editor.saved.clone())
+            {
+                let project = selection.project.clone();
+                let projects = self.projects_dir.clone();
+                let project_id = project.id.clone();
+                let revision = self.preview_revision;
+                let cancel = Arc::new(AtomicBool::new(false));
+                let run_cancel = cancel.clone();
+                let (finished_sender, finished) = async_channel::bounded(1);
+                let compile = cx.background_executor().spawn(async move {
+                    if let Ok(tools) = TexToolchain::for_engine(LatexEngine::BloodTex) {
+                        refract_native::tex::prime_preview(
+                            &projects,
+                            &project,
+                            &tools,
+                            &saved,
+                            &run_cancel,
+                        );
+                    }
+                    finished_sender.close();
+                });
+                let task = cx.spawn_in(window, async move |library, cx| {
+                    compile.await;
+                    let _ = library.update_in(cx, |library, window, cx| {
+                        library.finish_realtime_preview(
+                            &project_id,
+                            sequence,
+                            revision,
+                            Ok(None),
+                            window,
+                            cx,
+                        );
+                    });
+                });
+                self.preview_build_tasks.push(RunningPreview {
+                    revision,
+                    cancel,
+                    finished,
+                    pending_cancel: None,
+                    _task: task,
+                });
+            }
             selection.build.set_outcome(Some(result));
             if let Some(preview) = preview.filter(|preview| {
                 !matches!(preview, Err(error) if error.kind() == io::ErrorKind::Interrupted)
@@ -457,7 +513,7 @@ impl Library {
                     preview.cancel();
                 }
             }
-            self.load_built_pdf(Ok(pdf), window, cx);
+            self.load_live_pdf(pdf, window, cx);
         }
         if self.preview_dirty
             && self.build_task.is_none()

@@ -149,6 +149,47 @@ pub fn shutdown_live_previews() {
     live_preview::shutdown();
 }
 
+fn preview_directory(dir: &Path) -> io::Result<PathBuf> {
+    let previews_root = dir
+        .parent()
+        .ok_or_else(|| invalid("Invalid preview staging directory"))?
+        .join(".refract-previews");
+    match fs::create_dir(&previews_root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let previews_meta = fs::symlink_metadata(&previews_root)?;
+    if !previews_meta.is_dir() || is_link(&previews_meta) {
+        return Err(invalid("Invalid preview staging directory"));
+    }
+    Ok(previews_root)
+}
+
+/// Best-effort warmup. Never publish its PDF or fall back to a saved build.
+pub fn prime_preview(
+    projects: &Path,
+    project: &Project,
+    tools: &TexToolchain,
+    source: &str,
+    cancel: &AtomicBool,
+) {
+    if source.is_empty() || source.len() > 32 * 1024 * 1024 || live_preview::stopping() {
+        return;
+    }
+    let Ok(dir) = checked_project_directory(projects, project) else {
+        return;
+    };
+    let Ok(settings) = read_build_settings(&dir, project) else {
+        return;
+    };
+    if settings.engine == LatexEngine::BloodTex
+        && let Ok(parent) = preview_directory(&dir)
+    {
+        let _ = live_preview::compile(&dir, &parent, tools, &settings.root_file, source, cancel);
+    }
+}
+
 /// Compile an isolated BloodTex preview from unsaved in-memory editor buffers
 /// overlaid onto private copies or temporary hardlinks. Never writes to saved
 /// project files, `.refract-build/main.pdf`, SyncTeX, or the build cache.
@@ -201,19 +242,7 @@ pub fn compile_project_draft_preview(
     // Derive previews_root from the canonical project directory parent so
     // `stage.path()` is canonical (required by `snapshot_without_digest`) and
     // stays on the same volume for hardlinks.
-    let previews_root = dir
-        .parent()
-        .ok_or_else(|| invalid("Invalid preview staging directory"))?
-        .join(".refract-previews");
-    match fs::create_dir(&previews_root) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let previews_meta = fs::symlink_metadata(&previews_root)?;
-    if !previews_meta.is_dir() || is_link(&previews_meta) {
-        return Err(invalid("Invalid preview staging directory"));
-    }
+    let previews_root = preview_directory(&dir)?;
     if let [(path, text)] = normalized.as_slice()
         && path.as_str() == settings.root_file
         && !text.is_empty()
