@@ -88,29 +88,49 @@ pub(super) fn compile(
     }
     // Keep persistent copies private. Long-lived hardlinks would make
     // assistant reads reject the original files as multiply linked.
-    let total = AtomicU64::new(0);
-    let contents = workers::verify_files(&files, |(src, _)| {
-        const LIMIT: u64 = 32 * 1024 * 1024;
-        if STOP.load(Ordering::Acquire) || cancel.load(Ordering::Relaxed) {
-            return Err(invalid("Preview interrupted"));
-        }
-        let file = crate::open_local_file(dir, src)?;
-        let len = file.metadata()?.len();
-        if len > LIMIT || total.fetch_add(len, Ordering::Relaxed) + len > LIMIT {
-            return Err(invalid("Use transient staging for large projects"));
-        }
-        let mut bytes = Vec::new();
-        file.take(len + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != len {
-            return Err(invalid("Preview dependency changed"));
-        }
-        Ok(bytes)
-    })?;
-    let hashes: Vec<_> = contents.iter().map(|data| blake3::hash(data)).collect();
-    if worker
-        .as_ref()
-        .is_some_and(|w| w.files != files || w.dirs != dirs || w.hashes != hashes)
+    let verify = || -> io::Result<_> {
+        let total = AtomicU64::new(0);
+        let contents = workers::verify_files(&files, |(src, _)| {
+            const LIMIT: u64 = 32 * 1024 * 1024;
+            if STOP.load(Ordering::Acquire) || cancel.load(Ordering::Relaxed) {
+                return Err(invalid("Preview interrupted"));
+            }
+            let file = crate::open_local_file(dir, src)?;
+            let len = file.metadata()?.len();
+            if len > LIMIT || total.fetch_add(len, Ordering::Relaxed) + len > LIMIT {
+                return Err(invalid("Use transient staging for large projects"));
+            }
+            let mut bytes = Vec::new();
+            file.take(len + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != len {
+                return Err(invalid("Preview dependency changed"));
+            }
+            Ok(bytes)
+        })?;
+        let hashes: Vec<_> = contents.iter().map(|data| blake3::hash(data)).collect();
+        Ok((contents, hashes))
+    };
+    // A warm process reads only its private snapshot. Overlap compilation
+    // with verification, but never publish a frame from stale dependencies.
+    let ((contents, hashes), speculative) = if let Some(w) = worker.as_mut()
+        && w.files == files
+        && w.dirs == dirs
     {
+        thread::scope(|scope| {
+            let check = scope.spawn(verify);
+            let pdf = exchange(w, text, cancel);
+            check
+                .join()
+                .expect("dependency verification panicked")
+                .map(|snapshot| (snapshot, Some(pdf)))
+        })?
+    } else {
+        (verify()?, None)
+    };
+    if stopping() || cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    if speculative.is_none() || worker.as_ref().is_some_and(|w| w.hashes != hashes) {
         worker = None;
     }
     let started = worker.is_none();
@@ -136,6 +156,8 @@ pub(super) fn compile(
             .arg(tool_path(&output.join("main.pdf")))
             .env("REFRACT_PDF_STDOUT", "1")
             .env("REFRACT_PREVIEW_WORKER", "1")
+            // The private tree is immutable until the worker is replaced.
+            .env("REFRACT_IMMUTABLE_INPUTS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -159,6 +181,36 @@ pub(super) fn compile(
             last: Instant::now(),
         }
     };
+    let pdf = if started {
+        exchange(&mut w, text, cancel)?
+    } else {
+        speculative.expect("warm preview was started")?
+    };
+    w.last = Instant::now();
+    let pid = w.child.id();
+    if !STOP.load(Ordering::Acquire) && w.child.try_wait()?.is_none() {
+        *guard = Some(w);
+        if started {
+            thread::spawn(move || {
+                loop {
+                    thread::sleep(IDLE);
+                    let Ok(mut g) = slot.lock() else { break };
+                    let Some(current) = g.as_ref() else { break };
+                    if current.child.id() != pid {
+                        break;
+                    }
+                    if current.last.elapsed() >= IDLE {
+                        g.take();
+                        break;
+                    }
+                }
+            });
+        }
+    }
+    Ok((!cancel.load(Ordering::Relaxed)).then_some(pdf))
+}
+
+fn exchange(w: &mut Worker, text: &str, cancel: &AtomicBool) -> io::Result<RetainedPdf> {
     let mut pipe = w.child.stdin.take().unwrap();
     let input = &mut pipe;
     let reader = &mut w.reader;
@@ -203,28 +255,7 @@ pub(super) fn compile(
         }
     })?;
     w.child.stdin = Some(pipe);
-    w.last = Instant::now();
-    let pid = w.child.id();
-    if !STOP.load(Ordering::Acquire) && w.child.try_wait()?.is_none() {
-        *guard = Some(w);
-        if started {
-            thread::spawn(move || {
-                loop {
-                    thread::sleep(IDLE);
-                    let Ok(mut g) = slot.lock() else { break };
-                    let Some(current) = g.as_ref() else { break };
-                    if current.child.id() != pid {
-                        break;
-                    }
-                    if current.last.elapsed() >= IDLE {
-                        g.take();
-                        break;
-                    }
-                }
-            });
-        }
-    }
-    Ok((!cancel.load(Ordering::Relaxed)).then_some(pdf))
+    Ok(pdf)
 }
 
 pub(super) fn stopping() -> bool {
