@@ -104,6 +104,7 @@ jobs:
           bash scripts/native-linux/package.sh \
             native/target/release/refract-native dist/native-linux "${args[@]}"
       - name: Verify bundled BloodTex in both packages
+        shell: bash
         if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
         run: |
           version="$(cat VERSION)"
