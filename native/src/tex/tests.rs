@@ -172,6 +172,8 @@ fn draft_preview_compiles_unsaved_overlay_without_touching_saved_files() {
         panic!("expected in-memory streamed preview")
     };
     assert!(bytes.starts_with(b"%PDF-"));
+    let dir = fixture.dir.canonicalize().unwrap();
+    let pid = live_preview::pid(&dir).expect("persistent worker");
     // Run a second live preview to exercise the cached executable verification
     // while the read-only handle is held open on Windows.
     let second =
@@ -182,6 +184,17 @@ fn draft_preview_compiles_unsaved_overlay_without_touching_saved_files() {
         panic!("expected in-memory streamed preview")
     };
     assert!(second_bytes.starts_with(b"%PDF-"));
+    assert_eq!(live_preview::pid(&dir), Some(pid));
+    assert!(has_one_link(&File::open(dir.join("child.tex")).unwrap()).unwrap());
+    fs::write(dir.join("child.tex"), "Changed chapter").unwrap();
+    let Some(RetainedPdf::Bytes(changed)) =
+        compile_project_draft_preview(&fixture.projects, &project, &toolchain, &overlay, &cancel)
+            .unwrap()
+    else {
+        panic!("expected refreshed preview")
+    };
+    assert_ne!(changed, second_bytes);
+    fs::write(dir.join("child.tex"), child_text).unwrap();
     assert_eq!(
         fs::read_to_string(fixture.dir.join("main.tex")).unwrap(),
         saved_main
@@ -191,6 +204,20 @@ fn draft_preview_compiles_unsaved_overlay_without_touching_saved_files() {
         child_text
     );
     assert!(!fixture.dir.join(".refract-build/main.pdf").exists());
+
+    // The worker must follow saved metadata even if it was queued with an
+    // older BloodTex project snapshot.
+    crate::update_project_setting(
+        &fixture.projects,
+        &project,
+        crate::ProjectSetting::Engine(LatexEngine::PdfLatex),
+    )
+    .unwrap();
+    assert!(
+        compile_project_draft_preview(&fixture.projects, &project, &toolchain, &overlay, &cancel)
+            .unwrap()
+            .is_none()
+    );
     let previews_root = fixture.projects.join(".refract-previews");
     assert!(
         !previews_root.exists() || fs::read_dir(&previews_root).unwrap().next().is_none(),
