@@ -26,6 +26,8 @@ prefix="Refract-$version"
 if [[ $# == 2 ]]; then prefix+=-native; fi
 
 install -Dm755 "$binary" "$payload/opt/Refract/refract"
+install -Dm644 resources/bloodtex/bloodtex-refract.exe "$payload/opt/Refract/bloodtex/bloodtex-refract.exe"
+install -m644 resources/bloodtex/BloodTex-{MIT,OFL}.txt "$payload/opt/Refract/bloodtex/"
 install -d "$payload/usr/share/applications" "$payload/usr/share/icons/hicolor/256x256/apps" "$payload/usr/share/doc/refract"
 cat > "$payload/usr/share/applications/refract.desktop" <<'DESKTOP'
 [Desktop Entry]

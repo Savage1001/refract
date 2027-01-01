@@ -21,6 +21,7 @@ on:
       - native/Cargo.lock
       - native/build.rs
       - native/licenses/**
+      - resources/bloodtex/**
       - native/src/main.rs
       - native/src/lib.rs
       - native/src/http_client.rs
@@ -102,6 +103,20 @@ jobs:
           if [[ -n "$RELEASE_REF" ]]; then args+=(--release-assets); fi
           bash scripts/native-linux/package.sh \
             native/target/release/refract-native dist/native-linux "${args[@]}"
+      - name: Verify bundled BloodTex in both packages
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
+        run: |
+          version="$(cat VERSION)"
+          prefix="Refract-$version"
+          if [[ -z "${{ inputs.release-ref }}" ]]; then prefix+=-native; fi
+          mkdir -p "$RUNNER_TEMP/refract-deb" "$RUNNER_TEMP/refract-arch"
+          dpkg-deb -x "dist/native-linux/$prefix-linux-amd64.deb" "$RUNNER_TEMP/refract-deb"
+          bsdtar -xf "dist/native-linux/$prefix-archlinux-x64.pkg.tar.zst" -C "$RUNNER_TEMP/refract-arch"
+          for file in bloodtex-refract.exe BloodTex-MIT.txt BloodTex-OFL.txt; do
+            for format in deb arch; do
+              cmp "resources/bloodtex/$file" "$RUNNER_TEMP/refract-$format/opt/Refract/bloodtex/$file"
+            done
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
         with:

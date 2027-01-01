@@ -39,6 +39,8 @@ mkdir -p "$contents/MacOS" "$resources/licenses" "$stage/scripts" "$stage/Refrac
 install -m755 "$app_binary" "$contents/MacOS/Refract"
 install -m755 "$helper_binary" "$contents/MacOS/$helper"
 install -m644 LICENSE "$resources/LICENSE"
+mkdir -p "$resources/bloodtex"
+install -m644 resources/bloodtex/bloodtex-refract.exe resources/bloodtex/BloodTex-{MIT,OFL}.txt "$resources/bloodtex/"
 # THIRD-PARTY-NOTICES.txt (cargo-about generated, RF-044) ships here via
 # the glob; fail loudly instead of silently omitting it if it is missing.
 test -f native/licenses/THIRD-PARTY-NOTICES.txt
