@@ -711,6 +711,8 @@ impl Library {
         // it down deterministically on app quit.
         let quit_pool = Arc::downgrade(&warm_pool);
         let app_quit = cx.on_app_quit(move |_, _| {
+            #[cfg(not(test))]
+            refract_native::tex::shutdown_live_previews();
             // `shutdown`, not `invalidate`: a turn may own a checked-out
             // session that invalidation alone cannot stop.
             if let Some(pool) = quit_pool.upgrade() {

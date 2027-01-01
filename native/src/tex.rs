@@ -23,6 +23,7 @@ mod bibliography;
 mod build_cache;
 mod chapters;
 pub mod diagnostics;
+mod live_preview;
 pub(crate) mod process;
 pub mod synctex;
 #[cfg(test)]
@@ -143,8 +144,13 @@ pub fn compile_project_with_preview(
     compile_with_preview(projects_dir, project, toolchain, cancel, force, run_process)
 }
 
-/// Compile an isolated live preview from unsaved in-memory editor buffers
-/// overlaid onto the saved project tree via hardlinks. Never writes to saved
+/// Release preview processes and their private project copies on app quit.
+pub fn shutdown_live_previews() {
+    live_preview::shutdown();
+}
+
+/// Compile an isolated BloodTex preview from unsaved in-memory editor buffers
+/// overlaid onto private copies or temporary hardlinks. Never writes to saved
 /// project files, `.refract-build/main.pdf`, SyncTeX, or the build cache.
 ///
 /// Stages under `<projects_dir>/.refract-previews/preview-*` (outside
@@ -158,11 +164,15 @@ pub fn compile_project_draft_preview(
     overlay: &[(String, Arc<str>)],
     cancel: &AtomicBool,
 ) -> io::Result<Option<RetainedPdf>> {
-    if cancel.load(Ordering::Relaxed) || overlay.is_empty() {
+    if live_preview::stopping() || cancel.load(Ordering::Relaxed) || overlay.is_empty() {
         return Ok(None);
     }
     let dir = checked_project_directory(projects_dir, project)?;
     let settings = read_build_settings(&dir, project)?;
+    if settings.engine != LatexEngine::BloodTex {
+        live_preview::forget(&dir);
+        return Ok(None);
+    }
     let mut normalized: Vec<(crate::ProjectFilePath, &Arc<str>)> =
         Vec::with_capacity(overlay.len());
     let mut overlaid = std::collections::HashSet::with_capacity(overlay.len());
@@ -204,6 +214,18 @@ pub fn compile_project_draft_preview(
     if !previews_meta.is_dir() || is_link(&previews_meta) {
         return Err(invalid("Invalid preview staging directory"));
     }
+    if let [(path, text)] = normalized.as_slice()
+        && path.as_str() == settings.root_file
+        && !text.is_empty()
+        && text.len() <= 32 * 1024 * 1024
+        && let Ok(pdf) =
+            live_preview::compile(&dir, &previews_root, toolchain, path.as_str(), text, cancel)
+    {
+        return Ok(pdf);
+    }
+    if live_preview::stopping() || cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let stage = tempfile::Builder::new()
         .prefix("preview-")
         .tempdir_in(&previews_root)?;
@@ -221,11 +243,12 @@ pub fn compile_project_draft_preview(
             &overlaid,
             &overlaid_dirs,
             &mut links,
+            None,
             cancel,
         )?;
         if !cancel.load(Ordering::Relaxed) && !links.is_empty() {
             workers::verify_files(&links, |(src, dst)| {
-                if cancel.load(Ordering::Relaxed) {
+                if live_preview::stopping() || cancel.load(Ordering::Relaxed) {
                     return Ok(());
                 }
                 match fs::hard_link(src, dst) {
@@ -235,7 +258,7 @@ pub fn compile_project_draft_preview(
                 }
             })?;
         }
-        if cancel.load(Ordering::Relaxed) {
+        if live_preview::stopping() || cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
         for (checked, content) in normalized {
@@ -269,43 +292,24 @@ pub fn compile_project_draft_preview(
                 preview = Some(pdf);
             }
         };
-        let result = if settings.engine == LatexEngine::BloodTex {
-            build_bloodtex(
-                stage.path(),
-                &output,
-                toolchain,
-                &settings,
-                cancel,
-                false,
-                &mut |path, _, streamed| {
-                    capture(path, streamed);
-                    None
-                },
-            )?
-        } else {
-            let root = validate_input(stage.path(), &settings.root_file)?;
-            execute_build(
-                stage.path(),
-                &output,
-                &root,
-                &settings,
-                toolchain,
-                cancel,
-                Start::default(),
-                &mut run_process,
-            )?
-            .0
-        };
-        if !result.cancelled && !cancel.load(Ordering::Relaxed) && result.exit_code == Some(0) {
-            if settings.engine != LatexEngine::BloodTex
-                && let Some(path) = result.pdf.as_deref()
-            {
-                capture(path, None);
-            }
-        } else {
-            preview = None;
+        if live_preview::stopping() {
+            return Ok(None);
         }
-        Ok(preview)
+        let result = build_bloodtex(
+            stage.path(),
+            &output,
+            toolchain,
+            &settings,
+            cancel,
+            false,
+            &mut |path, _, streamed| {
+                capture(path, streamed);
+                None
+            },
+        )?;
+        Ok(preview.filter(|_| {
+            !result.cancelled && !cancel.load(Ordering::Relaxed) && result.exit_code == Some(0)
+        }))
     })();
     cleanup_stage(stage, &previews_root);
     run
@@ -374,6 +378,7 @@ fn stage_project_tree(
     overlaid: &std::collections::HashSet<String>,
     overlaid_dirs: &std::collections::HashSet<&str>,
     links: &mut Vec<(PathBuf, PathBuf)>,
+    mut directories: Option<&mut Vec<PathBuf>>,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
     if depth >= crate::MAX_PROJECT_FILE_DEPTH {
@@ -428,7 +433,11 @@ fn stage_project_tree(
                 (Some(p), Some(s)) => Some(format!("{p}/{s}")),
                 _ => None,
             };
-            fs::create_dir(&dst_path)?;
+            if let Some(dirs) = directories.as_mut() {
+                dirs.push(dst_path.clone());
+            } else {
+                fs::create_dir(&dst_path)?;
+            }
             stage_project_tree(
                 &src_path,
                 &dst_path,
@@ -437,6 +446,7 @@ fn stage_project_tree(
                 overlaid,
                 overlaid_dirs,
                 links,
+                directories.as_deref_mut(),
                 cancel,
             )?;
         } else if meta.is_file() {
@@ -1079,11 +1089,13 @@ fn build_bloodtex(
     clear_build_outputs(output, Start::default())?;
     let relative: PathBuf = settings.root_file.split('/').collect();
     let pdf = output.join("main.pdf");
-    let arguments = vec![
-        relative.into_os_string(),
-        OsString::from("-o"),
-        tool_path(&pdf).as_os_str().to_owned(),
-    ];
+    let mut arguments = vec![relative.into_os_string()];
+    if !persist_pdf {
+        // Only saved builds publish source navigation data.
+        arguments.push(OsString::from("-synctex=0"));
+    }
+    arguments.push(OsString::from("-o"));
+    arguments.push(tool_path(&pdf).as_os_str().to_owned());
     let mut command = Command::new(tool_path(&executable.path));
     command.current_dir(tool_path(dir)).args(&arguments);
     command.env("REFRACT_PDF_STDOUT", "1");

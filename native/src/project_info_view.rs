@@ -105,6 +105,7 @@ impl Library {
                 state.set_selected_value(&engine, window, cx);
             });
         }
+        self.cancel_realtime_preview();
         self.publish_project_settings(project, window, cx);
         cx.notify();
     }

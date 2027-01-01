@@ -8,8 +8,8 @@ use gpui::{
     TimedTransformation, Transformation, Window, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{WindowExt, tooltip::Tooltip};
-use refract_native::tex::BuildResult;
 use refract_native::tex::diagnostics::diagnostic_source;
+use refract_native::tex::{BuildResult, LatexEngine};
 #[cfg(not(all(test, feature = "ui-tests")))]
 use refract_native::tex::{TexToolchain, compile_project_with_preview};
 #[cfg(all(test, feature = "ui-tests"))]
@@ -52,11 +52,7 @@ pub(super) struct RunningPreview {
     _task: Task<()>,
 }
 
-fn max_concurrent_previews() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 4))
-        .unwrap_or(2)
-}
+const MAX_CONCURRENT_PREVIEWS: usize = 2;
 
 fn is_newer_revision(revision: u64, baseline: u64) -> bool {
     revision != baseline && revision.wrapping_sub(baseline) < (1u64 << 63)
@@ -278,20 +274,30 @@ impl Library {
     }
 
     fn can_start_preview(&self) -> bool {
-        let max = max_concurrent_previews();
+        let max = MAX_CONCURRENT_PREVIEWS;
         self.active_preview_count() < max && self.preview_build_tasks.len() < max * 2
     }
 
-    /// Schedule an immediate live preview compile from in-memory editor
+    fn realtime_preview_enabled(&self) -> bool {
+        self.selection.as_ref().is_some_and(|selection| {
+            !selection.project_settings.engine_pending()
+                && selection.project.latex_engine().ok() == Some(LatexEngine::BloodTex)
+        })
+    }
+
+    /// Schedule an immediate BloodTex preview from in-memory editor
     /// buffers, independent of the 500 ms disk autosave debounce. Runs up to
-    /// `max_concurrent_previews()` overlapping compiles so rapid keystrokes
+    /// `MAX_CONCURRENT_PREVIEWS` overlapping compiles so rapid keystrokes
     /// pipeline continuously instead of waiting for the previous compile.
     pub(super) fn schedule_realtime_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
         #[cfg(all(test, feature = "ui-tests"))]
         if self.test_preview_compiler.is_none() {
             return;
         }
-        if self.preparing_exit() || self.has_pending_navigation() {
+        if !self.realtime_preview_enabled()
+            || self.preparing_exit()
+            || self.has_pending_navigation()
+        {
             return;
         }
         self.preview_dirty = true;
@@ -327,6 +333,7 @@ impl Library {
 
     fn start_realtime_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.preview_dirty
+            || !self.realtime_preview_enabled()
             || !self.can_start_preview()
             || self.build_task.is_some()
             || self.preparing_exit()
@@ -428,7 +435,8 @@ impl Library {
                     })
             })
         });
-        if !self.preparing_exit()
+        if self.realtime_preview_enabled()
+            && !self.preparing_exit()
             && self.build_task.is_none()
             && newer_than_saved
             && newer_than_displayed
@@ -967,8 +975,18 @@ mod tests {
     use crate::initialize_app;
     use gpui::{Keystroke, Modifiers, TestAppContext};
     use gpui_component::Root;
-    use refract_native::create_project;
+    use refract_native::{ProjectSetting, create_project, update_project_setting};
     use std::fs;
+
+    fn create_bloodtex_project(projects: &Path) -> Project {
+        let project = create_project(projects, "Paper").unwrap();
+        update_project_setting(
+            projects,
+            &project,
+            ProjectSetting::Engine(LatexEngine::BloodTex),
+        )
+        .unwrap()
+    }
 
     fn fixture_compile(
         projects: &Path,
@@ -1160,7 +1178,7 @@ mod tests {
 
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
-        let project = create_project(&projects, "Paper").unwrap();
+        let project = create_bloodtex_project(&projects);
         let source_path = projects.join(&project.id).join("main.tex");
         let initial = fs::read_to_string(&source_path).unwrap();
         cx.update(initialize_app);
@@ -1235,6 +1253,59 @@ mod tests {
     }
 
     #[gpui::test]
+    fn pdf_latex_preview_waits_for_500ms_of_typing_inactivity(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let source = projects.join(&project.id).join("main.tex");
+        let initial = fs::read_to_string(&source).unwrap();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_compile);
+                view.test_preview_compiler =
+                    Some(|_, _, _, _| panic!("pdfLaTeX must compile saved source"));
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            let editor = library.read(app).active_editor().unwrap();
+            editor.update(app, |editor, cx| {
+                editor.set_cursor_position(gpui_component::input::Position::new(0, 0), window, cx);
+                editor.focus(window, cx);
+            });
+        });
+
+        cx.simulate_input("A");
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.simulate_input("B");
+        cx.executor().advance_clock(Duration::from_millis(499));
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&source).unwrap(), initial);
+        cx.update(|_, app| {
+            let library = library.read(app);
+            assert!(library.preview_build_tasks.is_empty());
+            assert!(library.selection.as_ref().unwrap().build.pdf().is_none());
+        });
+
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&source).unwrap(), format!("AB{initial}"));
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            let pdf = selection
+                .build
+                .pdf()
+                .expect("autosave should compile the project");
+            assert!(fs::read_to_string(pdf).unwrap().contains("AB"));
+        });
+    }
+
+    #[gpui::test]
     fn realtime_preview_caps_slow_compile_at_250ms_and_restarts_with_latest_buffer(
         cx: &mut TestAppContext,
     ) {
@@ -1258,7 +1329,7 @@ mod tests {
 
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
-        let project = create_project(&projects, "Paper").unwrap();
+        let project = create_bloodtex_project(&projects);
         let id = project.id.clone();
         let source_path = projects.join(&project.id).join("main.tex");
         let initial = fs::read_to_string(&source_path).unwrap();
@@ -1291,7 +1362,7 @@ mod tests {
             library.update(app, |view, cx| {
                 // Fill every concurrent preview slot so the next edit caps
                 // the oldest running preview at 250 ms.
-                for slot in 0..max_concurrent_previews() {
+                for slot in 0..MAX_CONCURRENT_PREVIEWS {
                     let (tx, finished) = async_channel::bounded(1);
                     senders.push(tx);
                     let slot_cancel = if slot == 0 {
@@ -1380,7 +1451,7 @@ mod tests {
 
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
-        let project = create_project(&projects, "Paper").unwrap();
+        let project = create_bloodtex_project(&projects);
         let id = project.id.clone();
         cx.update(initialize_app);
         let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
