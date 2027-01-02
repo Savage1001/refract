@@ -440,18 +440,24 @@ impl Library {
             return false;
         };
         selection.build.preview.update(cx, |view, cx| {
+            let prev_doc_gen = view.document_generation;
             view.document_generation = view.document_generation.wrapping_add(1);
-            view.live_settle = None;
-            view.publish_incremental(
+            let prev_settle = view.live_settle.take();
+            if view.publish_incremental(
                 prepared.update,
                 prepared.elapsed,
                 self.project_open_sequence,
                 window,
                 cx,
-            );
-            cx.notify();
-        });
-        true
+            ) {
+                cx.notify();
+                true
+            } else {
+                view.document_generation = prev_doc_gen;
+                view.live_settle = prev_settle;
+                false
+            }
+        })
     }
 
     /// Attempt to apply a verified single-line BloodTex delta directly on the
@@ -504,7 +510,8 @@ impl Library {
             {
                 return false;
             }
-            let next_gen = view.document_generation.wrapping_add(1);
+            let prev_doc_gen = view.document_generation;
+            let next_gen = prev_doc_gen.wrapping_add(1);
             let Some(update) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 incremental::apply_delta_sync(prev_page, &view.sizes, new_bytes, hint, next_gen)
             }))
@@ -512,12 +519,17 @@ impl Library {
             .flatten() else {
                 return false;
             };
-            view.queued_live = None;
             view.document_generation = next_gen;
-            view.live_settle = None;
-            view.publish_incremental(update, start.elapsed(), sequence, window, cx);
-            cx.notify();
-            true
+            let prev_settle = view.live_settle.take();
+            if view.publish_incremental(update, start.elapsed(), sequence, window, cx) {
+                view.queued_live = None;
+                cx.notify();
+                true
+            } else {
+                view.document_generation = prev_doc_gen;
+                view.live_settle = prev_settle;
+                false
+            }
         })
     }
 
@@ -1769,7 +1781,7 @@ impl PdfViewport {
         sequence: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let document = inc.document.clone();
         let committed_page = inc.page.current;
         let document_generation = self.document_generation;
@@ -1802,6 +1814,9 @@ impl PdfViewport {
                 }));
             }
             self.document = Some(document);
+            true
+        } else {
+            false
         }
     }
 

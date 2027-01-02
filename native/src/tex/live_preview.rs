@@ -141,12 +141,14 @@ fn start_dir_watcher(dir: &Path) -> (Option<notify::RecommendedWatcher>, Arc<Ato
 struct Worker {
     child: Child,
     io: WorkerIo,
+    in_flight: bool,
     hint: Option<PdfDeltaHint>,
     _stage: tempfile::TempDir,
     #[cfg(feature = "desktop")]
     _watcher: Option<notify::RecommendedWatcher>,
     #[cfg(feature = "desktop")]
     watcher_dirty: Arc<AtomicBool>,
+    last_verified: Instant,
     dir: PathBuf,
     canonical_dir: PathBuf,
     root: String,
@@ -195,13 +197,32 @@ pub(super) fn compile(
     let mut worker = guard
         .take()
         .filter(|w| w.dir == dir && w.root == root && w.exe == exe.path);
-    // Kernel watcher fast path: when the OS confirms zero filesystem events
-    // touched the project tree since the last snapshot, skip canonicalize()
-    // and the full directory walk completely.
+    let canonical_dir = dir.canonicalize()?;
+    // Arm the watcher before checking or collecting the snapshot so events
+    // arriving during verification are never missed. Consume (swap) the dirty
+    // flag *before* verification — never clear it afterward.
     #[cfg(feature = "desktop")]
-    let watcher_clean = worker
-        .as_ref()
-        .is_some_and(|w| w._watcher.is_some() && !w.watcher_dirty.load(Ordering::Acquire));
+    let (watcher_clean, pending_watcher) = if let Some(w) = worker.as_ref()
+        && w._watcher.is_some()
+        && w.canonical_dir == canonical_dir
+        && w.last_verified.elapsed() < Duration::from_secs(2)
+        && fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_link(&m))
+    {
+        (!w.watcher_dirty.load(Ordering::Acquire), None)
+    } else {
+        let pending = if worker
+            .as_ref()
+            .is_some_and(|w| w._watcher.is_some() && w.canonical_dir == canonical_dir)
+        {
+            if let Some(w) = worker.as_ref() {
+                w.watcher_dirty.swap(false, Ordering::AcqRel);
+            }
+            None
+        } else {
+            Some(start_dir_watcher(&canonical_dir))
+        };
+        (false, pending)
+    };
     #[cfg(not(feature = "desktop"))]
     let watcher_clean = false;
     if watcher_clean {
@@ -222,13 +243,6 @@ pub(super) fn compile(
         root.to_owned()
     };
     let prefix = key.rsplit_once('/').map_or("", |(p, _)| p);
-    let canonical_dir = dir.canonicalize()?;
-    #[cfg(feature = "desktop")]
-    let pending_watcher = if worker.is_none() {
-        Some(start_dir_watcher(&canonical_dir))
-    } else {
-        None
-    };
     // Collect relative paths and WIN32_FIND_DATA stamps in one directory walk
     // so unchanged private-snapshot inputs skip canonicalize/open/read/hash.
     collect_live_tree(
@@ -309,11 +323,26 @@ pub(super) fn compile(
         worker = None;
     }
     let started = worker.is_none();
-    let mut w = if let Some(w) = worker {
+    let verified_at = Instant::now();
+    // Transfer any already-armed watcher before replacing `worker` so a
+    // replacement process inherits an unbroken observation interval.
+    #[cfg(feature = "desktop")]
+    let carried_watcher = if let Some(pending) = pending_watcher {
+        pending
+    } else if let Some(w) = worker.as_mut() {
+        (w._watcher.take(), w.watcher_dirty.clone())
+    } else {
+        let (w, d) = start_dir_watcher(&canonical_dir);
+        d.store(true, Ordering::Release);
+        (w, d)
+    };
+    let mut w = if let Some(mut w) = worker {
         #[cfg(feature = "desktop")]
-        if w._watcher.is_some() {
-            w.watcher_dirty.store(false, Ordering::Release);
+        {
+            w._watcher = carried_watcher.0;
+            w.watcher_dirty = carried_watcher.1;
         }
+        w.last_verified = verified_at;
         if let Some((_, hashes)) = fresh_snapshot {
             let mut w = w;
             w.stamps = stamps;
@@ -361,17 +390,18 @@ pub(super) fn compile(
                 let _ = child.wait();
             })?;
         #[cfg(feature = "desktop")]
-        let (_watcher, watcher_dirty) =
-            pending_watcher.unwrap_or_else(|| start_dir_watcher(&canonical_dir));
+        let (_watcher, watcher_dirty) = carried_watcher;
         Worker {
             child,
             io,
+            in_flight: false,
             hint: None,
             _stage: stage,
             #[cfg(feature = "desktop")]
             _watcher,
             #[cfg(feature = "desktop")]
             watcher_dirty,
+            last_verified: verified_at,
             hashes,
             dir: dir.into(),
             canonical_dir,
@@ -414,9 +444,12 @@ pub(super) fn compile(
 }
 
 /// Non-blocking ultra-fast path for warm single-line BloodTex delta frames.
-/// Returns `Some((pdf, hint))` only when a warm worker is immediately free and
-/// the OS directory watcher confirms no files changed since the last snapshot.
-/// Never spawns a process or walks the filesystem.
+/// Returns `Some((pdf, hint))` only when a warm worker is immediately free,
+/// its directory identity still matches (canonical path, non-link dir), the
+/// OS watcher reports zero events since the last authoritative verification
+/// (< 2 s ago), and BloodTex replies within 4 ms. Never blocks the UI thread
+/// waiting for a full compile, never spawns a process, and never kills a
+/// worker on a 4 ms timeout (leaves `in_flight = true` to drain safely next).
 #[cfg(feature = "desktop")]
 pub(crate) fn try_compile_delta_sync(
     dir: &Path,
@@ -427,46 +460,90 @@ pub(crate) fn try_compile_delta_sync(
     if STOP.load(Ordering::Acquire) || text.is_empty() || text.len() > 32 * 1024 * 1024 {
         return None;
     }
+    let meta = fs::symlink_metadata(dir).ok()?;
+    if !meta.is_dir() || is_link(&meta) {
+        return None;
+    }
+    let canonical_dir = dir.canonicalize().ok()?;
     let exe = tools.bloodtex().ok()?;
     let mut guard = POOL.iter().find_map(|s| {
         s.try_lock().ok().filter(|g| {
             g.as_ref().is_some_and(|w| {
-                w.dir == dir
+                !w.in_flight
+                    && w.dir == dir
+                    && w.canonical_dir == canonical_dir
                     && w.root == root
                     && w.exe == exe.path
                     && w._watcher.is_some()
                     && !w.watcher_dirty.load(Ordering::Acquire)
+                    && w.last_verified.elapsed() < Duration::from_secs(2)
             })
         })
     })?;
     let w = guard.as_mut()?;
-    let cancel = AtomicBool::new(false);
-    match exchange(w, text, &cancel) {
-        Ok(pdf) => {
+    let deadline = Instant::now() + Duration::from_millis(4);
+    if w.io
+        .req_tx
+        .try_send(WorkerIoRequest {
+            text: text.to_owned(),
+            prev_pdf: w.prev_pdf.clone(),
+        })
+        .is_err()
+    {
+        guard.take();
+        return None;
+    }
+    w.in_flight = true;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match w.io.res_rx.recv_timeout(remaining) {
+        Ok(WorkerIoReply::Delta(bytes, hint)) => {
+            w.in_flight = false;
+            w.prev_pdf = Some(Arc::clone(&bytes));
+            w.hint = Some(hint.clone());
             w.last = Instant::now();
-            let hint = w.hint.clone();
-            Some((pdf, hint))
+            Some((RetainedPdf::Bytes(bytes), Some(hint)))
         }
-        Err(_) => {
+        Ok(WorkerIoReply::Full(bytes)) => {
+            w.in_flight = false;
+            w.prev_pdf = Some(Arc::clone(&bytes));
+            w.hint = None;
+            w.last = Instant::now();
+            Some((RetainedPdf::Bytes(bytes), None))
+        }
+        Ok(WorkerIoReply::Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = w.child.kill();
             guard.take();
+            None
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Leave `in_flight = true` so the next `compile()` drains this
+            // reply cleanly before writing another frame to stdin.
             None
         }
     }
 }
 
-fn exchange(w: &mut Worker, text: &str, cancel: &AtomicBool) -> io::Result<RetainedPdf> {
+fn drain_in_flight(w: &mut Worker, cancel: &AtomicBool) -> io::Result<()> {
+    if !w.in_flight {
+        return Ok(());
+    }
     let start = Instant::now();
-    w.io.req_tx
-        .try_send(WorkerIoRequest {
-            text: text.to_owned(),
-            prev_pdf: w.prev_pdf.clone(),
-        })
-        .map_err(|_| invalid("Preview worker closed"))?;
-    let (pdf, hint) = loop {
+    loop {
         match w.io.res_rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(WorkerIoReply::Full(bytes)) => break (bytes, None),
-            Ok(WorkerIoReply::Delta(bytes, hint)) => break (bytes, Some(hint)),
+            Ok(WorkerIoReply::Full(bytes)) => {
+                w.in_flight = false;
+                w.prev_pdf = Some(bytes);
+                w.hint = None;
+                return Ok(());
+            }
+            Ok(WorkerIoReply::Delta(bytes, hint)) => {
+                w.in_flight = false;
+                w.prev_pdf = Some(bytes);
+                w.hint = Some(hint);
+                return Ok(());
+            }
             Ok(WorkerIoReply::Err(err)) => {
+                w.in_flight = false;
                 let _ = w.child.kill();
                 return Err(err);
             }
@@ -478,11 +555,48 @@ fn exchange(w: &mut Worker, text: &str, cancel: &AtomicBool) -> io::Result<Retai
                 continue;
             }
             Err(_) => {
+                w.in_flight = false;
+                let _ = w.child.kill();
+                return Err(invalid("Preview interrupted"));
+            }
+        }
+    }
+}
+
+fn exchange(w: &mut Worker, text: &str, cancel: &AtomicBool) -> io::Result<RetainedPdf> {
+    drain_in_flight(w, cancel)?;
+    let start = Instant::now();
+    w.io.req_tx
+        .try_send(WorkerIoRequest {
+            text: text.to_owned(),
+            prev_pdf: w.prev_pdf.clone(),
+        })
+        .map_err(|_| invalid("Preview worker closed"))?;
+    w.in_flight = true;
+    let (pdf, hint) = loop {
+        match w.io.res_rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(WorkerIoReply::Full(bytes)) => break (bytes, None),
+            Ok(WorkerIoReply::Delta(bytes, hint)) => break (bytes, Some(hint)),
+            Ok(WorkerIoReply::Err(err)) => {
+                w.in_flight = false;
+                let _ = w.child.kill();
+                return Err(err);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if !STOP.load(Ordering::Acquire)
+                    && !cancel.load(Ordering::Relaxed)
+                    && start.elapsed() < Duration::from_secs(10) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                w.in_flight = false;
                 let _ = w.child.kill();
                 return Err(invalid("Preview interrupted"));
             }
         }
     };
+    w.in_flight = false;
     w.prev_pdf = Some(Arc::clone(&pdf));
     w.hint = hint;
     Ok(RetainedPdf::Bytes(pdf))
