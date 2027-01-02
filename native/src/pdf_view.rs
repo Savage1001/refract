@@ -159,6 +159,8 @@ pub(super) struct PdfViewport {
     /// render, which only borrows the viewport.
     highlight_cache: RefCell<selection::HighlightCache>,
     layout: PageStack,
+    document_latency: Option<std::time::Duration>,
+    page_latency: Option<(u32, std::time::Duration)>,
     frames: BTreeMap<u32, CachedPage>,
     early_page: Option<CachedPage>,
     failed_pages: BTreeMap<u32, String>,
@@ -718,6 +720,7 @@ impl PdfViewport {
         let page_cancel = matches!(slot, PdfTaskSlot::Page(_) | PdfTaskSlot::Document)
             .then(|| Arc::new(AtomicBool::new(false)));
         let live = self.live_document;
+        let scheduled = std::time::Instant::now();
         let run_cancel = page_cancel.clone();
         let background = cx.background_executor().spawn(async move {
             match work {
@@ -811,6 +814,7 @@ impl PdfViewport {
                                     && (raster.height - slot.height).abs() <= 1.
                             })
                     {
+                        preview.page_latency = Some((raster.current, scheduled.elapsed()));
                         preview.early_page = Some(CachedPage { generation, raster });
                         cx.notify();
                     }
@@ -873,7 +877,12 @@ impl PdfViewport {
                         PdfUpdate::Document(document, sizes, links, reusable)
                             if preview.document_generation == document_generation =>
                         {
+                            let had_early_page = preview.early_page.is_some();
                             if preview.commit_document(sizes, generation, &reusable, window) {
+                                preview.document_latency = Some(scheduled.elapsed());
+                                if !had_early_page {
+                                    preview.page_latency = None;
+                                }
                                 preview.committed_document_generation = document_generation;
                                 preview.links = links;
                                 #[cfg(windows)]
@@ -920,6 +929,9 @@ impl PdfViewport {
                             }
                         }
                         PdfUpdate::Page(request, frame) if page_current => {
+                            if frame.is_ok() {
+                                preview.page_latency = Some((request.index, scheduled.elapsed()));
+                            }
                             preview.accept_page(request, frame, window);
                         }
                         PdfUpdate::TextPage(index, text)
@@ -1817,6 +1829,113 @@ impl PdfViewport {
         );
     }
 
+    fn stats(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        if (self.frames.is_empty() && self.early_page.is_none())
+            || !self
+                .owner
+                .as_ref()?
+                .read_with(cx, |library, app| library.pdf_stats(app))
+                .ok()?
+        {
+            return None;
+        }
+        let bytes = |page: &CachedPage| page.raster.image.as_bytes(0).map_or(0, <[u8]>::len);
+        let bitmap_bytes: usize = self
+            .frames
+            .values()
+            .chain(self.early_page.iter())
+            .map(bytes)
+            .sum();
+        let source = match self.document.as_deref() {
+            Some(RetainedPdf::Bytes(data)) => format!("{:.2} MiB", data.len() as f64 / 1048576.),
+            Some(RetainedPdf::File(_)) => "File-backed".into(),
+            None => "Loading".into(),
+        };
+        let ms =
+            |duration: std::time::Duration| format!("{:.1} ms", duration.as_secs_f64() * 1000.);
+        let resolution = self
+            .early_page
+            .as_ref()
+            .filter(|p| p.raster.current == self.page)
+            .or_else(|| self.frames.get(&self.page))
+            .map(|frame| {
+                let size = frame.raster.image.size(0);
+                format!("{} \u{d7} {} px", size.width.0, size.height.0)
+            })
+            .unwrap_or_else(|| "Pending".into());
+        let rows = [
+            (
+                "Page",
+                format!(
+                    "{} / {}   \u{b7}   {}%",
+                    self.page + 1,
+                    self.sizes.len(),
+                    self.zoom.percentage()
+                ),
+            ),
+            ("Raster", resolution),
+            (
+                "Document job",
+                self.document_latency
+                    .map(ms)
+                    .unwrap_or_else(|| "\u{2014}".into()),
+            ),
+            (
+                "Last page job",
+                self.page_latency
+                    .map(|(page, time)| format!("p. {}   {}", page + 1, ms(time)))
+                    .unwrap_or_else(|| "\u{2014}".into()),
+            ),
+            (
+                "Bitmap RAM",
+                format!("{:.2} MiB", bitmap_bytes as f64 / 1048576.),
+            ),
+            ("PDF buffer", source),
+            (
+                "Cached pages",
+                format!(
+                    "{} image   \u{b7}   {} text",
+                    self.frames.len(),
+                    self.text_pages.len()
+                ),
+            ),
+            (
+                "Page jobs",
+                format!(
+                    "{} active   \u{b7}   {} failed",
+                    self.page_tasks.len(),
+                    self.failed_pages.len()
+                ),
+            ),
+        ];
+        Some(
+            div()
+                .debug_selector(|| "pdf-stats-panel".into())
+                .absolute()
+                .top(px(12.))
+                .right(px(18.))
+                .w(px(252.))
+                .max_w_full()
+                .rounded_lg()
+                .bg(rgba(0x121923dc))
+                .border_1()
+                .border_color(rgba(0xffffff28))
+                .px_3()
+                .py_2()
+                .text_size(px(12.))
+                .line_height(px(19.))
+                .text_color(rgb(0xffffff))
+                .child(div().text_color(rgb(0x91e4ce)).child("Stats for nerds"))
+                .children(rows.map(|(label, value)| {
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(div().text_color(rgb(0xc5d0de)).child(label))
+                        .child(value)
+                })),
+        )
+    }
+
     fn body(
         &self,
         palette: Palette,
@@ -1939,7 +2058,8 @@ impl PdfViewport {
                         styles
                             .track(|track| track.bg(gutter))
                             .track_active(|track| track.bg(gutter))
-                    })),
+                    }))
+                    .children(self.stats(cx)),
             )
     }
 }

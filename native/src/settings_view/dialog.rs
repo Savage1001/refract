@@ -277,6 +277,10 @@ impl SettingsDialog {
                     .child(reveal_control(
                         self.top_bar_row(library.clone(), palette),
                         reveal_scroll(reveal, ScrollEdge::TopBar, scroll),
+                    ))
+                    .child(reveal_control(
+                        self.stats_row(library.clone(), palette),
+                        reveal_scroll(reveal, ScrollEdge::Stats, scroll),
                     )),
                 palette,
             ))
@@ -1439,6 +1443,38 @@ impl SettingsDialog {
                                     let _ = library.update(app, |library, cx| {
                                         library.settings.auto_hide_top_bar = checked;
                                         library.set_auto_hide_top_bar(checked, window, cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                ),
+        )
+    }
+
+    fn stats_row(&self, library: WeakEntity<Library>, palette: Palette) -> impl IntoElement {
+        let enabled = self.pdf_stats;
+        settings_row().child(
+            settings_line()
+                .child(settings_details(
+                    "Stats for nerds",
+                    "Show render times, memory use and page details over the PDF preview.",
+                    None,
+                    None,
+                    palette,
+                ))
+                .child(
+                    div()
+                        .ml_auto()
+                        .track_focus(&self.stats_focus)
+                        .debug_selector(|| "settings-pdf-stats".into())
+                        .child(
+                            gpui_component::switch::Switch::new("pdf-stats")
+                                .checked(enabled)
+                                .accessibility_label("Stats for nerds")
+                                .on_change(move |&checked, window, app| {
+                                    let _ = library.update(app, |library, cx| {
+                                        library.settings.pdf_stats = checked;
+                                        library.set_pdf_stats(checked, window, cx);
                                         cx.notify();
                                     });
                                 }),

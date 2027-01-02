@@ -227,8 +227,10 @@ pub(super) struct SettingsView {
     startup_select: Entity<SelectState<Vec<StartupChoice>>>,
     _startup_subscription: Subscription,
     auto_hide_top_bar: bool,
+    pdf_stats: bool,
     theme_preference: ThemePreference,
     top_bar_focus: FocusHandle,
+    stats_focus: FocusHandle,
     theme_focuses: [FocusHandle; 3],
     pub(super) theme_thumb_slide: Option<ThemeThumbSlide>,
     theme_hovered: Option<ThemePreference>,
@@ -314,8 +316,10 @@ struct SettingsDialog {
     track_select: Entity<SelectState<Vec<TrackChoice>>>,
     startup_select: Entity<SelectState<Vec<StartupChoice>>>,
     auto_hide_top_bar: bool,
+    pdf_stats: bool,
     theme_preference: ThemePreference,
     top_bar_focus: FocusHandle,
+    stats_focus: FocusHandle,
     theme_focuses: [FocusHandle; 3],
     theme_thumb_slide: Option<ThemeThumbSlide>,
     theme_hovered: Option<ThemePreference>,
@@ -435,6 +439,7 @@ enum ScrollEdge {
     TitleModel,
     Appearance,
     TopBar,
+    Stats,
     Startup,
     Storage,
     StorageConfirmation,
@@ -483,6 +488,8 @@ impl SettingsScroll {
             Some(ScrollEdge::Appearance)
         } else if settings.top_bar_focus.contains_focused(window, app) {
             Some(ScrollEdge::TopBar)
+        } else if settings.stats_focus.contains_focused(window, app) {
+            Some(ScrollEdge::Stats)
         } else if [
             &settings.storage_choose_another_focus,
             &settings.storage_confirm_cancel_focus,
@@ -746,10 +753,12 @@ impl SettingsView {
             startup_select: startup_selector,
             _startup_subscription: startup_subscription,
             auto_hide_top_bar: false,
+            pdf_stats: false,
             // Synced from the authoritative app-global preference on open,
             // like the startup-tabs record above.
             theme_preference: crate::palette::theme_preference(cx),
             top_bar_focus: cx.focus_handle().tab_stop(false),
+            stats_focus: cx.focus_handle().tab_stop(false),
             theme_focuses: [
                 cx.focus_handle().tab_stop(false),
                 cx.focus_handle().tab_stop(false),
@@ -852,8 +861,10 @@ impl SettingsView {
             track_select: self.track_select.clone(),
             startup_select: self.startup_select.clone(),
             auto_hide_top_bar: self.auto_hide_top_bar,
+            pdf_stats: self.pdf_stats,
             theme_preference: self.theme_preference,
             top_bar_focus: self.top_bar_focus.clone(),
+            stats_focus: self.stats_focus.clone(),
             theme_focuses: self.theme_focuses.clone(),
             theme_thumb_slide: self.theme_thumb_slide,
             theme_hovered: self.theme_hovered,
@@ -1621,6 +1632,7 @@ impl Library {
             return;
         }
         self.dismiss_project_menu(cx);
+        self.settings.pdf_stats = self.pdf_stats(cx);
         self.settings.auto_hide_top_bar = self.auto_hide_top_bar(cx);
         self.settings.restore_tabs_on_startup = self.restore_tabs_on_startup(cx);
         let selected = self.settings.restore_tabs_on_startup;

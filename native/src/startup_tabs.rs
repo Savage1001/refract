@@ -17,6 +17,7 @@ use std::{collections::HashSet, io, path::Path};
 pub struct StartupTabs {
     pub restore_tabs_on_startup: bool,
     pub auto_hide_top_bar: bool,
+    pub pdf_stats: bool,
     pub open_tab_ids: Vec<String>,
     pub active_tab_id: Option<String>,
 }
@@ -54,6 +55,7 @@ impl StartupTabs {
         } else {
             &Self {
                 auto_hide_top_bar: self.auto_hide_top_bar,
+                pdf_stats: self.pdf_stats,
                 ..Self::default()
             }
         };
@@ -120,6 +122,7 @@ mod tests {
         let path = home.path().join("nested").join("startup-tabs.json");
         let tabs = StartupTabs {
             auto_hide_top_bar: false,
+            pdf_stats: false,
             restore_tabs_on_startup: true,
             open_tab_ids: vec![SECOND.to_owned(), FIRST.to_owned()],
             active_tab_id: Some(FIRST.to_owned()),
@@ -132,6 +135,7 @@ mod tests {
     fn plan_keeps_the_saved_order_and_selection() {
         let tabs = StartupTabs {
             auto_hide_top_bar: false,
+            pdf_stats: false,
             restore_tabs_on_startup: true,
             open_tab_ids: vec![SECOND.to_owned(), FIRST.to_owned()],
             active_tab_id: Some(FIRST.to_owned()),
@@ -149,6 +153,7 @@ mod tests {
     fn plan_drops_missing_duplicate_and_malformed_tabs_and_falls_back_home() {
         let tabs = StartupTabs {
             auto_hide_top_bar: false,
+            pdf_stats: false,
             restore_tabs_on_startup: true,
             open_tab_ids: vec![
                 FIRST.to_owned(),
@@ -182,6 +187,7 @@ mod tests {
         // turned remembering off.
         let tabs = StartupTabs {
             auto_hide_top_bar: false,
+            pdf_stats: false,
             restore_tabs_on_startup: false,
             open_tab_ids: vec![FIRST.to_owned(), SECOND.to_owned()],
             active_tab_id: Some(FIRST.to_owned()),
@@ -190,11 +196,24 @@ mod tests {
     }
 
     #[test]
+    fn stats_default_off_and_persist_without_session_restore() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("startup-tabs.json");
+        std::fs::write(&path, "{}").unwrap();
+        let mut tabs = StartupTabs::load(&path);
+        assert!(!tabs.pdf_stats);
+        tabs.pdf_stats = true;
+        tabs.save(&path).unwrap();
+        assert_eq!(StartupTabs::load(&path), tabs);
+    }
+
+    #[test]
     fn save_keeps_only_the_switch_while_remembering_is_off() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("startup-tabs.json");
         StartupTabs {
             auto_hide_top_bar: false,
+            pdf_stats: false,
             restore_tabs_on_startup: false,
             open_tab_ids: vec![FIRST.to_owned()],
             active_tab_id: Some(FIRST.to_owned()),
