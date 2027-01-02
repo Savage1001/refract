@@ -400,7 +400,7 @@ impl Library {
                 &self.projects_dir,
                 &selection.project,
                 &single.0,
-                &single.1,
+                Arc::clone(&single.1),
             )
         {
             let revision = self.preview_revision;
