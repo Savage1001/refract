@@ -278,7 +278,7 @@ pub(super) fn update_live_document(
                 * new_page.initial_transform(true).to_kurbo();
             let patch_h = py1 - py0;
             let mini_bgra = mini_patch.as_ref().and_then(|patch| {
-                let mini_bytes = build_mini_pdf(&new_pdf, new_page, patch)?;
+                let (mini_bytes, _) = build_mini_pdf(&new_pdf, new_page, patch)?;
                 let mini_pdf = Pdf::new(mini_bytes).ok()?;
                 let mini_page = mini_pdf.pages().first()?;
                 let mini_cache = RenderCache::new();
@@ -804,7 +804,7 @@ fn build_delta_mini_template(
     } else {
         None
     };
-    let mini_bytes = build_mini_pdf(&new_pdf, new_page, &patch)?;
+    let (mini_bytes, len_pos) = build_mini_pdf(&new_pdf, new_page, &patch)?;
     // Find the unique `(<new_bytes>) Tj\n` placeholder inside the mini-PDF.
     let mut needle = Vec::with_capacity(hint.new_bytes.len() + 6);
     needle.push(b'(');
@@ -817,10 +817,6 @@ fn build_delta_mini_template(
     {
         return None;
     }
-    let len_pos = mini_bytes[..first]
-        .windows(11)
-        .rposition(|w| w == b"<< /Length ")?
-        + 11;
     let lit_start = first + 1;
     let lit_end = lit_start + hint.new_bytes.len();
     let base_stream_len = patch.stream.len() - hint.new_bytes.len();
@@ -1415,7 +1411,6 @@ fn extract_patch_layers(
     };
     let mut stack: Vec<(GState, MiniExtras<'_>)> = Vec::new();
     let mut stream = Vec::with_capacity(128);
-    stream.extend_from_slice(b"BT\n");
     let mut fonts: Vec<Vec<u8>> = Vec::new();
     let mut emitted = 0usize;
     let mut layered = false;
@@ -1553,6 +1548,8 @@ fn extract_patch_layers(
                     if !fonts.iter().any(|f| f == &fname) {
                         fonts.push(fname);
                     }
+                    // Restore default graphics and text state between reconstructed runs.
+                    stream.extend_from_slice(b"q\nBT\n");
                     if let Some(c) = extras.color_raw {
                         stream.extend_from_slice(c);
                         stream.push(b'\n');
@@ -1580,7 +1577,7 @@ fn extract_patch_layers(
                         .as_bytes(),
                     );
                     stream.extend_from_slice(stmt.raw);
-                    stream.push(b'\n');
+                    stream.extend_from_slice(b"\nET\nQ\n");
                     emitted += 1;
                 }
             }
@@ -1591,7 +1588,6 @@ fn extract_patch_layers(
     if (edited.is_some() && !saw_edit) || emitted == 0 || fonts.is_empty() || !stack.is_empty() {
         return None;
     }
-    stream.extend_from_slice(b"ET\n");
     Some((MiniPatch { stream, fonts }, layered))
 }
 
@@ -1616,7 +1612,7 @@ fn parse_do_xobject_name(raw: &[u8]) -> Option<Vec<u8>> {
 
 /// Assemble a minimal single-page PDF containing only the fonts referenced by
 /// `patch` (with their indirect object closures) and `patch.stream`.
-fn build_mini_pdf(pdf: &Pdf, page: &Page<'_>, patch: &MiniPatch) -> Option<Arc<Vec<u8>>> {
+fn build_mini_pdf(pdf: &Pdf, page: &Page<'_>, patch: &MiniPatch) -> Option<(Arc<Vec<u8>>, usize)> {
     let page_dict = page.raw();
     let media_box = page_dict
         .get_raw::<Object<'_>>(b"MediaBox")
@@ -1856,13 +1852,14 @@ fn build_mini_pdf(pdf: &Pdf, page: &Page<'_>, patch: &MiniPatch) -> Option<Arc<V
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
     );
     write_obj(&mut out, &mut offsets, 3, &page_body);
-    let mut content_obj = Vec::with_capacity(patch.stream.len() + 48);
-    content_obj.extend_from_slice(
-        format!("<< /Length {:>10} >>\nstream\n", patch.stream.len()).as_bytes(),
-    );
-    content_obj.extend_from_slice(&patch.stream);
-    content_obj.extend_from_slice(b"endstream");
-    write_obj(&mut out, &mut offsets, 4, &content_obj);
+    // Record the actual slot while writing the dictionary. Text literals
+    // in the stream can themselves contain dictionary-like byte sequences.
+    offsets[4] = out.len();
+    out.extend_from_slice(b"4 0 obj\n<< /Length ");
+    let len_pos = out.len();
+    out.extend_from_slice(format!("{:>10} >>\nstream\n", patch.stream.len()).as_bytes());
+    out.extend_from_slice(&patch.stream);
+    out.extend_from_slice(b"endstream\nendobj\n");
     for (id, body) in &serialized {
         write_obj(&mut out, &mut offsets, *id, body);
     }
@@ -1875,7 +1872,7 @@ fn build_mini_pdf(pdf: &Pdf, page: &Page<'_>, patch: &MiniPatch) -> Option<Arc<V
         format!("trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n")
             .as_bytes(),
     );
-    Some(Arc::new(out))
+    Some((Arc::new(out), len_pos))
 }
 
 fn inherited_dict_raw<'a>(
@@ -2611,7 +2608,7 @@ mod tests {
             stream: b"BT\n/F1 12 Tf\n1 0 0 1 30 390 Tm\n(Hello) Tj\nET\n".to_vec(),
             fonts: vec![b"F1".to_vec()],
         };
-        let mini = build_mini_pdf(&parsed_rot, &parsed_rot.pages()[0], &patch).unwrap();
+        let (mini, _) = build_mini_pdf(&parsed_rot, &parsed_rot.pages()[0], &patch).unwrap();
         assert!(
             mini.windows(b"/Rotate 90".len())
                 .any(|w| w == b"/Rotate 90"),
@@ -2625,6 +2622,62 @@ mod tests {
         let tr_stmts =
             split_content_statements(b"BT /F1 12 Tf 1 Tr 1 0 0 1 30 390 Tm (Hi) Tj ET").unwrap();
         assert!(extract_mini_patch(&tr_stmts, None, tf, 0.0, 450.0).is_none());
+    }
+
+    #[test]
+    fn cached_delta_keeps_length_like_text_and_restores_graphics_state() {
+        for first_run in [
+            "BT /F1 12 Tf 10 310 Td (<< /Length 1234567890) Tj ET",
+            "q 1 0 0 rg BT /F1 12 Tf 10 310 Td (Red) Tj ET Q",
+        ] {
+            let make = |line: &str| {
+                let body = format!("{first_run}\nBT /F1 12 Tf 180 310 Td ({line}) Tj ET\n");
+                Arc::new(pdf_test_fixture::document(&[
+                    "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+                    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+                    format!("<< /Length {:>10} >>\nstream\n{body}endstream", body.len()),
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+                ]))
+            };
+            let a = make("Black");
+            let b = make("Black b");
+            let c = make("Black longer");
+            let r = req(0);
+            let first = update_live_document(
+                Arc::new(RetainedPdf::Bytes(a.clone())),
+                LiveSnapshot {
+                    page_index: 0,
+                    request: r,
+                    previous: None,
+                },
+                1,
+            )
+            .unwrap()
+            .unwrap();
+            let start = a.windows(5).position(|w| w == b"Black").unwrap();
+            let hint = |prev_pdf, old_len, replacement: &str| refract_native::tex::PdfDeltaHint {
+                prev_pdf,
+                content_obj_id: 4,
+                str_start: start,
+                old_len,
+                new_bytes: replacement.as_bytes().to_vec(),
+            };
+            let second = apply_delta_sync(
+                &first.page,
+                &first.sizes,
+                b.clone(),
+                &hint(a, 5, "Black b"),
+                2,
+            )
+            .unwrap();
+            assert_matches_full(b.clone(), &second.page, r);
+            let third = second
+                .page
+                .try_cached_delta(c.clone(), &hint(b, 7, "Black longer"))
+                .unwrap();
+            assert_matches_full(c, &third.page, r);
+        }
     }
 
     #[test]
