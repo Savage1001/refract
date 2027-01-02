@@ -174,7 +174,7 @@ pub fn try_compile_sync_delta(
     projects_dir: &Path,
     project: &Project,
     relative: &str,
-    text: &str,
+    text: Arc<str>,
 ) -> Option<(RetainedPdf, Option<PdfDeltaHint>)> {
     live_preview::try_compile_delta_sync(projects_dir, project, relative, text)
 }

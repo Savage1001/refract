@@ -14,7 +14,7 @@ static POOL: [Slot; 2] = [const { Mutex::new(None) }; 2];
 const IDLE: Duration = Duration::from_secs(10);
 
 struct WorkerIoRequest {
-    text: String,
+    text: Arc<str>,
     prev_pdf: Option<Arc<Vec<u8>>>,
 }
 
@@ -202,6 +202,7 @@ struct Worker {
     dir: PathBuf,
     canonical_dir: PathBuf,
     root_dir_id: DirId,
+    settings_stamp: Option<FileStamp>,
     root: String,
     exe: PathBuf,
     files: Vec<(PathBuf, PathBuf)>,
@@ -273,6 +274,7 @@ pub(super) fn compile(
     let mut stamps = Vec::new();
     let mut dirs = Vec::new();
     let mut dir_ids = Vec::new();
+    let mut settings_stamp: Option<FileStamp> = None;
     #[cfg(windows)]
     let mut scan_buf = Vec::new();
     let key = if cfg!(any(windows, target_os = "macos")) {
@@ -295,6 +297,7 @@ pub(super) fn compile(
         &mut stamps,
         &mut dirs,
         &mut dir_ids,
+        Some(&mut settings_stamp),
         #[cfg(windows)]
         &mut scan_buf,
         None,
@@ -394,6 +397,7 @@ pub(super) fn compile(
             w._watcher = carried_watcher.0;
             w.watcher_dirty = carried_watcher.1;
         }
+        w.settings_stamp = settings_stamp;
         if let Some((_, hashes)) = fresh_snapshot {
             w.stamps = stamps;
             w.hashes = hashes;
@@ -453,6 +457,7 @@ pub(super) fn compile(
             dir: dir.into(),
             canonical_dir,
             root_dir_id,
+            settings_stamp,
             root: root.into(),
             exe: exe.path.clone(),
             files,
@@ -497,7 +502,7 @@ struct FastDeltaRequest {
     projects_dir: PathBuf,
     project: Project,
     relative: String,
-    text: String,
+    text: Arc<str>,
     deadline: Instant,
     reply_tx: mpsc::SyncSender<Option<(RetainedPdf, Option<PdfDeltaHint>)>>,
 }
@@ -547,7 +552,7 @@ pub(crate) fn try_compile_delta_sync(
     projects_dir: &Path,
     project: &Project,
     relative: &str,
-    text: &str,
+    text: Arc<str>,
 ) -> Option<(RetainedPdf, Option<PdfDeltaHint>)> {
     if STOP.load(Ordering::Acquire) || text.is_empty() || text.len() > 32 * 1024 * 1024 {
         return None;
@@ -564,7 +569,7 @@ pub(crate) fn try_compile_delta_sync(
         projects_dir: projects_dir.to_owned(),
         project: project.clone(),
         relative: relative.to_owned(),
-        text: text.to_owned(),
+        text,
         deadline,
         reply_tx,
     };
@@ -581,22 +586,19 @@ fn run_fast_delta_bg(req: &FastDeltaRequest) -> Option<(RetainedPdf, Option<PdfD
     if STOP.load(Ordering::Acquire) || Instant::now() >= req.deadline {
         return None;
     }
+    // `checked_project_directory` already confirms `!is_link` and `canonicalize() == dir`.
     let dir = checked_project_directory(&req.projects_dir, &req.project).ok()?;
-    let settings = read_build_settings(&dir, &req.project).ok()?;
-    if settings.engine != LatexEngine::BloodTex || req.relative != settings.root_file {
-        return None;
-    }
     let tools = TexToolchain::for_engine(LatexEngine::BloodTex).ok()?;
     let exe = tools.bloodtex().ok()?;
-    let canonical_dir = dir.canonicalize().ok()?;
     let mut guard = POOL.iter().find_map(|s| {
         s.try_lock().ok().filter(|g| {
             g.as_ref().is_some_and(|w| {
                 !w.in_flight
                     && w.dir == dir
-                    && w.canonical_dir == canonical_dir
+                    && w.canonical_dir == dir
                     && w.root == req.relative
                     && w.exe == exe.path
+                    && w.settings_stamp.is_some()
                     && w._watcher.is_some()
                     && !w.watcher_dirty.load(Ordering::Acquire)
             })
@@ -613,6 +615,7 @@ fn run_fast_delta_bg(req: &FastDeltaRequest) -> Option<(RetainedPdf, Option<PdfD
     let mut stamps = Vec::with_capacity(w.stamps.len());
     let mut dirs = Vec::with_capacity(w.dirs.len());
     let mut dir_ids = Vec::with_capacity(w.dir_ids.len());
+    let mut settings_stamp: Option<FileStamp> = None;
     #[cfg(windows)]
     let mut scan_buf = Vec::new();
     let cancel = AtomicBool::new(false);
@@ -627,6 +630,7 @@ fn run_fast_delta_bg(req: &FastDeltaRequest) -> Option<(RetainedPdf, Option<PdfD
         &mut stamps,
         &mut dirs,
         &mut dir_ids,
+        Some(&mut settings_stamp),
         #[cfg(windows)]
         &mut scan_buf,
         Some((req.deadline, 512, 32)),
@@ -634,6 +638,8 @@ fn run_fast_delta_bg(req: &FastDeltaRequest) -> Option<(RetainedPdf, Option<PdfD
     )
     .ok()??;
     if scanned_root_id != w.root_dir_id
+        || settings_stamp.is_none()
+        || settings_stamp != w.settings_stamp
         || w.files != files
         || w.dirs != dirs
         || w.dir_ids != dir_ids
@@ -644,13 +650,13 @@ fn run_fast_delta_bg(req: &FastDeltaRequest) -> Option<(RetainedPdf, Option<PdfD
         return None;
     }
     let remaining = req.deadline.checked_duration_since(Instant::now())?;
-    if remaining.is_zero() {
+    if STOP.load(Ordering::Acquire) || remaining.is_zero() {
         return None;
     }
     if w.io
         .req_tx
         .try_send(WorkerIoRequest {
-            text: req.text.clone(),
+            text: Arc::clone(&req.text),
             prev_pdf: w.prev_pdf.clone(),
         })
         .is_err()
@@ -739,7 +745,7 @@ fn exchange(w: &mut Worker, text: &str, cancel: &AtomicBool) -> io::Result<Retai
     let start = Instant::now();
     w.io.req_tx
         .try_send(WorkerIoRequest {
-            text: text.to_owned(),
+            text: Arc::from(text),
             prev_pdf: w.prev_pdf.clone(),
         })
         .map_err(|_| invalid("Preview worker closed"))?;
@@ -1101,6 +1107,7 @@ fn collect_live_tree(
     stamps: &mut Vec<Option<FileStamp>>,
     directories: &mut Vec<PathBuf>,
     dir_ids: &mut Vec<DirId>,
+    mut settings_stamp: Option<&mut Option<FileStamp>>,
     #[cfg(windows)] scan_buf: &mut Vec<u64>,
     limits: Option<(Instant, usize, usize)>,
     cancel: &AtomicBool,
@@ -1196,6 +1203,19 @@ fn collect_live_tree(
         }
         let name_str = name.to_str();
         if name_str.is_some_and(crate::ProjectFilePath::is_refract_reserved) {
+            if depth == 0
+                && !is_dir
+                && let Some(slot) = settings_stamp.as_mut()
+                && name_str.is_some_and(|n| {
+                    if fold_case {
+                        n.eq_ignore_ascii_case(".refract.json")
+                    } else {
+                        n == ".refract.json"
+                    }
+                })
+            {
+                **slot = stamp;
+            }
             continue;
         }
         let src_path = source_root.join(&name);
@@ -1225,6 +1245,7 @@ fn collect_live_tree(
                 stamps,
                 directories,
                 dir_ids,
+                None,
                 #[cfg(windows)]
                 scan_buf,
                 limits,
@@ -1425,6 +1446,7 @@ mod tests {
                 &mut stamps,
                 &mut dirs,
                 &mut dir_ids,
+                None,
                 #[cfg(windows)]
                 &mut scan_buf,
                 None,
@@ -1454,5 +1476,58 @@ mod tests {
         assert_eq!(files_a, files_b);
         assert!(stamps_b[0].is_some());
         assert_ne!(stamps_a[0], stamps_b[0]);
+    }
+
+    #[test]
+    fn collect_live_tree_tracks_settings_stamp() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = temp.path().join(".refract.json");
+        fs::write(&settings, br#"{"latexEngine":"bloodtex"}"#).unwrap();
+        let scan = |dir: &Path| {
+            let mut files = Vec::new();
+            let mut stamps = Vec::new();
+            let mut dirs = Vec::new();
+            let mut dir_ids = Vec::new();
+            let mut settings_stamp: Option<FileStamp> = None;
+            #[cfg(windows)]
+            let mut scan_buf = Vec::new();
+            let cancel = AtomicBool::new(false);
+            collect_live_tree(
+                dir,
+                Path::new(""),
+                Some(""),
+                0,
+                "",
+                "",
+                &mut files,
+                &mut stamps,
+                &mut dirs,
+                &mut dir_ids,
+                Some(&mut settings_stamp),
+                #[cfg(windows)]
+                &mut scan_buf,
+                None,
+                &cancel,
+            )
+            .unwrap();
+            assert!(
+                files.is_empty(),
+                ".refract.json must stay excluded from stage"
+            );
+            settings_stamp
+        };
+        let stamp_a = scan(temp.path()).expect("expected .refract.json stamp");
+        let orig_mtime = fs::metadata(&settings).unwrap().modified().unwrap();
+        let replacement = temp.path().join(".refract.json.new");
+        fs::write(&replacement, br#"{"latexEngine":"pdflatex"}"#).unwrap();
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        fs::rename(&replacement, &settings).unwrap();
+        let stamp_b = scan(temp.path()).expect("expected updated .refract.json stamp");
+        assert_ne!(stamp_a, stamp_b);
     }
 }
