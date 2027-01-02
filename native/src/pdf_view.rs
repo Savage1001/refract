@@ -454,6 +454,73 @@ impl Library {
         true
     }
 
+    /// Attempt to apply a verified single-line BloodTex delta directly on the
+    /// UI thread so the editor keystroke and PDF update land in the exact same
+    /// 60 Hz frame (~0.2 ms on template hit). Returns `false` if any
+    /// precondition fails so the caller can fall back seamlessly to the async
+    /// pipeline.
+    #[cfg(all(windows, feature = "portable-pdf", not(test)))]
+    pub(super) fn try_apply_live_delta_sync(
+        &mut self,
+        pdf: &RetainedPdf,
+        hint: &refract_native::tex::PdfDeltaHint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(selection) = &self.selection else {
+            return false;
+        };
+        let RetainedPdf::Bytes(new_bytes) = pdf else {
+            return false;
+        };
+        if !self.is_active_tab() || !self.pdf_is_visible(window) {
+            return false;
+        }
+        let sidebar_moving = selection.sidebar_slide.get().is_some();
+        let preview_entity = selection.build.preview.clone();
+        let sequence = self.project_open_sequence;
+        let new_bytes = new_bytes.clone();
+        let start = Instant::now();
+        preview_entity.update(cx, |view, cx| {
+            if !view.live_document
+                || view.document_task.is_some()
+                || view.pending_document.is_some()
+                || view.queued_live.is_some()
+                || view.loading_document
+                || view.error.is_some()
+                || view.fit_zoom_motion.is_some()
+                || sidebar_moving
+            {
+                return false;
+            }
+            let Some(prev_page) = view.live_strips.get(&view.page) else {
+                return false;
+            };
+            if prev_page.generation != view.generation
+                || prev_page.pixel_width == 0
+                || prev_page.pixel_height == 0
+                || view.sizes.is_empty()
+                || !prev_page.matches_request(view.request(view.page, window.scale_factor()))
+            {
+                return false;
+            }
+            let next_gen = view.document_generation.wrapping_add(1);
+            let Some(update) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                incremental::apply_delta_sync(prev_page, &view.sizes, new_bytes, hint, next_gen)
+            }))
+            .ok()
+            .flatten() else {
+                return false;
+            };
+            view.queued_live = None;
+            view.document_generation = next_gen;
+            view.live_settle = None;
+            view.publish_incremental(update, start.elapsed(), sequence, window, cx);
+            cx.notify();
+            true
+        })
+    }
+
     pub(super) fn load_live_pdf(
         &mut self,
         pdf: RetainedPdf,

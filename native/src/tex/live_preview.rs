@@ -118,11 +118,35 @@ pub fn preview_delta(pdf: &Arc<Vec<u8>>) -> Option<PdfDeltaHint> {
     })
 }
 
+#[cfg(feature = "desktop")]
+fn start_dir_watcher(dir: &Path) -> (Option<notify::RecommendedWatcher>, Arc<AtomicBool>) {
+    use notify::{RecursiveMode, Watcher};
+    let dirty = Arc::new(AtomicBool::new(false));
+    let flag = dirty.clone();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if res.is_ok() || res.is_err() {
+            flag.store(true, Ordering::Release);
+        }
+    })
+    .ok();
+    if let Some(ref mut w) = watcher
+        && w.watch(dir, RecursiveMode::Recursive).is_err()
+    {
+        dirty.store(true, Ordering::Release);
+        watcher = None;
+    }
+    (watcher, dirty)
+}
+
 struct Worker {
     child: Child,
     io: WorkerIo,
     hint: Option<PdfDeltaHint>,
     _stage: tempfile::TempDir,
+    #[cfg(feature = "desktop")]
+    _watcher: Option<notify::RecommendedWatcher>,
+    #[cfg(feature = "desktop")]
+    watcher_dirty: Arc<AtomicBool>,
     dir: PathBuf,
     canonical_dir: PathBuf,
     root: String,
@@ -171,6 +195,24 @@ pub(super) fn compile(
     let mut worker = guard
         .take()
         .filter(|w| w.dir == dir && w.root == root && w.exe == exe.path);
+    // Kernel watcher fast path: when the OS confirms zero filesystem events
+    // touched the project tree since the last snapshot, skip canonicalize()
+    // and the full directory walk completely.
+    #[cfg(feature = "desktop")]
+    let watcher_clean = worker
+        .as_ref()
+        .is_some_and(|w| w._watcher.is_some() && !w.watcher_dirty.load(Ordering::Acquire));
+    #[cfg(not(feature = "desktop"))]
+    let watcher_clean = false;
+    if watcher_clean {
+        let mut w = worker.unwrap();
+        let pdf = exchange(&mut w, text, cancel)?;
+        w.last = Instant::now();
+        if !STOP.load(Ordering::Acquire) && w.child.try_wait()?.is_none() {
+            *guard = Some(w);
+        }
+        return Ok((!cancel.load(Ordering::Relaxed)).then_some(pdf));
+    }
     let mut files = Vec::new();
     let mut stamps = Vec::new();
     let mut dirs = Vec::new();
@@ -181,6 +223,12 @@ pub(super) fn compile(
     };
     let prefix = key.rsplit_once('/').map_or("", |(p, _)| p);
     let canonical_dir = dir.canonicalize()?;
+    #[cfg(feature = "desktop")]
+    let pending_watcher = if worker.is_none() {
+        Some(start_dir_watcher(&canonical_dir))
+    } else {
+        None
+    };
     // Collect relative paths and WIN32_FIND_DATA stamps in one directory walk
     // so unchanged private-snapshot inputs skip canonicalize/open/read/hash.
     collect_live_tree(
@@ -262,6 +310,10 @@ pub(super) fn compile(
     }
     let started = worker.is_none();
     let mut w = if let Some(w) = worker {
+        #[cfg(feature = "desktop")]
+        if w._watcher.is_some() {
+            w.watcher_dirty.store(false, Ordering::Release);
+        }
         if let Some((_, hashes)) = fresh_snapshot {
             let mut w = w;
             w.stamps = stamps;
@@ -308,11 +360,18 @@ pub(super) fn compile(
                 let _ = child.kill();
                 let _ = child.wait();
             })?;
+        #[cfg(feature = "desktop")]
+        let (_watcher, watcher_dirty) =
+            pending_watcher.unwrap_or_else(|| start_dir_watcher(&canonical_dir));
         Worker {
             child,
             io,
             hint: None,
             _stage: stage,
+            #[cfg(feature = "desktop")]
+            _watcher,
+            #[cfg(feature = "desktop")]
+            watcher_dirty,
             hashes,
             dir: dir.into(),
             canonical_dir,
@@ -352,6 +411,47 @@ pub(super) fn compile(
         }
     }
     Ok((!cancel.load(Ordering::Relaxed)).then_some(pdf))
+}
+
+/// Non-blocking ultra-fast path for warm single-line BloodTex delta frames.
+/// Returns `Some((pdf, hint))` only when a warm worker is immediately free and
+/// the OS directory watcher confirms no files changed since the last snapshot.
+/// Never spawns a process or walks the filesystem.
+#[cfg(feature = "desktop")]
+pub(crate) fn try_compile_delta_sync(
+    dir: &Path,
+    tools: &TexToolchain,
+    root: &str,
+    text: &str,
+) -> Option<(RetainedPdf, Option<PdfDeltaHint>)> {
+    if STOP.load(Ordering::Acquire) || text.is_empty() || text.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let exe = tools.bloodtex().ok()?;
+    let mut guard = POOL.iter().find_map(|s| {
+        s.try_lock().ok().filter(|g| {
+            g.as_ref().is_some_and(|w| {
+                w.dir == dir
+                    && w.root == root
+                    && w.exe == exe.path
+                    && w._watcher.is_some()
+                    && !w.watcher_dirty.load(Ordering::Acquire)
+            })
+        })
+    })?;
+    let w = guard.as_mut()?;
+    let cancel = AtomicBool::new(false);
+    match exchange(w, text, &cancel) {
+        Ok(pdf) => {
+            w.last = Instant::now();
+            let hint = w.hint.clone();
+            Some((pdf, hint))
+        }
+        Err(_) => {
+            guard.take();
+            None
+        }
+    }
 }
 
 fn exchange(w: &mut Worker, text: &str, cancel: &AtomicBool) -> io::Result<RetainedPdf> {

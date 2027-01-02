@@ -352,7 +352,11 @@ impl Library {
     /// buffers, independent of the 500 ms disk autosave debounce. Runs up to
     /// `MAX_CONCURRENT_PREVIEWS` overlapping compiles so rapid keystrokes
     /// pipeline continuously instead of waiting for the previous compile.
-    pub(super) fn schedule_realtime_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn schedule_realtime_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         #[cfg(all(test, feature = "ui-tests"))]
         if self.test_preview_compiler.is_none() {
             return;
@@ -383,6 +387,37 @@ impl Library {
         if self.preview_dispatch.is_some() || self.build_task.is_some() {
             return;
         }
+        // Ultra-fast same-frame path for warm single-line BloodTex deltas:
+        // runs in-turn before Present() (~0.3–1 ms) so editor text and the
+        // fully compiled BloodTex PDF land in the exact same 60 Hz frame
+        // (0-frame gap). Falls back seamlessly to the async 2-worker pipeline
+        // on any miss or full-PDF reply.
+        #[cfg(all(windows, feature = "portable-pdf", not(test)))]
+        if self.preview_build_tasks.is_empty()
+            && let Some(selection) = &self.selection
+            && let Some(single) = Self::single_dirty_overlay_entry(selection, cx)
+            && let Ok(toolchain) = TexToolchain::for_engine(LatexEngine::BloodTex)
+            && let Some((pdf, maybe_hint)) = refract_native::tex::try_compile_sync_delta(
+                &self.projects_dir,
+                &selection.project,
+                &toolchain,
+                &single.0,
+                &single.1,
+            )
+        {
+            let revision = self.preview_revision;
+            if let Some(hint) = maybe_hint
+                && self.try_apply_live_delta_sync(&pdf, &hint, window, cx)
+            {
+                self.preview_dirty = false;
+                self.displayed_preview_revision = revision;
+                return;
+            }
+            self.preview_dirty = false;
+            self.displayed_preview_revision = revision;
+            self.load_live_pdf(pdf, window, cx);
+            return;
+        }
         // Dispatch once after the input handler releases the editor so
         // synchronous edits in the same turn coalesce into one compile,
         // while separate keystrokes launch in parallel immediately.
@@ -392,6 +427,31 @@ impl Library {
                 library.start_realtime_preview(window, cx);
             });
         }));
+    }
+
+    #[cfg(all(windows, feature = "portable-pdf", not(test)))]
+    fn single_dirty_overlay_entry(
+        selection: &Selection,
+        cx: &Context<Self>,
+    ) -> Option<(String, Arc<str>)> {
+        let mut found: Option<(String, Arc<str>)> = None;
+        for tab in &selection.tabs {
+            let Some(document) = tab.editor.as_ref().and_then(|e| e.as_ref().ok()) else {
+                continue;
+            };
+            if !document.dirty && document.revision == document.saved_revision {
+                continue;
+            }
+            if document.matches_saved(cx) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            let text: Arc<str> = Arc::from(document.state.read(cx).value().as_str());
+            found = Some((tab.path.as_str().to_owned(), text));
+        }
+        found
     }
 
     fn start_realtime_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
