@@ -232,6 +232,44 @@ struct CachedPage {
     raster: RasterizedPage,
 }
 
+#[cfg(all(windows, feature = "portable-pdf"))]
+pub(super) struct WarmPage {
+    page: incremental::IncrementalPage,
+    generation: u64,
+}
+
+#[cfg(all(windows, feature = "portable-pdf"))]
+pub(super) struct PreparedDelta {
+    update: incremental::IncrementalUpdate,
+    generation: u64,
+    pub(super) elapsed: std::time::Duration,
+}
+
+#[cfg(not(all(windows, feature = "portable-pdf")))]
+pub(super) type PreparedDelta = ();
+
+#[cfg(all(windows, feature = "portable-pdf"))]
+impl WarmPage {
+    // Only attempt a cache hit. Misses go to the normal document worker,
+    // which can safely build a new template without delaying compilation.
+    pub(super) fn prepare(self, pdf: &RetainedPdf) -> Option<PreparedDelta> {
+        let start = Instant::now();
+        let RetainedPdf::Bytes(bytes) = pdf else {
+            return None;
+        };
+        let hint = refract_native::tex::preview_delta(bytes)?;
+        let update = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.page.try_cached_delta(bytes.clone(), &hint)
+        }))
+        .ok()??;
+        Some(PreparedDelta {
+            update,
+            generation: self.generation,
+            elapsed: start.elapsed(),
+        })
+    }
+}
+
 enum PdfWork {
     ReadDocument(Arc<RetainedPdf>, Option<PageRequest>),
     #[cfg(all(windows, feature = "portable-pdf"))]
@@ -350,6 +388,70 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         self.load_pdf_result(result, false, window, cx);
+    }
+
+    #[cfg(all(windows, feature = "portable-pdf"))]
+    pub(super) fn warm_page(&self, window: &Window, cx: &App) -> Option<WarmPage> {
+        let selection = self.selection.as_ref()?;
+        let view = selection.build.preview.read(cx);
+        if !self.is_active_tab()
+            || !self.pdf_is_visible(window)
+            || !view.live_document
+            || view.document_task.is_some()
+            || view.pending_document.is_some()
+            || view.queued_live.is_some()
+            || view.loading_document
+            || view.error.is_some()
+            || view.fit_zoom_motion.is_some()
+            || selection.sidebar_slide.get().is_some()
+        {
+            return None;
+        }
+        let page = view.live_strips.get(&view.page)?;
+        if page.generation != view.generation
+            || page.mini_template.is_none()
+            || !page.matches_request(view.request(view.page, window.scale_factor()))
+        {
+            return None;
+        }
+        Some(WarmPage {
+            page: page.clone(),
+            generation: view.document_generation,
+        })
+    }
+
+    #[cfg(all(windows, feature = "portable-pdf"))]
+    pub(super) fn publish_warm_delta(
+        &self,
+        prepared: PreparedDelta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(current) = self.warm_page(window, cx) else {
+            return false;
+        };
+        if current.generation != prepared.generation
+            || current.page.current != prepared.update.page.current
+            || current.page.generation.wrapping_add(1) != prepared.update.page.generation
+        {
+            return false;
+        }
+        let Some(selection) = &self.selection else {
+            return false;
+        };
+        selection.build.preview.update(cx, |view, cx| {
+            view.document_generation = view.document_generation.wrapping_add(1);
+            view.live_settle = None;
+            view.publish_incremental(
+                prepared.update,
+                prepared.elapsed,
+                self.project_open_sequence,
+                window,
+                cx,
+            );
+            cx.notify();
+        });
+        true
     }
 
     pub(super) fn load_live_pdf(
@@ -973,44 +1075,17 @@ impl PdfViewport {
                             if preview.document_generation == document_generation =>
                         {
                             let toolbar_before = (preview.sizes.len(), preview.page);
-                            let document = inc.document.clone();
-                            let committed_page = inc.page.current;
-                            let elapsed = scheduled.elapsed();
-                            if preview.commit_incremental_document(inc, window) {
-                                preview.document_latency = Some(elapsed);
-                                preview.page_latency = Some((committed_page, elapsed));
-                                preview.committed_document_generation = document_generation;
-                                if preview.pending_document.is_none() {
-                                    let timer = cx
-                                        .background_executor()
-                                        .timer(std::time::Duration::from_millis(100));
-                                    let pdf = document.clone();
-                                    preview.live_settle =
-                                        Some(cx.spawn_in(window, async move |view, cx| {
-                                            timer.await;
-                                            let _ = view.update_in(cx, |view, window, cx| {
-                                                view.live_settle = None;
-                                                if view.document_generation == document_generation
-                                                    && view.owner_project_sequence(cx) == sequence
-                                                {
-                                                    view.load_links(window, cx, pdf, sequence);
-                                                    view.start_frame(
-                                                        window,
-                                                        cx,
-                                                        view.owner_visible(window, cx),
-                                                        view.owner_sidebar_moving(cx),
-                                                        sequence,
-                                                    );
-                                                }
-                                            });
-                                        }));
-                                }
-                                preview.document = Some(document);
-                                if (preview.sizes.len(), preview.page) != toolbar_before
-                                    && let Some(owner) = &preview.owner
-                                {
-                                    let _ = owner.update(cx, |_library, cx| cx.notify());
-                                }
+                            preview.publish_incremental(
+                                inc,
+                                scheduled.elapsed(),
+                                sequence,
+                                window,
+                                cx,
+                            );
+                            if (preview.sizes.len(), preview.page) != toolbar_before
+                                && let Some(owner) = &preview.owner
+                            {
+                                let _ = owner.update(cx, |_library, cx| cx.notify());
                             }
                         }
                         PdfUpdate::Document(document, sizes, links, reusable)
@@ -1617,6 +1692,50 @@ impl PdfViewport {
     #[cfg(all(test, feature = "ui-tests"))]
     fn set_document(&mut self, result: io::Result<Vec<PageSize>>, window: &mut Window) -> bool {
         self.commit_document(result, self.generation, &BTreeSet::new(), window)
+    }
+
+    #[cfg(all(windows, feature = "portable-pdf"))]
+    fn publish_incremental(
+        &mut self,
+        inc: incremental::IncrementalUpdate,
+        elapsed: std::time::Duration,
+        sequence: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let document = inc.document.clone();
+        let committed_page = inc.page.current;
+        let document_generation = self.document_generation;
+        if self.commit_incremental_document(inc, window) {
+            self.document_latency = Some(elapsed);
+            self.page_latency = Some((committed_page, elapsed));
+            self.committed_document_generation = document_generation;
+            if self.pending_document.is_none() {
+                let timer = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_millis(100));
+                let pdf = document.clone();
+                self.live_settle = Some(cx.spawn_in(window, async move |view, cx| {
+                    timer.await;
+                    let _ = view.update_in(cx, |view, window, cx| {
+                        view.live_settle = None;
+                        if view.document_generation == document_generation
+                            && view.owner_project_sequence(cx) == sequence
+                        {
+                            view.load_links(window, cx, pdf, sequence);
+                            view.start_frame(
+                                window,
+                                cx,
+                                view.owner_visible(window, cx),
+                                view.owner_sidebar_moving(cx),
+                                sequence,
+                            );
+                        }
+                    });
+                }));
+            }
+            self.document = Some(document);
+        }
     }
 
     #[cfg(all(windows, feature = "portable-pdf"))]
@@ -2241,7 +2360,14 @@ impl PdfViewport {
                         .get(&self.page)
                         .is_none_or(|frame| live_page.generation >= frame.generation)
             })
-            .map(|page| format!("{} \u{d7} {} px", page.pixel_width, page.pixel_height));
+            .map(|page| {
+                let mode = if page.mini_template.is_some() {
+                    " ? delta"
+                } else {
+                    ""
+                };
+                format!("{} \u{d7} {} px{mode}", page.pixel_width, page.pixel_height)
+            });
         #[cfg(not(all(windows, feature = "portable-pdf")))]
         let live_resolution: Option<String> = None;
         let resolution = live_resolution

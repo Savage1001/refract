@@ -18,7 +18,8 @@ use hayro::{
     render_into,
     vello_cpu::{
         Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit,
-        color::palette::css::WHITE, peniko::ImageAlphaType,
+        color::palette::css::{TRANSPARENT, WHITE},
+        peniko::ImageAlphaType,
     },
 };
 use hayro_syntax::{
@@ -59,6 +60,34 @@ pub(super) struct PageStrip {
     pub(super) image: Arc<RenderImage>,
 }
 
+/// Reusable ~3 KB single-line mini-PDF template cached on [`IncrementalPage`]
+/// so consecutive delta keystrokes skip parsing the full PDF, skip resource
+/// diffing, and skip re-decoding any background images touching the line.
+#[derive(Clone)]
+pub(super) struct MiniTemplate {
+    content_obj_id: usize,
+    old_str_start: usize,
+    old_str_len: usize,
+    /// Length of the literal that `suffix`'s baked `xref`/`startxref` offsets match.
+    template_str_len: usize,
+    base_transform: Affine,
+    py0: u32,
+    py1: u32,
+    /// Bytes of the ~3 KB mini-PDF before and after the editable literal text.
+    prefix: Arc<[u8]>,
+    suffix: Arc<[u8]>,
+    /// Fixed 10-char right-aligned `/Length` value slot inside `prefix`.
+    len_pos: usize,
+    /// Stream length corresponding to an empty `()` literal.
+    base_stream_len: usize,
+    /// Content stream object id inside the mini-PDF (always `4`).
+    mini_obj_id: usize,
+    /// Optional cached background band for `[py0, py1)` when an image XObject
+    /// sits strictly *behind* the edited text op (e.g. `/Im1` at y=513.00).
+    /// `None` means the band has pure-text/white background.
+    bg_band: Option<Arc<Vec<u8>>>,
+}
+
 /// Cached tiled representation of a single live-preview PDF page.
 #[derive(Clone)]
 pub(super) struct IncrementalPage {
@@ -72,6 +101,44 @@ pub(super) struct IncrementalPage {
     /// Retained PDF bytes this page was last rendered from, used to verify
     /// resource equality and diff content streams on the next edit.
     pub(super) source: Arc<Vec<u8>>,
+    sizes: Arc<[PageSize]>,
+    pub(super) mini_template: Option<Arc<MiniTemplate>>,
+}
+
+impl IncrementalPage {
+    pub(super) fn matches_request(&self, request: PageRequest) -> bool {
+        self.sizes.get(self.current as usize).is_some_and(|size| {
+            refract_native::pdf_raster::page_layout(size.width, size.height, request).is_ok_and(
+                |layout| {
+                    self.pixel_width == layout.pixel_width
+                        && self.pixel_height == layout.pixel_height
+                        && self.width == layout.width
+                        && self.height == layout.height
+                },
+            )
+        })
+    }
+
+    pub(super) fn try_cached_delta(
+        &self,
+        bytes: Arc<Vec<u8>>,
+        hint: &refract_native::tex::PdfDeltaHint,
+    ) -> Option<IncrementalUpdate> {
+        let tpl = self.mini_template.as_ref()?;
+        if tpl.content_obj_id != hint.content_obj_id
+            || tpl.old_str_start != hint.str_start
+            || tpl.old_str_len != hint.old_len
+        {
+            return None;
+        }
+        apply_delta_sync(
+            self,
+            &self.sizes,
+            bytes,
+            hint,
+            self.generation.wrapping_add(1),
+        )
+    }
 }
 
 /// Snapshot captured on the UI thread before dispatching an incremental live
@@ -112,6 +179,17 @@ pub(super) fn update_live_document(
         return Ok(None);
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // A verified D frame only changes one literal. Reuse the page tree
+        // when the exact base and the current viewport still match.
+        if let Some(prev) = snapshot.previous.as_ref()
+            && prev.current == snapshot.page_index
+            && let Some(hint) = refract_native::tex::preview_delta(&new_bytes)
+            && prev.matches_request(snapshot.request)
+            && let Some(update) =
+                apply_delta_sync(prev, &prev.sizes, new_bytes.clone(), &hint, next_generation)
+        {
+            return Some(update);
+        }
         let new_pdf = Pdf::new(new_bytes.clone()).ok()?;
         let pages = new_pdf.pages();
         if pages.is_empty() {
@@ -200,7 +278,7 @@ pub(super) fn update_live_document(
                 * new_page.initial_transform(true).to_kurbo();
             let patch_h = py1 - py0;
             let mini_bgra = mini_patch.as_ref().and_then(|patch| {
-                let mini_bytes = build_mini_pdf(&new_pdf, new_page, patch)?;
+                let (mini_bytes, _) = build_mini_pdf(&new_pdf, new_page, patch)?;
                 let mini_pdf = Pdf::new(mini_bytes).ok()?;
                 let mini_page = mini_pdf.pages().first()?;
                 let mini_cache = RenderCache::new();
@@ -344,8 +422,8 @@ pub(super) fn update_live_document(
 
         Some(IncrementalUpdate {
             document,
-            sizes,
             page: IncrementalPage {
+                sizes: Arc::from(sizes.as_slice()),
                 generation: next_generation,
                 current,
                 width: layout.width,
@@ -354,7 +432,9 @@ pub(super) fn update_live_document(
                 pixel_height: layout.pixel_height,
                 strips,
                 source: new_bytes.clone(),
+                mini_template: None,
             },
+            sizes,
             replaced_images,
             #[cfg(test)]
             dirty_strips: dirty_count,
@@ -363,6 +443,410 @@ pub(super) fn update_live_document(
         })
     }));
     Ok(result.ok().flatten())
+}
+
+/// Update for a verified single-string `D` delta
+/// frame from BloodTex.
+///
+/// On template hit,
+/// splices the new literal directly into the cached ~3 KB mini-PDF, rasterizes
+/// only `[py0, py1)` with `hayro`, composites over `bg_band` if present, and
+/// patches the affected strip(s) without parsing either full PDF.
+///
+/// On first edit to a line (template miss), builds and caches the template
+/// once (including `bg_band` if an image XObject sits strictly behind the
+/// edited text op). Returns `None` on any unsupported case so the caller falls
+/// back cleanly to the normal incremental or full path.
+pub(super) fn apply_delta_sync(
+    prev: &IncrementalPage,
+    sizes: &[PageSize],
+    new_bytes: Arc<Vec<u8>>,
+    hint: &refract_native::tex::PdfDeltaHint,
+    next_generation: u64,
+) -> Option<IncrementalUpdate> {
+    if !Arc::ptr_eq(&prev.source, &hint.prev_pdf) || !is_safe_pdf_literal(&hint.new_bytes) {
+        return None;
+    }
+    let end = hint.str_start.checked_add(hint.new_bytes.len())?;
+    if new_bytes.get(hint.str_start.checked_sub(1)?) != Some(&b'(')
+        || new_bytes.get(hint.str_start..end)? != hint.new_bytes
+        || !new_bytes.get(end..)?.starts_with(b") Tj")
+    {
+        return None;
+    }
+    let strip_ranges = compute_strip_ranges(prev.pixel_height);
+    if prev.strips.len() != strip_ranges.len() {
+        return None;
+    }
+    let tpl = if let Some(existing) = prev.mini_template.as_ref()
+        && existing.content_obj_id == hint.content_obj_id
+        && existing.old_str_start == hint.str_start
+        && existing.old_str_len == hint.old_len
+    {
+        existing.clone()
+    } else {
+        build_delta_mini_template(prev, &new_bytes, hint)?
+    };
+    let patch_h = tpl.py1.checked_sub(tpl.py0)?;
+    if patch_h == 0 || patch_h > 256 {
+        return None;
+    }
+    let mini_bytes = splice_mini_template(&tpl, &hint.new_bytes)?;
+    let mini_pdf = Pdf::new(mini_bytes).ok()?;
+    let mini_page = mini_pdf.pages().first()?;
+    let interp = InterpreterSettings::default();
+    let settings = RenderSettings::default();
+    let mini_cache = RenderCache::new();
+    let mut patch_bgra = with_worker_resources(|resources| {
+        if tpl.bg_band.is_some() {
+            render_strip_bgra_with_bg(
+                mini_page,
+                &mini_cache,
+                &interp,
+                &settings,
+                resources,
+                tpl.base_transform,
+                prev.pixel_width as u16,
+                tpl.py0,
+                patch_h as u16,
+                false,
+            )
+        } else {
+            render_strip_bgra(
+                mini_page,
+                &mini_cache,
+                &interp,
+                &settings,
+                resources,
+                tpl.base_transform,
+                prev.pixel_width as u16,
+                tpl.py0,
+                patch_h as u16,
+            )
+        }
+    });
+    if let Some(bg) = tpl.bg_band.as_deref() {
+        if bg.len() != patch_bgra.len() {
+            return None;
+        }
+        let mut composited = bg.clone();
+        blend_premul_over_opaque_bgra(&mut composited, &patch_bgra);
+        patch_bgra = composited;
+    }
+    let row_bytes = prev.pixel_width as usize * 4;
+    let mut strips = prev.strips.clone();
+    let mut replaced_images = Vec::new();
+    let mut dirty_count = 0usize;
+    let mut reused_count = 0usize;
+    for (idx, &(sy, sh)) in strip_ranges.iter().enumerate() {
+        let ov0 = sy.max(tpl.py0);
+        let ov1 = (sy + sh).min(tpl.py1);
+        if ov1 <= ov0 {
+            reused_count += 1;
+            continue;
+        }
+        let old_bytes = prev.strips[idx].image.as_bytes(0)?;
+        let dst_off = (ov0 - sy) as usize * row_bytes;
+        let src_off = (ov0 - tpl.py0) as usize * row_bytes;
+        let copy_len = (ov1 - ov0) as usize * row_bytes;
+        if old_bytes[dst_off..dst_off + copy_len] == patch_bgra[src_off..src_off + copy_len] {
+            reused_count += 1;
+            continue;
+        }
+        let mut updated = old_bytes.to_vec();
+        updated[dst_off..dst_off + copy_len]
+            .copy_from_slice(&patch_bgra[src_off..src_off + copy_len]);
+        let buffer = RgbaImage::from_raw(prev.pixel_width, sh, updated)?;
+        replaced_images.push(prev.strips[idx].image.clone());
+        strips[idx] = PageStrip {
+            y_logical: prev.strips[idx].y_logical,
+            height_logical: prev.strips[idx].height_logical,
+            image: asset_image::frame_image_bgra(buffer),
+        };
+        dirty_count += 1;
+    }
+    let _ = (dirty_count, reused_count);
+    let mut next_tpl = (*tpl).clone();
+    next_tpl.old_str_len = hint.new_bytes.len();
+    Some(IncrementalUpdate {
+        document: Arc::new(RetainedPdf::Bytes(new_bytes.clone())),
+        sizes: sizes.to_vec(),
+        page: IncrementalPage {
+            generation: next_generation,
+            sizes: prev.sizes.clone(),
+            current: prev.current,
+            width: prev.width,
+            height: prev.height,
+            pixel_width: prev.pixel_width,
+            pixel_height: prev.pixel_height,
+            strips,
+            source: new_bytes,
+            mini_template: Some(Arc::new(next_tpl)),
+        },
+        replaced_images,
+        #[cfg(test)]
+        dirty_strips: dirty_count,
+        #[cfg(test)]
+        reused_strips: reused_count,
+    })
+}
+
+fn is_safe_pdf_literal(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() <= 256
+        && bytes
+            .iter()
+            .all(|&b| (b' '..=b'~').contains(&b) && !matches!(b, b'(' | b')' | b'\\'))
+}
+
+#[inline]
+fn blend_premul_over_opaque_bgra(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        let sa = s[3];
+        if sa == 0 {
+            continue;
+        }
+        if sa == 255 {
+            *d = *s;
+            continue;
+        }
+        let inv = 255 - sa as u16;
+        d[0] = s[0].saturating_add(((d[0] as u16 * inv + 127) / 255) as u8);
+        d[1] = s[1].saturating_add(((d[1] as u16 * inv + 127) / 255) as u8);
+        d[2] = s[2].saturating_add(((d[2] as u16 * inv + 127) / 255) as u8);
+        d[3] = 255;
+    }
+}
+
+fn splice_mini_template(tpl: &MiniTemplate, new_bytes: &[u8]) -> Option<Arc<Vec<u8>>> {
+    let mut out = Vec::with_capacity(tpl.prefix.len() + new_bytes.len() + tpl.suffix.len());
+    out.extend_from_slice(&tpl.prefix);
+    out.extend_from_slice(new_bytes);
+    out.extend_from_slice(&tpl.suffix);
+    let stream_len = tpl.base_stream_len + new_bytes.len();
+    let len_str = stream_len.to_string();
+    if len_str.len() > 10 || tpl.len_pos + 10 > out.len() {
+        return None;
+    }
+    out[tpl.len_pos..tpl.len_pos + 10].fill(b' ');
+    let start_digits = tpl.len_pos + 10 - len_str.len();
+    out[start_digits..tpl.len_pos + 10].copy_from_slice(len_str.as_bytes());
+    let delta: i64 = new_bytes.len() as i64 - tpl.template_str_len as i64;
+    if delta != 0 {
+        let sx_search = out.len().saturating_sub(128);
+        let sx_pos = out[sx_search..]
+            .windows(10)
+            .position(|w| w == b"startxref\n")
+            .map(|o| sx_search + o + 10)?;
+        let sx_end = out[sx_pos..]
+            .windows(6)
+            .position(|w| w == b"\n%%EOF")
+            .map(|o| sx_pos + o)?;
+        let old_xref = std::str::from_utf8(&out[sx_pos..sx_end])
+            .ok()?
+            .parse::<i64>()
+            .ok()?;
+        let new_xref = usize::try_from(old_xref + delta).ok()?;
+        if out.get(new_xref..new_xref + 7) != Some(b"xref\n0 ") {
+            return None;
+        }
+        let count_end = out[new_xref + 7..].iter().position(|&b| b == b'\n')? + new_xref + 7;
+        let obj_count = std::str::from_utf8(&out[new_xref + 7..count_end])
+            .ok()?
+            .parse::<usize>()
+            .ok()?;
+        let entries_start = count_end + 1;
+        for obj in (tpl.mini_obj_id + 1)..obj_count {
+            let off_pos = entries_start + obj * 20;
+            if off_pos + 10 > out.len() {
+                return None;
+            }
+            let old_off = std::str::from_utf8(&out[off_pos..off_pos + 10])
+                .ok()?
+                .parse::<i64>()
+                .ok()?;
+            let mut v = usize::try_from(old_off + delta).ok()?;
+            for p in (off_pos..off_pos + 10).rev() {
+                out[p] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+        }
+        let new_sx_str = new_xref.to_string();
+        if new_sx_str.len() == sx_end - sx_pos {
+            out[sx_pos..sx_end].copy_from_slice(new_sx_str.as_bytes());
+        } else {
+            out.splice(sx_pos..sx_end, new_sx_str.bytes());
+        }
+    }
+    Some(Arc::new(out))
+}
+
+fn build_delta_mini_template(
+    prev: &IncrementalPage,
+    new_bytes: &Arc<Vec<u8>>,
+    hint: &refract_native::tex::PdfDeltaHint,
+) -> Option<Arc<MiniTemplate>> {
+    let old_pdf = Pdf::new(hint.prev_pdf.clone()).ok()?;
+    let new_pdf = Pdf::new(new_bytes.clone()).ok()?;
+    let old_page = old_pdf.pages().get(prev.current as usize)?;
+    let new_page = new_pdf.pages().get(prev.current as usize)?;
+    // Verify the edited content stream object belongs to the currently displayed page.
+    let contents_ref = new_page.raw().get_raw::<Object<'_>>(b"Contents")?;
+    let MaybeRef::Ref(obj_ref) = contents_ref else {
+        return None;
+    };
+    if obj_ref.obj_number as usize != hint.content_obj_id {
+        return None;
+    }
+    let (pw, _ph) = new_page.render_dimensions();
+    let base_transform = Affine::scale(f64::from(prev.pixel_width) / f64::from(pw))
+        * new_page.initial_transform(true).to_kurbo();
+    let old_bytes = old_page.page_stream()?;
+    let new_stream = new_page.page_stream()?;
+    if old_bytes.len() > MAX_CONTENT_STREAM_BYTES || new_stream.len() > MAX_CONTENT_STREAM_BYTES {
+        return None;
+    }
+    let old_stmts = split_content_statements(old_bytes)?;
+    let new_stmts = split_content_statements(new_stream)?;
+    if old_stmts.len() != new_stmts.len() {
+        return None;
+    }
+    let mut prefix = 0usize;
+    while prefix < old_stmts.len() && old_stmts[prefix].raw == new_stmts[prefix].raw {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    let max_suffix = old_stmts.len() - prefix;
+    while suffix < max_suffix
+        && old_stmts[old_stmts.len() - 1 - suffix].raw
+            == new_stmts[new_stmts.len() - 1 - suffix].raw
+    {
+        suffix += 1;
+    }
+    if prefix + suffix + 1 != new_stmts.len() || new_stmts[prefix].op != b"Tj" {
+        return None;
+    }
+    let mut dirty_ranges = Vec::new();
+    let (old_end, old_stack) = trace_dirty_range(
+        &old_stmts,
+        prefix,
+        prefix + 1,
+        base_transform,
+        &mut dirty_ranges,
+    )?;
+    let (new_end, new_stack) = trace_dirty_range(
+        &new_stmts,
+        prefix,
+        prefix + 1,
+        base_transform,
+        &mut dirty_ranges,
+    )?;
+    if old_end != new_end || old_stack != new_stack {
+        return None;
+    }
+    let max_y = prev.pixel_height as f64;
+    let mut py0 = prev.pixel_height;
+    let mut py1 = 0u32;
+    for (y0, y1) in dirty_ranges {
+        let min_px = y0.min(y1).floor().max(0.0);
+        let max_px = y0.max(y1).ceil().min(max_y);
+        if max_px > min_px {
+            py0 = py0.min(min_px as u32);
+            py1 = py1.max(max_px as u32);
+        }
+    }
+    if py1 <= py0 || py1 - py0 > 256 {
+        return None;
+    }
+    // Check if an image XObject sits strictly before the edited text op in `[py0, py1)`.
+    let resources = new_page
+        .raw()
+        .get::<Dict<'_>>(b"Resources")
+        .or_else(|| inherited_dict(&new_pdf, new_page.raw(), b"Resources"));
+    let xobjects = resources
+        .as_ref()
+        .and_then(|r| r.get::<Dict<'_>>(b"XObject"));
+    let (patch, had_bg_image) = extract_patch_layers(
+        &new_stmts,
+        xobjects.as_ref(),
+        Some(prefix),
+        base_transform,
+        f64::from(py0),
+        f64::from(py1),
+    )?;
+    // If an image sat behind the edited line, render the background band ONCE
+    // with the edited literal blanked to `()`.
+    let bg_band = if had_bg_image {
+        let blank_bytes = blank_pdf_literal(new_bytes, hint.str_start, hint.new_bytes.len())?;
+        let blank_pdf = Pdf::new(blank_bytes).ok()?;
+        let blank_page = blank_pdf.pages().get(prev.current as usize)?;
+        let cache = RenderCache::new();
+        let interp = InterpreterSettings::default();
+        let settings = RenderSettings::default();
+        Some(Arc::new(with_worker_resources(|resources| {
+            render_strip_bgra(
+                blank_page,
+                &cache,
+                &interp,
+                &settings,
+                resources,
+                base_transform,
+                prev.pixel_width as u16,
+                py0,
+                (py1 - py0) as u16,
+            )
+        })))
+    } else {
+        None
+    };
+    let (mini_bytes, len_pos) = build_mini_pdf(&new_pdf, new_page, &patch)?;
+    // Find the unique `(<new_bytes>) Tj\n` placeholder inside the mini-PDF.
+    let mut needle = Vec::with_capacity(hint.new_bytes.len() + 6);
+    needle.push(b'(');
+    needle.extend_from_slice(&hint.new_bytes);
+    needle.extend_from_slice(b") Tj\n");
+    let first = mini_bytes.windows(needle.len()).position(|w| w == needle)?;
+    if mini_bytes[first + 1..]
+        .windows(needle.len())
+        .any(|w| w == needle)
+    {
+        return None;
+    }
+    let lit_start = first + 1;
+    let lit_end = lit_start + hint.new_bytes.len();
+    let base_stream_len = patch.stream.len() - hint.new_bytes.len();
+    Some(Arc::new(MiniTemplate {
+        content_obj_id: hint.content_obj_id,
+        old_str_start: hint.str_start,
+        old_str_len: hint.new_bytes.len(),
+        template_str_len: hint.new_bytes.len(),
+        base_transform,
+        py0,
+        py1,
+        prefix: mini_bytes[..lit_start].into(),
+        suffix: mini_bytes[lit_end..].into(),
+        len_pos,
+        base_stream_len,
+        mini_obj_id: 4,
+        bg_band,
+    }))
+}
+
+// Keep the stream length and all file offsets intact by padding after ().
+fn blank_pdf_literal(pdf: &[u8], start: usize, len: usize) -> Option<Arc<Vec<u8>>> {
+    let end = start.checked_add(len)?;
+    if pdf.get(start.checked_sub(1)?) != Some(&b'(') || pdf.get(end) != Some(&b')') {
+        return None;
+    }
+    let mut out = pdf.to_vec();
+    out[start..=end].fill(b' ');
+    out[start] = b')';
+    Some(Arc::new(out))
 }
 
 /// Render a full single page via `hayro` (used for cold live renders or
@@ -431,6 +915,33 @@ fn render_strip_bgra<'a>(
     y_px: u32,
     height: u16,
 ) -> Vec<u8> {
+    render_strip_bgra_with_bg(
+        page,
+        cache,
+        interp,
+        settings,
+        resources,
+        base_transform,
+        width,
+        y_px,
+        height,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_strip_bgra_with_bg<'a>(
+    page: &'a Page<'a>,
+    cache: &RenderCache<'a>,
+    interp: &InterpreterSettings,
+    settings: &RenderSettings,
+    resources: &mut Resources,
+    base_transform: Affine,
+    width: u16,
+    y_px: u32,
+    height: u16,
+    opaque_white: bool,
+) -> Vec<u8> {
     let transform = Affine::translate((0.0, -f64::from(y_px))) * base_transform;
     let mut context = RenderContext::new(width, height);
     render_into(page, cache, interp, settings, &mut context, transform);
@@ -440,7 +951,7 @@ fn render_strip_bgra<'a>(
         &mut pixmap,
         resources,
         RasterizerSettings {
-            target_init: TargetInit::Clear(WHITE),
+            target_init: TargetInit::Clear(if opaque_white { WHITE } else { TRANSPARENT }),
             ..Default::default()
         },
     );
@@ -876,6 +1387,17 @@ fn extract_mini_patch(
     py0: f64,
     py1: f64,
 ) -> Option<MiniPatch> {
+    extract_patch_layers(stmts, xobjects, None, base_transform, py0, py1).map(|(patch, _)| patch)
+}
+
+fn extract_patch_layers(
+    stmts: &[Stmt<'_>],
+    xobjects: Option<&Dict<'_>>,
+    edited: Option<usize>,
+    base_transform: Affine,
+    py0: f64,
+    py1: f64,
+) -> Option<(MiniPatch, bool)> {
     let mut state = GState::default();
     let mut extras = MiniExtras {
         font_raw: None,
@@ -889,12 +1411,13 @@ fn extract_mini_patch(
     };
     let mut stack: Vec<(GState, MiniExtras<'_>)> = Vec::new();
     let mut stream = Vec::with_capacity(128);
-    stream.extend_from_slice(b"BT\n");
     let mut fonts: Vec<Vec<u8>> = Vec::new();
     let mut emitted = 0usize;
+    let mut layered = false;
+    let mut saw_edit = false;
 
     let mut advanced = false;
-    for stmt in stmts {
+    for (idx, stmt) in stmts.iter().enumerate() {
         // Absolute Tm cannot reproduce a cursor advanced by earlier glyphs.
         match stmt.op {
             b"BT" | b"Tm" | b"Td" | b"TD" | b"T*" => advanced = false,
@@ -936,7 +1459,11 @@ fn extract_mini_patch(
                 let y_min = ys.into_iter().fold(f64::INFINITY, f64::min);
                 let y_max = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
                 if y_max > py0 && y_min < py1 {
-                    return None;
+                    // Above-text images and ambiguous drawing order require a full render.
+                    if idx >= edited? || emitted != 0 {
+                        return None;
+                    }
+                    layered = true;
                 }
             }
             b"BT" => {
@@ -1008,11 +1535,21 @@ fn extract_mini_patch(
                     if !state.in_text || matches!(stmt.op, b"'" | b"\"") || extras.tr_strokes {
                         return None;
                     }
+                    if edited == Some(idx) {
+                        saw_edit = true;
+                    } else if layered {
+                        if saw_edit {
+                            return None;
+                        }
+                        continue;
+                    }
                     let fraw = extras.font_raw?;
                     let fname = parse_font_name(fraw)?;
                     if !fonts.iter().any(|f| f == &fname) {
                         fonts.push(fname);
                     }
+                    // Restore default graphics and text state between reconstructed runs.
+                    stream.extend_from_slice(b"q\nBT\n");
                     if let Some(c) = extras.color_raw {
                         stream.extend_from_slice(c);
                         stream.push(b'\n');
@@ -1040,7 +1577,7 @@ fn extract_mini_patch(
                         .as_bytes(),
                     );
                     stream.extend_from_slice(stmt.raw);
-                    stream.push(b'\n');
+                    stream.extend_from_slice(b"\nET\nQ\n");
                     emitted += 1;
                 }
             }
@@ -1048,11 +1585,10 @@ fn extract_mini_patch(
             _ => return None,
         }
     }
-    if emitted == 0 || fonts.is_empty() || !stack.is_empty() {
+    if (edited.is_some() && !saw_edit) || emitted == 0 || fonts.is_empty() || !stack.is_empty() {
         return None;
     }
-    stream.extend_from_slice(b"ET\n");
-    Some(MiniPatch { stream, fonts })
+    Some((MiniPatch { stream, fonts }, layered))
 }
 
 fn parse_font_name(raw: &[u8]) -> Option<Vec<u8>> {
@@ -1076,7 +1612,7 @@ fn parse_do_xobject_name(raw: &[u8]) -> Option<Vec<u8>> {
 
 /// Assemble a minimal single-page PDF containing only the fonts referenced by
 /// `patch` (with their indirect object closures) and `patch.stream`.
-fn build_mini_pdf(pdf: &Pdf, page: &Page<'_>, patch: &MiniPatch) -> Option<Arc<Vec<u8>>> {
+fn build_mini_pdf(pdf: &Pdf, page: &Page<'_>, patch: &MiniPatch) -> Option<(Arc<Vec<u8>>, usize)> {
     let page_dict = page.raw();
     let media_box = page_dict
         .get_raw::<Object<'_>>(b"MediaBox")
@@ -1316,12 +1852,14 @@ fn build_mini_pdf(pdf: &Pdf, page: &Page<'_>, patch: &MiniPatch) -> Option<Arc<V
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
     );
     write_obj(&mut out, &mut offsets, 3, &page_body);
-    let mut content_obj = Vec::with_capacity(patch.stream.len() + 48);
-    content_obj
-        .extend_from_slice(format!("<< /Length {} >>\nstream\n", patch.stream.len()).as_bytes());
-    content_obj.extend_from_slice(&patch.stream);
-    content_obj.extend_from_slice(b"endstream");
-    write_obj(&mut out, &mut offsets, 4, &content_obj);
+    // Record the actual slot while writing the dictionary. Text literals
+    // in the stream can themselves contain dictionary-like byte sequences.
+    offsets[4] = out.len();
+    out.extend_from_slice(b"4 0 obj\n<< /Length ");
+    let len_pos = out.len();
+    out.extend_from_slice(format!("{:>10} >>\nstream\n", patch.stream.len()).as_bytes());
+    out.extend_from_slice(&patch.stream);
+    out.extend_from_slice(b"endstream\nendobj\n");
     for (id, body) in &serialized {
         write_obj(&mut out, &mut offsets, *id, body);
     }
@@ -1334,7 +1872,7 @@ fn build_mini_pdf(pdf: &Pdf, page: &Page<'_>, patch: &MiniPatch) -> Option<Arc<V
         format!("trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n")
             .as_bytes(),
     );
-    Some(Arc::new(out))
+    Some((Arc::new(out), len_pos))
 }
 
 fn inherited_dict_raw<'a>(
@@ -2070,7 +2608,7 @@ mod tests {
             stream: b"BT\n/F1 12 Tf\n1 0 0 1 30 390 Tm\n(Hello) Tj\nET\n".to_vec(),
             fonts: vec![b"F1".to_vec()],
         };
-        let mini = build_mini_pdf(&parsed_rot, &parsed_rot.pages()[0], &patch).unwrap();
+        let (mini, _) = build_mini_pdf(&parsed_rot, &parsed_rot.pages()[0], &patch).unwrap();
         assert!(
             mini.windows(b"/Rotate 90".len())
                 .any(|w| w == b"/Rotate 90"),
@@ -2084,5 +2622,183 @@ mod tests {
         let tr_stmts =
             split_content_statements(b"BT /F1 12 Tf 1 Tr 1 0 0 1 30 390 Tm (Hi) Tj ET").unwrap();
         assert!(extract_mini_patch(&tr_stmts, None, tf, 0.0, 450.0).is_none());
+    }
+
+    #[test]
+    fn cached_delta_keeps_length_like_text_and_restores_graphics_state() {
+        for first_run in [
+            "BT /F1 12 Tf 10 310 Td (<< /Length 1234567890) Tj ET",
+            "q 1 0 0 rg BT /F1 12 Tf 10 310 Td (Red) Tj ET Q",
+        ] {
+            let make = |line: &str| {
+                let body = format!("{first_run}\nBT /F1 12 Tf 180 310 Td ({line}) Tj ET\n");
+                Arc::new(pdf_test_fixture::document(&[
+                    "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+                    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+                    format!("<< /Length {:>10} >>\nstream\n{body}endstream", body.len()),
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+                ]))
+            };
+            let a = make("Black");
+            let b = make("Black b");
+            let c = make("Black longer");
+            let r = req(0);
+            let first = update_live_document(
+                Arc::new(RetainedPdf::Bytes(a.clone())),
+                LiveSnapshot {
+                    page_index: 0,
+                    request: r,
+                    previous: None,
+                },
+                1,
+            )
+            .unwrap()
+            .unwrap();
+            let start = a.windows(5).position(|w| w == b"Black").unwrap();
+            let hint = |prev_pdf, old_len, replacement: &str| refract_native::tex::PdfDeltaHint {
+                prev_pdf,
+                content_obj_id: 4,
+                str_start: start,
+                old_len,
+                new_bytes: replacement.as_bytes().to_vec(),
+            };
+            let second = apply_delta_sync(
+                &first.page,
+                &first.sizes,
+                b.clone(),
+                &hint(a, 5, "Black b"),
+                2,
+            )
+            .unwrap();
+            assert_matches_full(b.clone(), &second.page, r);
+            let third = second
+                .page
+                .try_cached_delta(c.clone(), &hint(b, 7, "Black longer"))
+                .unwrap();
+            assert_matches_full(c, &third.page, r);
+        }
+    }
+
+    #[test]
+    fn layered_mini_template_matches_full_render_with_overlapping_image() {
+        let img_pixels = b"\x7f\x00\x00\x00\x7f\x00\x00\x00\x7f\x7f\x7f\x00";
+        let make_overlap_pdf = |line: &str| {
+            // Place a 2x2 image right underneath/touching the edited line's descender.
+            let s0 = format!(
+                "q 120 0 0 80 20 230 cm /Im1 Do Q\nBT\n/F1 12 Tf\n1 0 0 1 30 310 Tm\n({line}) Tj\nET\n"
+            );
+            let objects: [String; 7] = [
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> /Contents 4 0 R >>".into(),
+                format!("<< /Length {:>10} >>\nstream\n{s0}endstream", s0.len()),
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+                format!(
+                    "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n{}endstream",
+                    img_pixels.len(),
+                    std::str::from_utf8(img_pixels).unwrap()
+                ),
+                "<< >>".into(),
+            ];
+            Arc::new(pdf_test_fixture::document(&objects))
+        };
+        let pdf_a = make_overlap_pdf("Typing a");
+        let pdf_b = make_overlap_pdf("Typing ab");
+        let pdf_c = make_overlap_pdf("Typing abcde");
+        let r = req(0);
+        let first = update_live_document(
+            Arc::new(RetainedPdf::Bytes(pdf_a.clone())),
+            LiveSnapshot {
+                page_index: 0,
+                request: r,
+                previous: None,
+            },
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        let start_b = pdf_a
+            .windows(b"Typing a".len())
+            .position(|w| w == b"Typing a")
+            .unwrap();
+        let hint_b = refract_native::tex::PdfDeltaHint {
+            prev_pdf: pdf_a,
+            content_obj_id: 4,
+            str_start: start_b,
+            old_len: b"Typing a".len(),
+            new_bytes: b"Typing ab".to_vec(),
+        };
+        let mut stale = hint_b.clone();
+        stale.prev_pdf = Arc::new((*hint_b.prev_pdf).clone());
+        assert!(apply_delta_sync(&first.page, &first.sizes, pdf_b.clone(), &stale, 2).is_none());
+        let second = apply_delta_sync(&first.page, &first.sizes, pdf_b.clone(), &hint_b, 2)
+            .expect("expected layered template creation");
+        assert!(
+            second
+                .page
+                .mini_template
+                .as_ref()
+                .is_some_and(|t| t.bg_band.is_some()),
+            "expected cached background band when image overlaps edited line"
+        );
+        let assert_close_to_full =
+            |pdf_bytes: Arc<Vec<u8>>, page: &IncrementalPage, r: PageRequest| {
+                let full = render_full_page_for_test(pdf_bytes, r).unwrap();
+                let full_bytes = full.image.as_bytes(0).unwrap();
+                let mut stitched = Vec::with_capacity(full_bytes.len());
+                for strip in &page.strips {
+                    stitched.extend_from_slice(strip.image.as_bytes(0).unwrap());
+                }
+                assert_eq!(stitched.len(), full_bytes.len());
+                let mut max_diff = 0u8;
+                let mut diff_count = 0usize;
+                for (i, (&a, &b)) in stitched.iter().zip(full_bytes.iter()).enumerate() {
+                    let d = a.abs_diff(b);
+                    if d > max_diff {
+                        max_diff = d;
+                    }
+                    if d > 1 && diff_count < 8 {
+                        eprintln!("px diff byte={i} got={a} exp={b} diff={d}");
+                        diff_count += 1;
+                    }
+                }
+                assert!(
+                    max_diff <= 1,
+                    "layered mini template max channel diff={max_diff}"
+                );
+            };
+        assert_close_to_full(pdf_b.clone(), &second.page, r);
+
+        // Reuse the cached template with a longer string (tests xref shift!).
+        let hint_c = refract_native::tex::PdfDeltaHint {
+            prev_pdf: pdf_b,
+            content_obj_id: 4,
+            str_start: start_b,
+            old_len: b"Typing ab".len(),
+            new_bytes: b"Typing abcde".to_vec(),
+        };
+        assert!(second.page.matches_request(r));
+        assert!(!second.page.matches_request(PageRequest {
+            width: Some(123.),
+            ..r
+        }));
+        let mut wrong_line = hint_c.clone();
+        wrong_line.str_start += 1;
+        assert!(
+            second
+                .page
+                .try_cached_delta(pdf_c.clone(), &wrong_line)
+                .is_none()
+        );
+        let third = second
+            .page
+            .try_cached_delta(pdf_c.clone(), &hint_c)
+            .expect("expected cached layered template hit");
+        assert!(Arc::ptr_eq(
+            &second.page.mini_template.as_ref().unwrap().suffix,
+            &third.page.mini_template.as_ref().unwrap().suffix,
+        ));
+        assert_close_to_full(pdf_c, &third.page, r);
     }
 }
