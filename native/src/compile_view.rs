@@ -44,6 +44,11 @@ pub(super) struct RunningBuild {
     _banner_delay: Task<()>,
 }
 
+type PreviewCompletion = (
+    io::Result<Option<refract_native::tex::RetainedPdf>>,
+    Option<super::pdf_view::PreparedDelta>,
+);
+
 pub(super) struct RunningPreview {
     started: Instant,
     revision: u64,
@@ -291,7 +296,7 @@ impl Library {
                             &project_id,
                             sequence,
                             revision,
-                            Ok(None),
+                            (Ok(None), None),
                             window,
                             cx,
                         );
@@ -435,6 +440,12 @@ impl Library {
         let cancel = Arc::new(AtomicBool::new(false));
         let run_cancel = cancel.clone();
         let (finished_sender, finished) = async_channel::bounded(1);
+        #[cfg(all(windows, feature = "portable-pdf"))]
+        let warm = if self.preview_build_tasks.is_empty() && overlay.len() == 1 {
+            self.warm_page(window, cx)
+        } else {
+            None
+        };
         let started = Instant::now();
         let compile = cx.background_executor().spawn(async move {
             #[cfg(all(test, feature = "ui-tests"))]
@@ -452,8 +463,21 @@ impl Library {
                         &run_cancel,
                     )
                 });
+            // Fuse a warm cache hit into the compile completion, with no
+            // editor-thread wait and no second foreground/background round trip.
+            #[cfg(all(windows, feature = "portable-pdf"))]
+            let prepared = warm.and_then(|page| {
+                if started.elapsed() > Duration::from_millis(4)
+                    || run_cancel.load(Ordering::Relaxed)
+                {
+                    return None;
+                }
+                page.prepare(result.as_ref().ok()?.as_ref()?)
+            });
+            #[cfg(not(all(windows, feature = "portable-pdf")))]
+            let prepared = None;
             finished_sender.close();
-            result
+            (result, prepared)
         });
         let task = cx.spawn_in(window, async move |library, cx| {
             let result = compile.await;
@@ -476,7 +500,7 @@ impl Library {
         id: &str,
         sequence: u64,
         revision: u64,
-        result: io::Result<Option<refract_native::tex::RetainedPdf>>,
+        (result, prepared): PreviewCompletion,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -485,6 +509,14 @@ impl Library {
             .iter()
             .find(|task| task.revision == revision)
             .map(|task| task.started.elapsed());
+        #[cfg(all(windows, feature = "portable-pdf"))]
+        let latency = latency.map(|total| {
+            total.saturating_sub(
+                prepared
+                    .as_ref()
+                    .map_or(Duration::ZERO, |delta| delta.elapsed),
+            )
+        });
         self.preview_build_tasks
             .retain(|preview| preview.revision != revision);
         let newer_than_saved = is_newer_revision(revision, self.saved_build_revision);
@@ -528,7 +560,17 @@ impl Library {
                     preview.cancel();
                 }
             }
-            self.load_live_pdf(pdf, window, cx);
+            #[cfg(all(windows, feature = "portable-pdf"))]
+            let published =
+                prepared.is_some_and(|delta| self.publish_warm_delta(delta, window, cx));
+            #[cfg(not(all(windows, feature = "portable-pdf")))]
+            let published = {
+                let _ = prepared;
+                false
+            };
+            if !published {
+                self.load_live_pdf(pdf, window, cx);
+            }
         }
         if self.preview_dirty
             && self.build_task.is_none()
@@ -1479,7 +1521,7 @@ mod tests {
         // and immediately launches a preview with the newest buffer ("XY...").
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                view.finish_realtime_preview(&id, sequence, 0, Ok(None), window, cx);
+                view.finish_realtime_preview(&id, sequence, 0, (Ok(None), None), window, cx);
             });
         });
         cx.run_until_parked();
@@ -1593,7 +1635,7 @@ mod tests {
         let pdf2 = refract_native::tex::disk_pdf_fixture(b"%PDF-rev2\n").unwrap();
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                view.finish_realtime_preview(&id, sequence, 2, Ok(Some(pdf2)), window, cx);
+                view.finish_realtime_preview(&id, sequence, 2, (Ok(Some(pdf2)), None), window, cx);
                 assert_eq!(view.displayed_preview_revision, 2);
                 assert_eq!(
                     view.selection
@@ -1625,7 +1667,7 @@ mod tests {
         let pdf1 = refract_native::tex::disk_pdf_fixture(b"%PDF-rev1\n").unwrap();
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                view.finish_realtime_preview(&id, sequence, 1, Ok(Some(pdf1)), window, cx);
+                view.finish_realtime_preview(&id, sequence, 1, (Ok(Some(pdf1)), None), window, cx);
                 assert_eq!(view.displayed_preview_revision, 2);
                 assert_eq!(
                     view.selection

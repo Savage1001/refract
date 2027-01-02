@@ -13,9 +13,115 @@ type Slot = Mutex<Option<Worker>>;
 static POOL: [Slot; 2] = [const { Mutex::new(None) }; 2];
 const IDLE: Duration = Duration::from_secs(10);
 
+struct WorkerIoRequest {
+    text: String,
+    prev_pdf: Option<Arc<Vec<u8>>>,
+}
+
+enum WorkerIoReply {
+    Full(Arc<Vec<u8>>),
+    Delta(Arc<Vec<u8>>, PdfDeltaHint),
+    Err(io::Error),
+}
+
+/// Metadata identifying the exact single-string edit performed by a `D` delta
+/// frame so the incremental PDF renderer can skip full document diffing and
+/// reuse its cached single-line mini-PDF template.
+#[derive(Clone)]
+pub struct PdfDeltaHint {
+    pub prev_pdf: Arc<Vec<u8>>,
+    pub content_obj_id: usize,
+    pub str_start: usize,
+    pub old_len: usize,
+    pub new_bytes: Vec<u8>,
+}
+
+struct WorkerIo {
+    req_tx: mpsc::SyncSender<WorkerIoRequest>,
+    res_rx: mpsc::Receiver<WorkerIoReply>,
+}
+
+fn spawn_worker_io(
+    mut stdin: std::process::ChildStdin,
+    stdout: ChildStdout,
+) -> io::Result<WorkerIo> {
+    let (req_tx, req_rx) = mpsc::sync_channel::<WorkerIoRequest>(1);
+    let (res_tx, res_rx) = mpsc::sync_channel::<WorkerIoReply>(1);
+    thread::Builder::new()
+        .name("bloodtex-io".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(req) = req_rx.recv() {
+                let reply = (|| -> io::Result<WorkerIoReply> {
+                    write!(stdin, "{:08}", req.text.len())?;
+                    stdin.write_all(req.text.as_bytes())?;
+                    stdin.flush()?;
+                    let mut header = String::new();
+                    reader.by_ref().take(128).read_line(&mut header)?;
+                    let line = header
+                        .strip_suffix('\n')
+                        .ok_or_else(|| invalid("Invalid preview frame"))?;
+                    if let Some(rest) = line.strip_prefix('D') {
+                        let prev = req
+                            .prev_pdf
+                            .ok_or_else(|| invalid("Unexpected preview delta"))?;
+                        let delta = parse_pdf_delta_header(rest)?;
+                        let mut patch = vec![0u8; delta.new_len];
+                        reader.read_exact(&mut patch)?;
+                        let out = Arc::new(apply_pdf_delta(&prev, &delta, &patch)?);
+                        let hint = PdfDeltaHint {
+                            prev_pdf: prev,
+                            content_obj_id: delta.content_obj_id,
+                            str_start: delta.str_start,
+                            old_len: delta.old_len,
+                            new_bytes: patch,
+                        };
+                        Ok(WorkerIoReply::Delta(out, hint))
+                    } else {
+                        let size = line
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| (5..=64 * 1024 * 1024).contains(n))
+                            .ok_or_else(|| invalid("Invalid preview frame"))?;
+                        let mut bytes = vec![0; size];
+                        reader.read_exact(&mut bytes)?;
+                        if !bytes.starts_with(b"%PDF-") {
+                            return Err(invalid("Invalid preview PDF"));
+                        }
+                        Ok(WorkerIoReply::Full(Arc::new(bytes)))
+                    }
+                })();
+                let msg = match reply {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        let _ = res_tx.send(WorkerIoReply::Err(err));
+                        break;
+                    }
+                };
+                if res_tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        })?;
+    Ok(WorkerIo { req_tx, res_rx })
+}
+
+// Metadata is opportunistic. Never wait for a busy worker or reuse a
+// hint from a different compile, even if the PDF bytes happen to match.
+pub fn preview_delta(pdf: &Arc<Vec<u8>>) -> Option<PdfDeltaHint> {
+    POOL.iter().find_map(|slot| {
+        let guard = slot.try_lock().ok()?;
+        let worker = guard.as_ref()?;
+        Arc::ptr_eq(worker.prev_pdf.as_ref()?, pdf)
+            .then(|| worker.hint.clone())
+            .flatten()
+    })
+}
+
 struct Worker {
     child: Child,
-    reader: BufReader<ChildStdout>,
+    io: WorkerIo,
+    hint: Option<PdfDeltaHint>,
     _stage: tempfile::TempDir,
     dir: PathBuf,
     canonical_dir: PathBuf,
@@ -197,10 +303,15 @@ pub(super) fn compile(
             command.creation_flags(0x08000000);
         }
         let mut child = command.spawn()?;
-        let reader = BufReader::new(child.stdout.take().unwrap());
+        let io = spawn_worker_io(child.stdin.take().unwrap(), child.stdout.take().unwrap())
+            .inspect_err(|_| {
+                let _ = child.kill();
+                let _ = child.wait();
+            })?;
         Worker {
             child,
-            reader,
+            io,
+            hint: None,
             _stage: stage,
             hashes,
             dir: dir.into(),
@@ -244,66 +355,36 @@ pub(super) fn compile(
 }
 
 fn exchange(w: &mut Worker, text: &str, cancel: &AtomicBool) -> io::Result<RetainedPdf> {
-    let mut pipe = w.child.stdin.take().unwrap();
-    let input = &mut pipe;
-    let reader = &mut w.reader;
-    let prev_pdf = w.prev_pdf.clone();
     let start = Instant::now();
-    let pdf = thread::scope(|scope| {
-        let (tx, rx) = mpsc::channel();
-        scope.spawn(move || {
-            let result = (|| -> io::Result<_> {
-                write!(input, "{:08}", text.len())?;
-                input.write_all(text.as_bytes())?;
-                let mut header = String::new();
-                reader.by_ref().take(128).read_line(&mut header)?;
-                let line = header
-                    .strip_suffix('\n')
-                    .ok_or_else(|| invalid("Invalid preview frame"))?;
-                let arc = if let Some(rest) = line.strip_prefix('D') {
-                    let prev = prev_pdf
-                        .as_deref()
-                        .ok_or_else(|| invalid("Unexpected preview delta"))?;
-                    let delta = parse_pdf_delta_header(rest)?;
-                    let mut patch = vec![0u8; delta.new_len];
-                    reader.read_exact(&mut patch)?;
-                    Arc::new(apply_pdf_delta(prev, &delta, &patch)?)
-                } else {
-                    let size = line
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|n| (5..=64 * 1024 * 1024).contains(n))
-                        .ok_or_else(|| invalid("Invalid preview frame"))?;
-                    let mut bytes = vec![0; size];
-                    reader.read_exact(&mut bytes)?;
-                    if !bytes.starts_with(b"%PDF-") {
-                        return Err(invalid("Invalid preview PDF"));
-                    }
-                    Arc::new(bytes)
-                };
-                Ok(arc)
-            })();
-            let _ = tx.send(result);
-        });
-        loop {
-            match rx.recv_timeout(Duration::from_millis(10)) {
-                Ok(result) => break result,
-                Err(mpsc::RecvTimeoutError::Timeout)
-                    if !STOP.load(Ordering::Acquire)
-                        && !cancel.load(Ordering::Relaxed)
-                        && start.elapsed() < Duration::from_secs(10) =>
-                {
-                    continue;
-                }
-                _ => {
-                    let _ = w.child.kill();
-                    break Err(invalid("Preview interrupted"));
-                }
+    w.io.req_tx
+        .try_send(WorkerIoRequest {
+            text: text.to_owned(),
+            prev_pdf: w.prev_pdf.clone(),
+        })
+        .map_err(|_| invalid("Preview worker closed"))?;
+    let (pdf, hint) = loop {
+        match w.io.res_rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(WorkerIoReply::Full(bytes)) => break (bytes, None),
+            Ok(WorkerIoReply::Delta(bytes, hint)) => break (bytes, Some(hint)),
+            Ok(WorkerIoReply::Err(err)) => {
+                let _ = w.child.kill();
+                return Err(err);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if !STOP.load(Ordering::Acquire)
+                    && !cancel.load(Ordering::Relaxed)
+                    && start.elapsed() < Duration::from_secs(10) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                let _ = w.child.kill();
+                return Err(invalid("Preview interrupted"));
             }
         }
-    })?;
+    };
     w.prev_pdf = Some(Arc::clone(&pdf));
-    w.child.stdin = Some(pipe);
+    w.hint = hint;
     Ok(RetainedPdf::Bytes(pdf))
 }
 

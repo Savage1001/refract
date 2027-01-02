@@ -24,6 +24,7 @@ mod build_cache;
 mod chapters;
 pub mod diagnostics;
 mod live_preview;
+pub use live_preview::{PdfDeltaHint, preview_delta};
 pub(crate) mod process;
 pub mod synctex;
 #[cfg(test)]
