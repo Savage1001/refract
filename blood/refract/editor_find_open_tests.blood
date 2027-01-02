@@ -1,0 +1,10 @@
+namespace refract
+
+test "ports editor find open state and selected query seeding" {
+    let selection = EditorFindRange { start: 6, end: 12 }
+    assert editor_find_open_projection(false, true, selection, "needle").is_none()
+    assert editor_find_open_projection(true, false, selection, "needle") is .Some(projection) && projection.visible && projection.anchor == 6 && projection.query_seed.is_none()
+    assert editor_find_open_projection(true, true, EditorFindRange { start: 6, end: 6 }, "needle") is .Some(projection) && projection.anchor == 6 && projection.query_seed.is_none()
+    assert editor_find_open_projection(true, true, selection, "needle\nother") is .Some(projection) && projection.query_seed.is_none()
+    assert editor_find_open_projection(true, true, selection, "needle") is .Some(projection) && projection.visible && projection.anchor == 6 && projection.query_seed is .Some(text) && text == "needle"
+}

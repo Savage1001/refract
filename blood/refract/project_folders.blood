@@ -1,0 +1,1686 @@
+namespace refract
+
+// Pure in-memory projections of native/src/project_folders_view.rs.
+// GPUI folders, windows, persistence, and painting are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderSlideProjection {
+    start: f32,
+    from: f32,
+    expanded: bool,
+    paused_at: Option<f32>,
+}
+
+// Pure ProjectFolderSlide::openness; holding/resuming and folder painting are not implied.
+priv fn project_folder_slide_openness(slide: ProjectFolderSlideProjection, now: f32) -> Option<f32> {
+    let sample_at: f32 = now
+    if slide.paused_at is .Some(paused) { sample_at = paused }
+    let progress = workspace_layout_progress(slide.start, sample_at)
+    if progress is .Some(value) {
+        let to: f32 = if slide.expanded { 1.0 } else { 0.0 }
+        .Some(slide.from + (to - slide.from) * value)
+    } else {
+        .None
+    }
+}
+
+// Pure ProjectFolderSlide::hold; no mutable folder or window state is implied.
+priv fn project_folder_slide_hold(paused_at: Option<f32>, frame_time: f32) -> Option<f32> {
+    if paused_at.is_none() { return .Some(frame_time) }
+    paused_at
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectFolderSlideResumeProjection {
+    resumed: bool,
+    start: f32,
+    paused_at: Option<f32>,
+}
+
+// Pure ProjectFolderSlide::resume decisions; App time and mutable folder state are not implied.
+priv fn project_folder_slide_resume(start: f32, paused_at: Option<f32>, now: f32) -> ProjectFolderSlideResumeProjection {
+    let .Some(paused) = paused_at else {
+        return ProjectFolderSlideResumeProjection { resumed: false, start: start, paused_at: .None }
+    }
+    let elapsed: f32 = if now > paused { now - paused } else { 0.0 }
+    ProjectFolderSlideResumeProjection {
+        resumed: true,
+        start: start + elapsed,
+        paused_at: .None,
+    }
+}
+
+priv fn project_folder_position(ids: Vec<str>, id: str) -> Option<u64> {
+    let index: u64 = 0
+    for entry in ids {
+        if entry == id { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+priv fn project_folder_remove(mut result: Vec<str>, index: u64) -> Option<str> {
+    try { .Some(result.remove(index)?) } catch { std.NotFound { .. } => .None }
+}
+
+// Pure ProjectFolders::reorder projection; persisted order and GPUI drag state are not implied.
+priv fn project_folder_reorder_projection(
+    order: Vec<str>,
+    source: str,
+    target: str,
+    same_parent: bool
+) -> Option<Vec<str>> {
+    if !same_parent { return .None }
+    let .Some(from) = project_folder_position(order, source) else { return .None }
+    let .Some(to) = project_folder_position(order, target) else { return .None }
+    let result = order.clone()
+    let .Some(moved) = project_folder_remove(mut result, from) else { return .None }
+    result.insert(to, moved)?? ()
+    .Some(result)
+}
+
+// Pure ProjectFolders::folder_path projection; folder files and GPUI state are not implied.
+priv fn project_folder_path(names: std.Map<str, str>, parents: std.Map<str, str>, id: str) -> Vec<str> {
+    if !names.contains_str(id) { return [] }
+    let path = loop (current: str = id.clone(), path: Vec<str> = []) {
+        if path.contains(current) { break path }
+        path.push(current.clone())
+        let parent = parents.lookup_str(current)
+        if parent is .Some(next) {
+            continue(next, path)
+        } else {
+            break path
+        }
+    }
+    path.reverse()
+    path
+}
+
+// Pure ProjectFolders::display_path projection; no folder file or window state is implied.
+priv fn project_folder_display_path(names: std.Map<str, str>, parents: std.Map<str, str>, id: str) -> Option<str> {
+    let path = project_folder_path(names, parents, id)
+    let labels: Vec<str> = []
+    for folder_id in path {
+        let .Some(label) = names.lookup_str(folder_id) else { return .None }
+        labels.push(label)
+    }
+    .Some(std.text.join(labels, " / "))
+}
+
+priv fn project_folder_nesting_conflict(names: std.Map<str, str>, parents: std.Map<str, str>, source: str, target: str) -> bool {
+    let .Some(source_name) = names.lookup_str(source) else { return false }
+    let folded_source = source_name.lower()
+    for entry in names.entries() {
+        let id = entry.0.clone()
+        let name = entry.1.clone()
+        if id != source {
+            let parent = parents.lookup_str(id)
+            if parent is .Some(parent_id) {
+                if parent_id == target && name.lower() == folded_source { return true }
+            }
+        }
+    }
+    false
+}
+
+// Pure ProjectFolders::can_nest projection; drag mutation and persisted parents are not implied.
+priv fn project_folder_can_nest(names: std.Map<str, str>, parents: std.Map<str, str>, source: str, target: str) -> bool {
+    if !names.contains_str(source) || !names.contains_str(target) { return false }
+    let target_path = project_folder_path(names, parents, target)
+    if target_path.contains(source) { return false }
+    !project_folder_nesting_conflict(names, parents, source, target)
+}
+
+priv fn project_folder_rendered_level(
+    ordered: Vec<str>,
+    parents: std.Map<str, str>,
+    members: std.Map<str, str>,
+    visible: Vec<str>,
+    expanded: std.Set<str>,
+    parent: Option<str>
+) -> Vec<str> {
+    let result: Vec<str> = []
+    for id in ordered {
+        let folder_parent = parents.lookup_str(id)
+        let at_parent = false
+        if parent is .Some(expected) {
+            if folder_parent is .Some(actual) { at_parent = actual == expected }
+        } else {
+            at_parent = folder_parent.is_none()
+        }
+        if !at_parent || !expanded.contains_str(id) { continue }
+        let nested = project_folder_rendered_level(ordered, parents, members, visible, expanded, .Some(id.clone()))
+        for nested_id in nested { result.push(nested_id.clone()) }
+        for project_id in visible {
+            let member = members.lookup_str(project_id)
+            if member is .Some(folder) {
+                if folder == id { result.push(project_id.clone()) }
+            }
+        }
+    }
+    result
+}
+
+// Pure rendered-order projection with caller-supplied sorted folder ids;
+// ordered_folders sorting, GPUI state, and painting are not implied.
+priv fn project_folder_rendered_order_projection(
+    ordered: Vec<str>,
+    parents: std.Map<str, str>,
+    members: std.Map<str, str>,
+    visible: Vec<str>,
+    expanded: std.Set<str>,
+    searching: bool
+) -> Vec<str> {
+    if searching { return visible.clone() }
+    let result = project_folder_rendered_level(ordered, parents, members, visible, expanded, .None)
+    for project_id in visible {
+        if members.contains_str(project_id) { continue }
+        result.push(project_id.clone())
+    }
+    result
+}
+
+@derive(std.Eq)
+priv struct ProjectFolderOrderedRow {
+    id: str,
+    name: str,
+}
+
+priv fn project_folder_ordered_compare(left: ProjectFolderOrderedRow, right: ProjectFolderOrderedRow, order: Vec<str>) -> std.Ordering {
+    let left_rank = project_folder_position(order, left.id)?? std.u64.MAX
+    let right_rank = project_folder_position(order, right.id)?? std.u64.MAX
+    if left_rank < right_rank { return .Less }
+    if left_rank > right_rank { return .Greater }
+    let folded = std.text.cmp(left.name.lower(), right.name.lower())
+    if folded != .Equal { return folded }
+    std.text.cmp(left.id, right.id)
+}
+
+// Pure ProjectFolders::ordered_folders projection; it returns ids for rendered-order integration.
+priv fn project_folder_ordered_ids(names: std.Map<str, str>, order: Vec<str>) -> Vec<str> {
+    let rows: Vec<ProjectFolderOrderedRow> = []
+    for entry in names.entries() {
+        rows.push(ProjectFolderOrderedRow { id: entry.0.clone(), name: entry.1.clone() })
+    }
+    rows.sort_by({ (left: ProjectFolderOrderedRow, right: ProjectFolderOrderedRow) -> std.Ordering => project_folder_ordered_compare(left, right, order) })
+    let ids: Vec<str> = []
+    for row in rows { ids.push(row.id.clone()) }
+    ids
+}
+
+// Pure rendered-order integration using the sorted folder ids; GPUI state and painting are not implied.
+priv fn project_folder_rendered_order_from_catalog(
+    names: std.Map<str, str>,
+    order: Vec<str>,
+    parents: std.Map<str, str>,
+    members: std.Map<str, str>,
+    visible: Vec<str>,
+    expanded: std.Set<str>,
+    searching: bool
+) -> Vec<str> {
+    let ordered = project_folder_ordered_ids(names, order)
+    project_folder_rendered_order_projection(ordered, parents, members, visible, expanded, searching)
+}
+
+// Pure ProjectFolders::read_from_path catalog recovery; file reads and persistence are not implied.
+priv struct ProjectFolderCatalogRecovery {
+    members: std.Map<str, str>,
+    parents: std.Map<str, str>,
+}
+
+priv fn project_folder_id_compare(left: str, right: str) -> std.Ordering {
+    std.text.cmp(left, right)
+}
+
+priv fn project_folder_sorted_ids(names: std.Map<str, str>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for entry in names.entries() {
+        ids.push(entry.0.clone())
+    }
+    ids.sort_by({ (left: str, right: str) -> std.Ordering => project_folder_id_compare(left, right) })
+    ids
+}
+
+priv fn project_folder_catalog_recovery(
+    names: std.Map<str, str>,
+    members: std.Map<str, str>,
+    parents: std.Map<str, str>
+) -> ProjectFolderCatalogRecovery {
+    let recovered_members = std.Map<str, str>.new()
+    for entry in members.entries() {
+        let project_id = entry.0.clone()
+        let folder = entry.1.clone()
+        if names.contains_str(folder) {
+            recovered_members.insert_str_view(project_id, folder)
+        }
+    }
+    let recovered_parents = std.Map<str, str>.new()
+    for entry in parents.entries() {
+        let child = entry.0.clone()
+        let parent = entry.1.clone()
+        if names.contains_str(child) && names.contains_str(parent) {
+            recovered_parents.insert_str_view(child, parent)
+        }
+    }
+    // BTreeMap key order is the native cycle-repair traversal order.
+    for id in project_folder_sorted_ids(names) {
+        let path = project_folder_path(names, recovered_parents, id)
+        if path.len() > 0 {
+            let first = path[0].clone()
+            if recovered_parents.contains_str(first) {
+                let _removed = recovered_parents.remove(first)
+            }
+        }
+    }
+    ProjectFolderCatalogRecovery { members: recovered_members, parents: recovered_parents }
+}
+
+// Pure ProjectDropTarget membership-change projection; drag state, painting, and persistence are not implied.
+@derive(std.Eq)
+priv enum ProjectFolderDropTarget {
+    Library,
+    Folder(str),
+}
+
+priv fn project_folder_target_changes_membership(current: Option<str>, target: ProjectFolderDropTarget) -> bool {
+    match target {
+        .Library => current.is_some(),
+        .Folder(folder) => {
+            if current is .Some(current_folder) { current_folder != folder } else { true }
+        }
+    }
+}
+
+// Pure ProjectDropTarget path-visibility and bounds gates; GPUI bounds, window pointer, and painting are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderPointProjection {
+    x: f32,
+    y: f32,
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectFolderBoundsProjection {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+priv fn project_folder_bounds_contains(bounds: ProjectFolderBoundsProjection, pointer: ProjectFolderPointProjection) -> bool {
+    pointer.x >= bounds.left && pointer.x < bounds.right
+        && pointer.y >= bounds.top && pointer.y < bounds.bottom
+}
+
+priv fn project_folder_drop_path_visible(
+    query: str,
+    path: Vec<str>,
+    expanded: std.Set<str>,
+    pointer: ProjectFolderPointProjection,
+    bounds: std.Map<str, ProjectFolderBoundsProjection>
+) -> bool {
+    if !query.is_empty() { return true }
+    let ancestors = if path.len() > 0 { path.len() - 1 } else { 0 }
+    let index: u64 = 0
+    while index < ancestors {
+        let ancestor = path[index].clone()
+        if !expanded.contains_str(ancestor) { return false }
+        let folder_bounds = bounds.lookup_str(ancestor)
+        if folder_bounds is .Some(folder_bounds) {
+            if !project_folder_bounds_contains(folder_bounds, pointer) { return false }
+        } else {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+// Pure ProjectDropTarget folder selection from sorted bounds ids; window area gates, hover retention, painting, and persistence are not implied.
+priv fn project_folder_drop_target_from_bounds(
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    expanded: std.Set<str>,
+    query: str,
+    pointer: ProjectFolderPointProjection,
+    bounds: std.Map<str, ProjectFolderBoundsProjection>
+) -> ProjectFolderDropTarget {
+    let ids: Vec<str> = []
+    for entry in bounds.entries() {
+        ids.push(entry.0.clone())
+    }
+    ids.sort_by({ (left: str, right: str) -> std.Ordering => project_folder_id_compare(left, right) })
+    let best_depth: u64 = 0
+    let best_id: Option<str> = .None
+    for id in ids {
+        let folder_bounds = bounds.lookup_str(id)
+        if folder_bounds is .Some(folder_bounds) && project_folder_bounds_contains(folder_bounds, pointer) {
+            let path = project_folder_path(names, parents, id)
+            if project_folder_drop_path_visible(query, path, expanded, pointer, bounds) {
+                let depth = path.len()
+                if best_id.is_none() || depth >= best_depth {
+                    best_depth = depth
+                    best_id = .Some(id.clone())
+                }
+            }
+        }
+    }
+    if best_id is .Some(id) { .Folder(id.clone()) } else { .Library }
+}
+
+// Pure ProjectDropTarget area gate; GPUI bounds, window viewport, painting, and persistence are not implied.
+priv fn project_folder_drop_area_contains(
+    area: ProjectFolderBoundsProjection,
+    pointer: ProjectFolderPointProjection,
+    viewport_height: f32
+) -> bool {
+    pointer.x >= area.left && pointer.x < area.right
+        && pointer.y >= std.f32.max(area.top, WORKSPACE_HEADER_HEIGHT)
+        && pointer.y < viewport_height
+}
+
+// Pure previous-hover retention; scroll equality is caller-supplied, and RefCell/window hover state is not implied.
+priv fn project_folder_hover_retention(
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    expanded: std.Set<str>,
+    query: str,
+    pointer: ProjectFolderPointProjection,
+    bounds: std.Map<str, ProjectFolderBoundsProjection>,
+    scroll_equal: bool,
+    previous_pointer: ProjectFolderPointProjection,
+    previous_entry: ProjectFolderPointProjection,
+    previous_target: Option<ProjectFolderDropTarget>,
+    slot: Option<ProjectFolderBoundsProjection>
+) -> bool {
+    let target_visible = match previous_target {
+        .Some(.Folder(folder)) => {
+            let path = project_folder_path(names, parents, folder)
+            project_folder_drop_path_visible(query, path, expanded, pointer, bounds)
+        }
+        _ => true,
+    }
+    if !scroll_equal || !target_visible { return false }
+    if pointer.x == previous_pointer.x && pointer.y == previous_pointer.y { return true }
+    let .Some(slot_bounds) = slot else { return false }
+    let dx = pointer.x - previous_entry.x
+    let dy = pointer.y - previous_entry.y
+    let distance = std.f32.sqrt(dx * dx + dy * dy)
+    distance <= 12.0 || project_folder_bounds_contains(slot_bounds, pointer)
+}
+
+// Pure hover-data update; RefCell/Cell mutation, window state, painting, and persistence are not implied.
+priv struct ProjectFolderHoverUpdateProjection {
+    pointer: ProjectFolderPointProjection,
+    scroll: ProjectFolderPointProjection,
+    entry: ProjectFolderPointProjection,
+    target: Option<ProjectFolderDropTarget>,
+    clear_slot: bool,
+}
+
+priv fn project_folder_hover_update(
+    pointer: ProjectFolderPointProjection,
+    scroll: ProjectFolderPointProjection,
+    previous_entry: ProjectFolderPointProjection,
+    previous_target: Option<ProjectFolderDropTarget>,
+    target: Option<ProjectFolderDropTarget>
+) -> ProjectFolderHoverUpdateProjection {
+    let same_target = previous_target == target
+    let entry = if same_target { previous_entry } else { pointer }
+    ProjectFolderHoverUpdateProjection {
+        pointer: pointer,
+        scroll: scroll,
+        entry: entry,
+        target: target.clone(),
+        clear_slot: !same_target,
+    }
+}
+
+// Pure project_drop_target decision with caller-supplied geometry/state; window, RefCell/Cell, painting, and persistence are not implied.
+priv fn project_folder_drop_target_projection(
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    expanded: std.Set<str>,
+    query: str,
+    pointer: ProjectFolderPointProjection,
+    bounds: std.Map<str, ProjectFolderBoundsProjection>,
+    area: ProjectFolderBoundsProjection,
+    viewport_height: f32,
+    scroll_equal: bool,
+    previous_pointer: ProjectFolderPointProjection,
+    previous_entry: ProjectFolderPointProjection,
+    previous_target: Option<ProjectFolderDropTarget>,
+    slot: Option<ProjectFolderBoundsProjection>
+) -> Option<ProjectFolderDropTarget> {
+    if !project_folder_drop_area_contains(area, pointer, viewport_height) { return .None }
+    if project_folder_hover_retention(
+        names,
+        parents,
+        expanded,
+        query,
+        pointer,
+        bounds,
+        scroll_equal,
+        previous_pointer,
+        previous_entry,
+        previous_target,
+        slot
+    ) {
+        return previous_target.clone()
+    }
+    .Some(project_folder_drop_target_from_bounds(names, parents, expanded, query, pointer, bounds))
+}
+
+// Pure project_drop_preview selection; presence booleans represent landing/lift/target, with GPUI app/window state not implied.
+priv fn project_folder_drop_preview_projection(
+    landing_present: bool,
+    landing_preview: ProjectDropPreviewProjection,
+    lift_present: bool,
+    active_drag: bool,
+    target_present: bool,
+    id: str,
+    current_folder: Option<str>,
+    target: ProjectFolderDropTarget
+) -> Option<ProjectDropPreviewProjection> {
+    if landing_present { return .Some(landing_preview.clone()) }
+    if !lift_present || !active_drag || !target_present { return .None }
+    if !project_folder_target_changes_membership(current_folder, target) { return .None }
+    let projected_target = match target {
+        .Library => ProjectDropTargetProjection { folder: .None },
+        .Folder(folder) => ProjectDropTargetProjection { folder: .Some(folder.clone()) },
+    }
+    .Some(ProjectDropPreviewProjection {
+        id: id.clone(),
+        target: projected_target,
+    })
+}
+
+// Pure finish_project_drag payload/landing decision; actual moves, window landing, scheduling, and persistence are not implied.
+priv struct ProjectFolderFinishProjection {
+    folder: Option<str>,
+    create_landing: bool,
+}
+
+priv fn project_folder_finish_drag_projection(
+    lift_present: bool,
+    drag_id: str,
+    lift_id: str,
+    target_present: bool,
+    target: ProjectFolderDropTarget,
+    current_folder: Option<str>,
+    move_succeeded: bool,
+    reduce_motion: bool
+) -> Option<ProjectFolderFinishProjection> {
+    if !lift_present || drag_id != lift_id { return .None }
+    if !target_present { return .None }
+    let changed = project_folder_target_changes_membership(current_folder, target)
+    if target is .Library && !changed { return .None }
+    let folder = match target {
+        .Folder(folder) => Option<str>.Some(folder.clone()),
+        .Library => Option<str>.None,
+    }
+    .Some(ProjectFolderFinishProjection {
+        folder: folder,
+        create_landing: move_succeeded && changed && !reduce_motion,
+    })
+}
+
+// Pure project_scope_rows row/destination decisions; GPUI elements, canvas slot updates,
+// window drawing, and persistence are not implied.
+@derive(Copy, std.Eq)
+priv enum ProjectFolderScopeRowKind {
+    DropSlot,
+    ProjectRow,
+    Hidden,
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectFolderScopeRowProjection {
+    kind: ProjectFolderScopeRowKind,
+    reveal: f32,
+}
+
+priv fn project_folder_scope_destination(
+    preview: Option<ProjectDropPreviewProjection>,
+    folder: Option<str>
+) -> bool {
+    if preview is .Some(current) {
+        if current.target.folder is .Some(target) {
+            if folder is .Some(expected) { return expected == target }
+            return false
+        }
+        return folder.is_none()
+    }
+    false
+}
+
+priv fn project_folder_scope_preview_match(
+    preview: Option<ProjectDropPreviewProjection>,
+    project_id: str
+) -> bool {
+    if preview is .Some(current) { return current.id == project_id }
+    false
+}
+
+priv fn project_folder_scope_row_visible(
+    searching: bool,
+    folder: Option<str>,
+    member: Option<str>
+) -> bool {
+    if searching { return folder.is_none() }
+    if member is .Some(actual) {
+        if folder is .Some(expected) { return actual == expected }
+        return false
+    }
+    folder.is_none()
+}
+
+priv fn project_folder_scope_reveal(
+    landing_present: bool,
+    landing_start: f32,
+    now: f32
+) -> f32 {
+    if !landing_present { return 0.0 }
+    project_drag_landing_motion(landing_start, now).reveal
+}
+
+priv fn project_folder_scope_row_projection(
+    preview: Option<ProjectDropPreviewProjection>,
+    project_id: str,
+    folder: Option<str>,
+    member: Option<str>,
+    searching: bool,
+    landing_present: bool,
+    landing_start: f32,
+    now: f32
+) -> ProjectFolderScopeRowProjection {
+    if project_folder_scope_preview_match(preview, project_id) {
+        if !project_folder_scope_destination(preview, folder) {
+            return ProjectFolderScopeRowProjection { kind: .Hidden, reveal: 0.0 }
+        }
+        return ProjectFolderScopeRowProjection {
+            kind: .DropSlot,
+            reveal: project_folder_scope_reveal(landing_present, landing_start, now),
+        }
+    }
+    if project_folder_scope_row_visible(searching, folder, member) {
+        return ProjectFolderScopeRowProjection { kind: .ProjectRow, reveal: 0.0 }
+    }
+    ProjectFolderScopeRowProjection { kind: .Hidden, reveal: 0.0 }
+}
+
+// Pure Library::folder_drop_target decision with caller-supplied state; window, RefCell/Cell,
+// GPUI painting, drag mutation, and persistence are not implied.
+@derive(std.Eq)
+priv struct ProjectFolderDropDecisionProjection {
+    root_drop: bool,
+    nesting_target: Option<str>,
+}
+
+priv fn project_folder_drop_decision_projection(
+    searching: bool,
+    can_land_at_root: bool,
+    nesting_target: Option<str>,
+    parent: Option<str>
+) -> ProjectFolderDropDecisionProjection {
+    if searching {
+        return ProjectFolderDropDecisionProjection { root_drop: false, nesting_target: Option<str>.None }
+    }
+    if can_land_at_root {
+        return ProjectFolderDropDecisionProjection { root_drop: true, nesting_target: Option<str>.None }
+    }
+    let target: Option<str> = if nesting_target is .Some(target_id) {
+        if parent is .Some(parent_id) && parent_id == target_id {
+            Option<str>.None
+        } else {
+            Option<str>.Some(target_id.clone())
+        }
+    } else {
+        Option<str>.None
+    }
+    ProjectFolderDropDecisionProjection { root_drop: false, nesting_target: target }
+}
+
+// Pure folder_drag_state data with caller-supplied lift/target/landing values; RefCell/Cell,
+// window mouse/scroll state, painting, notifications, and persistence are not implied.
+@derive(std.Eq)
+priv struct ProjectFolderDragStateProjection {
+    lift_top: f32,
+    scroll_y: f32,
+    reorder_target: Option<str>,
+    nesting_target: Option<str>,
+    root_drop: bool,
+}
+
+priv fn project_folder_drag_state_projection(
+    lift_present: bool,
+    active_drag: bool,
+    searching: bool,
+    can_land_at_root: bool,
+    nesting_target: Option<str>,
+    parent: Option<str>,
+    lift_target: Option<str>,
+    landing_target: Option<str>,
+    mouse_y: f32,
+    grab_y: f32,
+    scroll_y: f32
+) -> Option<ProjectFolderDragStateProjection> {
+    if !lift_present || !active_drag { return .None }
+    let decision = project_folder_drop_decision_projection(searching, can_land_at_root, nesting_target, parent)
+    let reorder_target: Option<str> = if decision.root_drop {
+        Option<str>.None
+    } else if decision.nesting_target.is_some() {
+        lift_target.clone()
+    } else {
+        landing_target.clone()
+    }
+    .Some(ProjectFolderDragStateProjection {
+        lift_top: mouse_y - grab_y,
+        scroll_y: scroll_y,
+        reorder_target: reorder_target,
+        nesting_target: decision.nesting_target.clone(),
+        root_drop: decision.root_drop,
+    })
+}
+
+// Pure project_folder_rows preview-folder selection and slide-creation gate;
+// GPUI elements, mutable slide/window state, painting, and persistence are not implied.
+priv fn project_folder_preview_folder_projection(
+    preview: Option<ProjectFolderDropTarget>,
+    expanded: std.Set<str>
+) -> Option<str> {
+    if preview is .Some(target) {
+        if target is .Folder(folder) && !expanded.contains_str(folder) {
+            return Option<str>.Some(folder.clone())
+        }
+    }
+    Option<str>.None
+}
+
+priv fn project_folder_slide_create_gate_projection(
+    preview_folder: Option<str>,
+    query: str,
+    reduce_motion: bool,
+    visible: bool,
+    slide_present: bool,
+    slide_expanded: bool
+) -> bool {
+    if preview_folder.is_none() || !query.is_empty() || reduce_motion || !visible { return false }
+    !slide_present || !slide_expanded
+}
+
+// Pure project_folder_level visible-folder filtering; index tracking, reorder-gap mutation,
+// GPUI painting, window state, and persistence are not implied.
+priv fn project_folder_level_parent_equal(left: Option<str>, right: Option<str>) -> bool {
+    if left is .Some(actual) {
+        if right is .Some(expected) { return actual == expected }
+        return false
+    }
+    right.is_none()
+}
+
+priv fn project_folder_level_visible_projection(
+    folders: Vec<ProjectFolderOrderedRow>,
+    parents: std.Map<str, str>,
+    query: str,
+    parent: Option<str>,
+    root_slot: bool,
+    lift_id: str
+) -> Vec<ProjectFolderOrderedRow> {
+    let result: Vec<ProjectFolderOrderedRow> = []
+    for row in folders {
+        let include = false
+        if query.is_empty() {
+            let folder_parent = parents.lookup_str(row.id)
+            include = project_folder_level_parent_equal(folder_parent, parent) || (root_slot && row.id == lift_id)
+        } else {
+            include = row.name.lower().contains(query)
+        }
+        if include { result.push(row.clone()) }
+    }
+    result
+}
+
+// Pure project_folder_level reorder-gap selection with caller-supplied visible rows;
+// original-index tracking, RefCell/Cell target/gap mutation, GPUI painting, window state,
+// and persistence are not implied.
+@derive(std.Eq)
+priv struct ProjectFolderReorderProjection {
+    visible: Vec<ProjectFolderOrderedRow>,
+    show_gap: bool,
+}
+
+priv fn project_folder_level_row_position(
+    rows: Vec<ProjectFolderOrderedRow>,
+    id: str
+) -> Option<u64> {
+    let index: u64 = 0
+    for row in rows {
+        if row.id == id { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+priv fn project_folder_level_target_position(
+    rows: Vec<ProjectFolderOrderedRow>,
+    target: Option<str>
+) -> Option<u64> {
+    if target is .Some(target_id) {
+        let index: u64 = 0
+        for row in rows {
+            if row.id == target_id { return .Some(index) }
+            index += 1
+        }
+    }
+    .None
+}
+
+priv fn project_folder_level_remove_row(
+    mut rows: Vec<ProjectFolderOrderedRow>,
+    index: u64
+) -> Option<ProjectFolderOrderedRow> {
+    try { .Some(rows.remove(index)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn project_folder_level_reorder_projection(
+    visible: Vec<ProjectFolderOrderedRow>,
+    source_id: str,
+    target: Option<str>,
+    lift_present: bool
+) -> ProjectFolderReorderProjection {
+    let result = visible.clone()
+    if !lift_present {
+        return ProjectFolderReorderProjection { visible: result, show_gap: false }
+    }
+    let .Some(from) = project_folder_level_row_position(visible, source_id) else {
+        return ProjectFolderReorderProjection { visible: result, show_gap: false }
+    }
+    let .Some(to) = project_folder_level_target_position(visible, target) else {
+        return ProjectFolderReorderProjection { visible: result, show_gap: false }
+    }
+    let .Some(row) = project_folder_level_remove_row(mut result, from) else {
+        return ProjectFolderReorderProjection { visible: result, show_gap: false }
+    }
+    result.insert(to, row)?? ()
+    ProjectFolderReorderProjection { visible: result, show_gap: true }
+}
+
+// Pure project_folder_level animation gate with caller-supplied visibility/motion state;
+// window, GPUI painting, and actual animation requests are not implied.
+priv fn project_folder_level_animate_projection(
+    visible: bool,
+    reduce_motion: bool,
+    query: str,
+    parent: Option<str>,
+    motion_scope: Option<str>,
+    lift_present: bool
+) -> bool {
+    if !visible || reduce_motion || motion_scope.is_none() { return false }
+    if !query.is_empty() { return true }
+    if project_folder_level_parent_equal(motion_scope, parent) { return true }
+    parent.is_none() && lift_present
+}
+
+// Pure project_folder_rows slide retention and animation sampling with caller-supplied
+// folder/query/motion/visibility/focus state; mutable catalog, window, GPUI painting,
+// and persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderSlideStateProjection {
+    start: f32,
+    from: f32,
+    expanded: bool,
+    preview: bool,
+    frame_time: f32,
+    paused_at: Option<f32>,
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectFolderSlideRetentionProjection {
+    keep: bool,
+    slide: ProjectFolderSlideStateProjection,
+}
+
+priv fn project_folder_slide_state_sample(
+    slide: ProjectFolderSlideStateProjection,
+    now: f32
+) -> Option<f32> {
+    project_folder_slide_openness(ProjectFolderSlideProjection {
+        start: slide.start,
+        from: slide.from,
+        expanded: slide.expanded,
+        paused_at: slide.paused_at,
+    }, now)
+}
+
+priv fn project_folder_slide_retention_projection(
+    folder: str,
+    preview_folder: Option<str>,
+    query: str,
+    folder_known: bool,
+    reduce_motion: bool,
+    visible: bool,
+    keyboard_focus_in_body: bool,
+    slide: ProjectFolderSlideStateProjection,
+    now: f32
+) -> ProjectFolderSlideRetentionProjection {
+    let current = slide
+    if !query.is_empty() || !folder_known || reduce_motion || !visible {
+        return ProjectFolderSlideRetentionProjection { keep: false, slide: current }
+    }
+    if current.preview {
+        let preview_matches = false
+        if preview_folder is .Some(preview_id) { preview_matches = preview_id == folder }
+        if preview_matches {
+            current.frame_time = now
+            return ProjectFolderSlideRetentionProjection { keep: true, slide: current }
+        }
+        let preview_sample = project_folder_slide_state_sample(current, now)
+        if preview_sample is .Some(value) { current.from = value } else { current.from = 1.0 }
+        current.start = now
+        current.expanded = false
+        current.preview = false
+        current.paused_at = .None
+    }
+    let sample = project_folder_slide_state_sample(current, now)
+    if sample.is_none() {
+        return ProjectFolderSlideRetentionProjection { keep: false, slide: current }
+    }
+    current.frame_time = now
+    ProjectFolderSlideRetentionProjection { keep: !keyboard_focus_in_body, slide: current }
+}
+
+priv fn project_folder_slide_animation_request(
+    slide: ProjectFolderSlideStateProjection,
+    now: f32
+) -> bool {
+    slide.paused_at.is_none() && project_folder_slide_state_sample(slide, now).is_some()
+}
+
+// Pure project_folder_rows slide creation data with caller-supplied previous slide;
+// extent transfer, mutable catalog/window state, GPUI painting, and persistence are not implied.
+priv fn project_folder_slide_create_projection(
+    preview_folder: Option<str>,
+    query: str,
+    reduce_motion: bool,
+    visible: bool,
+    previous: Option<ProjectFolderSlideStateProjection>,
+    now: f32
+) -> Option<ProjectFolderSlideStateProjection> {
+    let previous_present = previous.is_some()
+    let previous_expanded = false
+    if previous is .Some(slide) { previous_expanded = slide.expanded }
+    if !project_folder_slide_create_gate_projection(
+        preview_folder,
+        query,
+        reduce_motion,
+        visible,
+        previous_present,
+        previous_expanded
+    ) {
+        return .None
+    }
+    let from = 0.0
+    if previous is .Some(slide) {
+        let sample = project_folder_slide_state_sample(slide, now)
+        if sample is .Some(value) { from = value }
+    }
+    .Some(ProjectFolderSlideStateProjection {
+        start: now,
+        from: from,
+        expanded: true,
+        preview: true,
+        frame_time: now,
+        paused_at: .None,
+    })
+}
+
+// Pure finish_folder_drag branch selection with caller-supplied lift/target state;
+// folder updates, reveal/landing creation, window state, and persistence are not implied.
+@derive(std.Eq)
+priv enum ProjectFolderFinishBranch {
+    Root,
+    Nest(str),
+    Reorder(str),
+    Missing,
+}
+
+priv fn project_folder_finish_branch_projection(
+    lift_present: bool,
+    drag_id: str,
+    lift_id: str,
+    root_drop: bool,
+    nesting_target: Option<str>,
+    landing_target: Option<str>
+) -> ProjectFolderFinishBranch {
+    if !lift_present || drag_id != lift_id { return .Missing }
+    if root_drop { return .Root }
+    if nesting_target is .Some(target) { return .Nest(target.clone()) }
+    if landing_target is .Some(target) { return .Reorder(target.clone()) }
+    .Missing
+}
+
+// Pure finish_folder_drag landing data with caller-supplied branch/update/motion geometry;
+// folder positions, landing/scheduling, window state, and persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderFinishLandingProjection {
+    top: f32,
+    create_landing: bool,
+    width_delta: f32,
+    from_x: f32,
+    from_y: f32,
+    landing_start: f32,
+}
+
+priv fn project_folder_finish_landing_projection(
+    branch: ProjectFolderFinishBranch,
+    update_succeeded: bool,
+    can_nest: bool,
+    reduce_motion: bool,
+    target_width: Option<f32>,
+    from_width: Option<f32>,
+    from_x: f32,
+    scroll_x: f32,
+    mouse_y: f32,
+    grab_y: f32,
+    scroll_y: f32,
+    now: f32
+) -> ProjectFolderFinishLandingProjection {
+    let top = mouse_y - grab_y - scroll_y
+    let branch_eligible = false
+    if branch is .Root { branch_eligible = update_succeeded }
+    if branch is .Nest(target) { branch_eligible = can_nest && update_succeeded }
+    let create = branch_eligible && !reduce_motion && target_width.is_some() && from_width.is_some()
+    let width_delta = 0.0
+    let adjusted_x = 0.0
+    let landing_start = 0.0
+    if create {
+        if target_width is .Some(target) {
+            if from_width is .Some(from) {
+                width_delta = from - target
+                adjusted_x = from_x - scroll_x
+                landing_start = now
+            }
+        }
+    }
+    ProjectFolderFinishLandingProjection {
+        top: top,
+        create_landing: create,
+        width_delta: width_delta,
+        from_x: adjusted_x,
+        from_y: top,
+        landing_start: landing_start,
+    }
+}
+
+// Pure project_folder_level folder-landing render data with caller-supplied id,
+// motion, query, and fallback state; window requests, GPUI painting, and catalog
+// or position mutation are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderLandingRenderProjection {
+    active: bool,
+    progress: f32,
+    width_delta: f32,
+    request_animation: bool,
+    landing_position: bool,
+    folder_motion: bool,
+    fallback_motion: bool,
+}
+
+priv fn project_folder_landing_render_projection(
+    landing_id: str,
+    id: str,
+    reduce_motion: bool,
+    searching: bool,
+    start: f32,
+    now: f32,
+    width_delta: f32,
+    fallback_motion_present: bool
+) -> ProjectFolderLandingRenderProjection {
+    let matched = landing_id == id && !reduce_motion
+    let active = false
+    let progress = 0.0
+    if matched {
+        let sample = workspace_layout_progress(start, now)
+        if sample is .Some(value) {
+            active = true
+            progress = value
+        }
+    }
+    let render_width = 0.0
+    if active && !searching { render_width = width_delta * (1.0 - progress) }
+    ProjectFolderLandingRenderProjection {
+        active: active,
+        progress: progress,
+        width_delta: render_width,
+        request_animation: active,
+        landing_position: active,
+        folder_motion: active,
+        fallback_motion: !active && fallback_motion_present,
+    }
+}
+
+// Pure project_folder_level body visibility/openness/height data with caller-supplied
+// expanded/frame/hover/extent values; slide storage, Cell extent mutation, and GPUI
+// painting are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderBodyProjection {
+    visible: bool,
+    openness: f32,
+    height: Option<f32>,
+}
+
+priv fn project_folder_body_projection(
+    expanded: bool,
+    frame: Option<f32>,
+    project_hovered: bool,
+    extent: Option<f32>
+) -> ProjectFolderBodyProjection {
+    let visible = expanded || frame.is_some() || project_hovered
+    let openness = 0.0
+    if frame is .Some(value) {
+        openness = value
+    } else if expanded || project_hovered {
+        openness = 1.0
+    }
+    let height: Option<f32> = .None
+    if frame.is_some() {
+        let measured: Option<f32> = .None
+        if extent is .Some(value) { measured = .Some(value * openness) }
+        if measured.is_none() && (expanded || project_hovered) { measured = .Some(0.0) }
+        height = measured
+    }
+    ProjectFolderBodyProjection { visible: visible, openness: openness, height: height }
+}
+
+// Pure folder-toggle click decisions with caller-supplied live/searching/expanded
+// state; query and expanded-set mutation, reveal, slide creation, window notification,
+// GPUI painting, and persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderToggleProjection {
+    handled: bool,
+    clear_search: bool,
+    reveal: bool,
+    toggle_expanded: bool,
+    opening: bool,
+}
+
+priv fn project_folder_toggle_projection(
+    live: bool,
+    searching: bool,
+    expanded: bool
+) -> ProjectFolderToggleProjection {
+    if !live {
+        return ProjectFolderToggleProjection {
+            handled: false,
+            clear_search: false,
+            reveal: false,
+            toggle_expanded: false,
+            opening: false,
+        }
+    }
+    if searching {
+        return ProjectFolderToggleProjection {
+            handled: true,
+            clear_search: true,
+            reveal: true,
+            toggle_expanded: false,
+            opening: false,
+        }
+    }
+    ProjectFolderToggleProjection {
+        handled: true,
+        clear_search: false,
+        reveal: false,
+        toggle_expanded: true,
+        opening: !expanded,
+    }
+}
+
+// Pure project_folder_level row-live decisions with caller-supplied catalog maps and
+// expanded ancestors; folder mutation, window state, GPUI painting, and persistence
+// are not implied.
+priv fn project_folder_row_live_projection(
+    root: bool,
+    id: str,
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    expanded: std.Set<str>
+) -> bool {
+    if root { return true }
+    let path = project_folder_path(names, parents, id)
+    for ancestor in path {
+        if ancestor == id { break }
+        if !expanded.contains_str(ancestor) { return false }
+    }
+    true
+}
+
+// Pure project_folder_level row state with caller-supplied expanded/nesting/lift/bounds
+// data; bounds and lift mutation, window state, GPUI painting, and persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderRowStateProjection {
+    expanded: bool,
+    highlighted: bool,
+    root_lift_width: Option<f32>,
+}
+
+priv fn project_folder_row_state_projection(
+    id: str,
+    query_empty: bool,
+    expanded: std.Set<str>,
+    nesting_target: Option<str>,
+    lift_present: bool,
+    lift_id: str,
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    root_drop: bool,
+    bounds_width: Option<f32>
+) -> ProjectFolderRowStateProjection {
+    let expanded_state = query_empty && expanded.contains_str(id)
+    let highlighted_state = false
+    if nesting_target is .Some(target) && target == id && lift_present {
+        highlighted_state = project_folder_can_nest(names, parents, lift_id, id)
+    }
+    let root_width: Option<f32> = .None
+    if lift_present && root_drop && lift_id == id {
+        if bounds_width is .Some(width) { root_width = .Some(width) }
+    }
+    ProjectFolderRowStateProjection {
+        expanded: expanded_state,
+        highlighted: highlighted_state,
+        root_lift_width: root_width,
+    }
+}
+
+// Pure project_folder_level root-drop-slot selection with caller-supplied lift/bounds
+// state; root_slot_bounds and canvas mutation, window state, GPUI painting, and
+// persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderRootSlotProjection {
+    selected: bool,
+    height: f32,
+}
+
+priv fn project_folder_root_slot_projection(
+    parent_root: bool,
+    root_drop: bool,
+    lift_present: bool,
+    lift_id: str,
+    id: str,
+    source_bounds_present: bool,
+    source_height: f32
+) -> ProjectFolderRootSlotProjection {
+    let selected = parent_root && root_drop && lift_present && lift_id == id && source_bounds_present
+    let height = 0.0
+    if selected { height = source_height }
+    ProjectFolderRootSlotProjection { selected: selected, height: height }
+}
+
+// Pure held-card position/gap data with caller-supplied lift/mouse/nesting state;
+// folder_positions and gap_bounds mutation, window state, GPUI painting, and
+// persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderHeldCardProjection {
+    held: bool,
+    top: f32,
+    position_present: bool,
+    gap_visible: bool,
+    gap_opacity: f32,
+}
+
+priv fn project_folder_held_card_projection(
+    lift_present: bool,
+    lift_id: str,
+    id: str,
+    mouse_y: f32,
+    grab_y: f32,
+    scroll_y: f32,
+    nesting_target_present: bool,
+    show_gap: bool
+) -> ProjectFolderHeldCardProjection {
+    let held = lift_present && lift_id == id
+    let top: f32 = 0.0
+    let gap_opacity: f32 = 0.0
+    if held {
+        top = mouse_y - grab_y - scroll_y
+        gap_opacity = 1.0
+        if nesting_target_present { gap_opacity = 0.0 }
+    }
+    ProjectFolderHeldCardProjection {
+        held: held,
+        top: top,
+        position_present: held,
+        gap_visible: held && show_gap,
+        gap_opacity: gap_opacity,
+    }
+}
+
+// Pure remove_project_folder dialog/confirmation gate with caller-supplied active
+// dialog and promotion-conflict state; dialog, toast, catalog, window, GPUI, and
+// persistence effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderRemoveGateProjection {
+    open_dialog: bool,
+    confirm_remove: bool,
+    conflict_toast: bool,
+}
+
+priv fn project_folder_remove_gate_projection(
+    active_dialog: bool,
+    promotion_conflict: bool
+) -> ProjectFolderRemoveGateProjection {
+    if active_dialog {
+        return ProjectFolderRemoveGateProjection {
+            open_dialog: false,
+            confirm_remove: false,
+            conflict_toast: false,
+        }
+    }
+    ProjectFolderRemoveGateProjection {
+        open_dialog: true,
+        confirm_remove: !promotion_conflict,
+        conflict_toast: promotion_conflict,
+    }
+}
+
+// Pure has_promotion_conflict projection with caller-supplied catalog maps; missing
+// child names are skipped, and catalog mutation, dialogs, window/GPUI, and persistence
+// are not implied.
+priv fn project_folder_promotion_conflict_projection(
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    folder: str
+) -> bool {
+    for parent_entry in parents.entries() {
+        let child = parent_entry.0.clone()
+        let parent_id = parent_entry.1.clone()
+        if parent_id != folder { continue }
+        let child_name = names.lookup_str(child)
+        if child_name is .Some(name) {
+            let folded_child = name.lower()
+            for entry in names.entries() {
+                let id = entry.0.clone()
+                let candidate_name = entry.1.clone()
+                if id == folder { continue }
+                let expected_parent = parents.lookup_str(folder)
+                let actual_parent = parents.lookup_str(id)
+                let same_parent = false
+                if expected_parent is .Some(expected) {
+                    if actual_parent is .Some(actual) { same_parent = actual == expected }
+                } else {
+                    same_parent = actual_parent.is_none()
+                }
+                if same_parent && candidate_name.lower() == folded_child { return true }
+            }
+        }
+    }
+    false
+}
+
+// Pure folder-action menu data with caller-supplied action/folder/parent ids;
+// folder edits, remove dialogs, window updates, GPUI actions, and persistence are not implied.
+@derive(std.Eq)
+priv enum ProjectFolderActionProjection {
+    Rename(str),
+    Delete(str),
+    NewSubfolder(str),
+}
+
+priv fn project_folder_action_projection(
+    action: str,
+    folder: str,
+    parent: str
+) -> Option<ProjectFolderActionProjection> {
+    if action == "rename" { return .Some(.Rename(folder.clone())) }
+    if action == "delete" { return .Some(.Delete(folder.clone())) }
+    if action == "new-subfolder" { return .Some(.NewSubfolder(parent.clone())) }
+    .None
+}
+
+// Pure move_project_to_folder decisions with caller-supplied destination/current/update
+// state; membership mutation, reveal, notify, toast, window, GPUI, and persistence are
+// not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderMoveProjection {
+    destination_missing: bool,
+    reveal: bool,
+    notify: bool,
+    update_membership: bool,
+    saved: bool,
+}
+
+priv fn project_folder_move_projection(
+    folder_present: bool,
+    destination_known: bool,
+    current_matches: bool,
+    update_saved: bool
+) -> ProjectFolderMoveProjection {
+    let missing = folder_present && !destination_known
+    let same = !missing && current_matches
+    let saved = false
+    if !missing {
+        if same { saved = true } else { saved = update_saved }
+    }
+    let reveal = !missing && folder_present && (same || update_saved)
+    ProjectFolderMoveProjection {
+        destination_missing: missing,
+        reveal: reveal,
+        notify: same && folder_present,
+        update_membership: !missing && !same,
+        saved: saved,
+    }
+}
+
+// Pure edit_project_folder dialog/validation data with caller-supplied name/parent/update
+// state; dialogs, toasts, folder mutation, reveal, window/GPUI, and persistence are not implied.
+@derive(Copy, std.Eq)
+priv enum ProjectFolderEditMessage {
+    ParentMissing,
+    EmptyName,
+    InvalidName,
+    DuplicateName,
+    Valid,
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectFolderEditProjection {
+    open_dialog: bool,
+    message: ProjectFolderEditMessage,
+    confirm: bool,
+    reveal_parent: bool,
+    saved: bool,
+}
+
+priv fn project_folder_edit_projection(
+    active_dialog: bool,
+    folder_present: bool,
+    parent_present: bool,
+    parent_known: bool,
+    name: str,
+    name_valid: bool,
+    duplicate_name: bool,
+    update_saved: bool
+) -> ProjectFolderEditProjection {
+    if active_dialog {
+        return ProjectFolderEditProjection {
+            open_dialog: false,
+            message: .Valid,
+            confirm: false,
+            reveal_parent: false,
+            saved: false,
+        }
+    }
+    let message: ProjectFolderEditMessage = .Valid
+    let confirm = true
+    if parent_present && !parent_known {
+        message = .ParentMissing
+        confirm = false
+    } else if name.is_empty() {
+        message = .EmptyName
+        confirm = false
+    } else if !name_valid {
+        message = .InvalidName
+        confirm = false
+    } else if duplicate_name {
+        message = .DuplicateName
+        confirm = false
+    }
+    let saved = false
+    let reveal_parent = false
+    if confirm {
+        saved = update_saved
+        if saved && !folder_present && parent_present { reveal_parent = true }
+    }
+    ProjectFolderEditProjection {
+        open_dialog: true,
+        message: message,
+        confirm: confirm,
+        reveal_parent: reveal_parent,
+        saved: saved,
+    }
+}
+
+// Pure choose_project_folder choices/selection data with caller-supplied choice rows;
+// select state, membership mutation, dialogs, window/GPUI, and persistence are not implied.
+@derive(std.Eq)
+priv struct ProjectFolderChoiceProjection {
+    label: str,
+    folder: Option<str>,
+}
+
+@derive(std.Eq)
+priv struct ProjectFolderChooseProjection {
+    open_dialog: bool,
+    choices: Vec<ProjectFolderChoiceProjection>,
+    current: Option<str>,
+    selected_present: bool,
+    selected_folder: Option<str>,
+}
+
+priv fn project_folder_choice_compare(
+    left: ProjectFolderChoiceProjection,
+    right: ProjectFolderChoiceProjection
+) -> std.Ordering {
+    std.text.cmp(left.label.lower(), right.label.lower())
+}
+
+priv fn project_folder_choose_projection(
+    active_dialog: bool,
+    choices: Vec<ProjectFolderChoiceProjection>,
+    current: Option<str>,
+    selected: Option<str>
+) -> ProjectFolderChooseProjection {
+    if active_dialog {
+        return ProjectFolderChooseProjection {
+            open_dialog: false,
+            choices: [],
+            current: .None,
+            selected_present: false,
+            selected_folder: .None,
+        }
+    }
+    let result = choices.clone()
+    result.sort_by({ (left: ProjectFolderChoiceProjection, right: ProjectFolderChoiceProjection) -> std.Ordering => project_folder_choice_compare(left, right) })
+    result.insert(0, ProjectFolderChoiceProjection { label: "Your projects", folder: .None })?? ()
+    let selected_present = selected.is_some()
+    ProjectFolderChooseProjection {
+        open_dialog: true,
+        choices: result,
+        current: current.clone(),
+        selected_present: selected_present,
+        selected_folder: selected.clone(),
+    }
+}
+
+// Pure project-menu button visibility with caller-supplied catalog state; menu items,
+// dismissal, dialogs, window/GPUI actions, folder edits, and persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderMenuVisibilityProjection {
+    move_to_folder: bool,
+    move_out_of_folder: bool,
+}
+
+priv fn project_folder_menu_visibility_projection(
+    folder_count: u64,
+    member_present: bool
+) -> ProjectFolderMenuVisibilityProjection {
+    ProjectFolderMenuVisibilityProjection {
+        move_to_folder: folder_count > 0,
+        move_out_of_folder: member_present,
+    }
+}
+
+// Pure project_folder_actions menu data with caller-supplied folder id/live state;
+// GPUI menu construction, clicks, dismissal, dialogs, folder edits, and persistence
+// are not implied.
+@derive(std.Eq)
+priv struct ProjectFolderActionMenuProjection {
+    enabled: bool,
+    dismiss_on_open: bool,
+    actions: Vec<ProjectFolderActionProjection>,
+}
+
+priv fn project_folder_action_menu_projection(id: str, live: bool) -> ProjectFolderActionMenuProjection {
+    let actions: Vec<ProjectFolderActionProjection> = [
+        .Rename(id.clone()),
+        .Delete(id.clone()),
+        .NewSubfolder(id.clone()),
+    ]
+    ProjectFolderActionMenuProjection {
+        enabled: live,
+        dismiss_on_open: true,
+        actions: actions,
+    }
+}
+
+// Pure remove_project_folder in-memory edit-plan data with caller-supplied optional
+// parent state; actual catalog mutation, persistence, dialogs, window/GPUI, and reveal
+// are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderRemoveUpdateProjection {
+    remove_name: bool,
+    remove_order: bool,
+    retarget_members: bool,
+    retarget_parents: bool,
+    remove_members: bool,
+    remove_parents: bool,
+}
+
+priv fn project_folder_remove_update_projection(parent_present: bool) -> ProjectFolderRemoveUpdateProjection {
+    ProjectFolderRemoveUpdateProjection {
+        remove_name: true,
+        remove_order: true,
+        retarget_members: parent_present,
+        retarget_parents: parent_present,
+        remove_members: !parent_present,
+        remove_parents: !parent_present,
+    }
+}
+
+// Pure reveal_project_folder decision data with caller-supplied path/expanded/query state;
+// expanded-set mutation, slide/window state, GPUI, and persistence are not implied.
+@derive(std.Eq)
+priv struct ProjectFolderRevealProjection {
+    opened: Vec<str>,
+    first_opened: Option<str>,
+    start_slide: Option<str>,
+}
+
+priv fn project_folder_reveal_projection(
+    path: Vec<str>,
+    expanded: std.Set<str>,
+    query_empty: bool
+) -> ProjectFolderRevealProjection {
+    let opened: Vec<str> = []
+    let first_opened: Option<str> = .None
+    for folder in path {
+        if !expanded.contains_str(folder) {
+            opened.push(folder.clone())
+            if first_opened.is_none() { first_opened = .Some(folder.clone()) }
+        }
+    }
+    let start_slide: Option<str> = if query_empty { first_opened.clone() } else { .None }
+    ProjectFolderRevealProjection {
+        opened: opened,
+        first_opened: first_opened,
+        start_slide: start_slide,
+    }
+}
+
+// Pure start_project_folder_slide branch data with caller-supplied motion/visibility and
+// previous slide values; active-slide mutation, window/GPUI state, and persistence are
+// not implied.
+@derive(Copy, std.Eq)
+priv enum ProjectFolderStartSlideProjection {
+    Clear,
+    PreviewOff,
+    Create { from: f32, extent: Option<f32> },
+}
+
+priv fn project_folder_start_slide_projection(
+    reduce_motion: bool,
+    visible: bool,
+    expanded: bool,
+    active_present: bool,
+    active_preview: bool,
+    previous_openness: Option<f32>,
+    previous_extent: Option<f32>
+) -> ProjectFolderStartSlideProjection {
+    if reduce_motion || !visible { return .Clear }
+    if expanded && active_present && active_preview { return .PreviewOff }
+    let from: f32 = if expanded { 0.0 } else { 1.0 }
+    if previous_openness is .Some(value) { from = value }
+    .Create { from: from, extent: previous_extent }
+}
+
+// Pure folder drag geometry gates with caller-supplied bounds/pointer/map state;
+// window, RefCell/Cell, GPUI painting, drag mutation, and persistence are not implied.
+priv fn project_folder_over_library_projection(
+    scroll: ProjectFolderBoundsProjection,
+    pointer: ProjectFolderPointProjection,
+    original: ProjectFolderPointProjection,
+    bounds: std.Map<str, ProjectFolderBoundsProjection>
+) -> bool {
+    if !project_folder_bounds_contains(scroll, pointer) { return false }
+    for entry in bounds.entries() {
+        let folder_bounds = entry.1
+        if project_folder_bounds_contains(folder_bounds, original) { return false }
+    }
+    true
+}
+
+// Pure can_land_at_root map/geometry decisions with caller-supplied names/parents and
+// root-slot/over-library/landing state; window, RefCell/Cell, GPUI, and persistence
+// are not implied.
+priv fn project_folder_can_land_at_root_projection(
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    id: str,
+    root_slot_hit: bool,
+    over_library: bool,
+    landing_absent: bool
+) -> bool {
+    if !parents.contains_str(id) { return false }
+    let source_name = names.lookup_str(id)
+    if source_name is .Some(name) {
+        let folded = name.lower()
+        for entry in names.entries() {
+            let other_id = entry.0.clone()
+            let other_name = entry.1.clone()
+            if !parents.contains_str(other_id) && other_name.lower() == folded { return false }
+        }
+    } else {
+        return false
+    }
+    root_slot_hit || (over_library && landing_absent)
+}
+
+@derive(std.Eq)
+priv struct ProjectFolderNestingCandidateProjection {
+    id: str,
+    depth: u64,
+    hit_header: bool,
+    hit_body: bool,
+    path_visible: bool,
+    expanded: bool,
+}
+
+// Pure nesting_target candidate selection with caller-supplied hit/visibility/geometry
+// rows; window, RefCell/Cell, GPUI painting, drag mutation, and persistence are not implied.
+priv fn project_folder_nesting_target_projection(
+    scroll_contains: bool,
+    candidates: Vec<ProjectFolderNestingCandidateProjection>
+) -> Option<str> {
+    if !scroll_contains { return .None }
+    let best_depth: u64 = 0
+    let best_id: Option<str> = .None
+    let best_expanded = false
+    for candidate in candidates {
+        if !candidate.path_visible || !(candidate.hit_header || candidate.hit_body) { continue }
+        if best_id.is_none() || candidate.depth >= best_depth {
+            best_depth = candidate.depth
+            best_id = .Some(candidate.id.clone())
+            best_expanded = candidate.expanded
+        }
+    }
+    if best_expanded { best_id } else { .None }
+}

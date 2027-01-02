@@ -1,0 +1,285 @@
+namespace refract
+
+test "asset image decode limits and dimension data match native" {
+    let limits = asset_image_decode_limits_projection()
+    assert limits.max_width == 8192 && limits.max_height == 8192
+        && limits.max_alloc == 67_108_864
+    let small = asset_image_check_dimensions_projection(10, 20)
+    assert small.capped_width == 10 && small.capped_height == 20 && small.byte_len == 800
+        && small.accepted && !small.rejected
+    let zero = asset_image_check_dimensions_projection(0, 10)
+    assert zero.byte_len == 0 && zero.rejected && !zero.accepted
+    let width_over = asset_image_check_dimensions_projection(8193, 1)
+    assert width_over.capped_width == 8192 && width_over.byte_len == 32768
+        && width_over.rejected && !width_over.accepted
+    let height_over = asset_image_check_dimensions_projection(1, 8193)
+    assert height_over.capped_height == 8192 && height_over.byte_len == 32768
+        && height_over.rejected && !height_over.accepted
+    let pixel_over = asset_image_check_dimensions_projection(8192, 8192)
+    assert pixel_over.byte_len == 268_435_456 && pixel_over.rejected && !pixel_over.accepted
+    let exact = asset_image_check_dimensions_projection(4096, 4096)
+    assert exact.byte_len == 67_108_864 && exact.accepted && !exact.rejected
+}
+
+test "asset image thumbnail no-upscale decisions match native" {
+    let fits = asset_image_thumbnail_decision_projection(64, 32, 64)
+    assert fits.keep_original && !fits.resize_gate
+    let exact = asset_image_thumbnail_decision_projection(64, 64, 64)
+    assert exact.keep_original && !exact.resize_gate
+    let width_over = asset_image_thumbnail_decision_projection(65, 32, 64)
+    assert !width_over.keep_original && width_over.resize_gate
+    let height_over = asset_image_thumbnail_decision_projection(64, 65, 64)
+    assert !height_over.keep_original && height_over.resize_gate
+    let both_over = asset_image_thumbnail_decision_projection(128, 128, 64)
+    assert !both_over.keep_original && both_over.resize_gate
+}
+
+test "asset image animation frame and pixel limits match native" {
+    let small_frame = asset_image_check_dimensions_projection(10, 20)
+    let first = asset_image_animation_step_projection(0, 0, small_frame)
+    assert first.total_bytes == 800 && first.decoded_frames == 1
+        && first.accepted && !first.rejected
+    let exact_frame = asset_image_check_dimensions_projection(4096, 4096)
+    let exact = asset_image_animation_step_projection(0, 0, exact_frame)
+    assert exact.total_bytes == 67_108_864 && exact.decoded_frames == 1
+        && exact.accepted && !exact.pixel_budget_exceeded && !exact.frame_limit_reached
+    let pixel_over = asset_image_animation_step_projection(67_108_864, 1, small_frame)
+    assert pixel_over.total_bytes == 67_109_664 && pixel_over.pixel_budget_exceeded
+        && pixel_over.rejected && !pixel_over.accepted && pixel_over.decoded_frames == 1
+    let frame_limit = asset_image_animation_step_projection(0, 2000, small_frame)
+    assert frame_limit.frame_limit_reached && frame_limit.rejected && !frame_limit.accepted
+        && frame_limit.total_bytes == 800 && frame_limit.decoded_frames == 2000
+    let cap_reached = asset_image_animation_step_projection(0, 1999, small_frame)
+    assert cap_reached.accepted && !cap_reached.frame_limit_reached
+        && cap_reached.decoded_frames == 2000 && cap_reached.total_bytes == 800
+    let bad_frame = asset_image_check_dimensions_projection(0, 10)
+    let dimension_rejected = asset_image_animation_step_projection(800, 1, bad_frame)
+    assert dimension_rejected.dimensions_rejected && dimension_rejected.rejected
+        && !dimension_rejected.accepted && dimension_rejected.total_bytes == 800
+        && dimension_rejected.decoded_frames == 1 && !dimension_rejected.frame_limit_reached
+        && !dimension_rejected.pixel_budget_exceeded
+}
+
+test "asset image animation thumbnail break decisions match native" {
+    let thumbnail = asset_image_animation_break_projection(true, 1)
+    assert thumbnail.decoded_frames == 1 && thumbnail.break_after_first && !thumbnail.keep_animation
+    let full = asset_image_animation_break_projection(false, 2)
+    assert full.decoded_frames == 2 && !full.break_after_first && full.keep_animation
+}
+
+test "asset image animation empty-frame result gates match native" {
+    let empty = asset_image_animation_empty_frame_projection(0)
+    assert empty.decoded_frames == 0 && empty.empty_rejected && !empty.accepted
+    let single = asset_image_animation_empty_frame_projection(1)
+    assert single.decoded_frames == 1 && !single.empty_rejected && single.accepted
+    let multiple = asset_image_animation_empty_frame_projection(2)
+    assert multiple.decoded_frames == 2 && !multiple.empty_rejected && multiple.accepted
+}
+
+test "asset image SVG scale selections match native" {
+    let thumbnail = asset_image_svg_scale_projection(4.0, 2.0, true, 2)
+    assert thumbnail.longest == 4.0 && thumbnail.scale == 0.5
+        && thumbnail.thumbnail_gate && !thumbnail.full_size_gate
+    let height_dominant = asset_image_svg_scale_projection(2.0, 8.0, true, 4)
+    assert height_dominant.longest == 8.0 && height_dominant.scale == 0.5
+        && height_dominant.thumbnail_gate && !height_dominant.full_size_gate
+    let full_small = asset_image_svg_scale_projection(4.0, 2.0, false, 0)
+    assert full_small.longest == 4.0 && full_small.scale == 1.0
+        && !full_small.thumbnail_gate && full_small.full_size_gate
+    let full_large = asset_image_svg_scale_projection(8192.0, 4096.0, false, 0)
+    assert full_large.longest == 8192.0 && full_large.scale == 0.5
+        && !full_large.thumbnail_gate && full_large.full_size_gate
+    let full_threshold = asset_image_svg_scale_projection(4096.0, 2048.0, false, 0)
+    assert full_threshold.longest == 4096.0 && full_threshold.scale == 1.0
+        && !full_threshold.thumbnail_gate && full_threshold.full_size_gate
+}
+
+test "asset image SVG icon scale selections match native" {
+    let width_dominant = asset_image_svg_icon_scale_projection(4.0, 2.0, 2.0)
+    assert width_dominant.longest == 4.0 && width_dominant.scale == 0.5
+    let height_dominant = asset_image_svg_icon_scale_projection(2.0, 8.0, 4.0)
+    assert height_dominant.longest == 8.0 && height_dominant.scale == 0.5
+    let icon_pixels = asset_image_svg_icon_scale_projection(4096.0, 2048.0, 1024.0)
+    assert icon_pixels.longest == 4096.0 && icon_pixels.scale == 0.25
+}
+
+test "asset image SVG output dimensions match native" {
+    let exact = asset_image_svg_output_dimensions_projection(4.0, 2.0, 0.5)
+    assert exact.width == 2 && exact.height == 1
+    let fractional_height = asset_image_svg_output_dimensions_projection(4.0, 2.0, 0.75)
+    assert fractional_height.width == 3 && fractional_height.height == 2
+    let fractional_both = asset_image_svg_output_dimensions_projection(3.0, 5.0, 0.5)
+    assert fractional_both.width == 2 && fractional_both.height == 3
+    let icon = asset_image_svg_output_dimensions_projection(4096.0, 2048.0, 0.25)
+    assert icon.width == 1024 && icon.height == 512
+}
+
+test "asset image SVG pixmap allocation gates match native" {
+    let rejected = asset_image_svg_pixmap_allocation_projection(2, 1, false)
+    assert rejected.width == 2 && rejected.height == 1
+        && rejected.allocation_rejected && !rejected.accepted
+    let accepted = asset_image_svg_pixmap_allocation_projection(2, 1, true)
+    assert accepted.width == 2 && accepted.height == 1
+        && !accepted.allocation_rejected && accepted.accepted
+}
+
+test "asset image SVG bitmap buffer gates match native" {
+    let rejected = asset_image_svg_bitmap_gate_projection(2, 1, false)
+    assert rejected.width == 2 && rejected.height == 1
+        && rejected.bitmap_rejected && !rejected.accepted
+    let accepted = asset_image_svg_bitmap_gate_projection(2, 1, true)
+    assert accepted.width == 2 && accepted.height == 1
+        && !accepted.bitmap_rejected && accepted.accepted
+}
+
+test "asset image SVG parse gates match native" {
+    let rejected = asset_image_svg_parse_gate_projection(false)
+    assert rejected.parse_rejected && !rejected.accepted
+    let accepted = asset_image_svg_parse_gate_projection(true)
+    assert !accepted.parse_rejected && accepted.accepted
+}
+
+test "asset image SVG parse error kinds match native" {
+    let rejected = asset_image_svg_parse_error_projection(false)
+    assert rejected.parse_rejected && rejected.other_error
+    let accepted = asset_image_svg_parse_error_projection(true)
+    assert !accepted.parse_rejected && !accepted.other_error
+}
+
+test "asset image SVG image href resolver gates match native" {
+    let present = asset_image_svg_image_href_projection(true)
+    assert present.href_present && !present.href_resolved
+    let absent = asset_image_svg_image_href_projection(false)
+    assert !absent.href_present && !absent.href_resolved
+}
+
+test "asset image PDF BMP little-endian readers match native" {
+    let le16 = asset_image_pdf_bmp_le_u16_projection([52, 18])
+    assert le16 == 4_660
+    let le16_max = asset_image_pdf_bmp_le_u16_projection([255, 255])
+    assert le16_max == 65_535
+    let le32 = asset_image_pdf_bmp_le_u32_projection([120, 86, 52, 18])
+    assert le32 == 305_419_896
+    let le32_max = asset_image_pdf_bmp_le_u32_projection([255, 255, 255, 255])
+    assert le32_max == 4_294_967_295
+    let positive = asset_image_pdf_bmp_le_i32_projection([16, 0, 0, 0])
+    assert positive == 16
+    let negative = asset_image_pdf_bmp_le_i32_projection([240, 255, 255, 255])
+    assert negative == -16
+    let minus_one = asset_image_pdf_bmp_le_i32_projection([255, 255, 255, 255])
+    assert minus_one == -1
+}
+
+test "asset image PDF BMP header gates match native" {
+    let bpp24 = asset_image_pdf_bmp_header_projection(40, 16, 16, 1, 24, 0)
+    assert !bpp24.header_fallback && !bpp24.fallback_gate
+        && bpp24.bytes_per_pixel == 3 && bpp24.accepted
+    let bpp32 = asset_image_pdf_bmp_header_projection(40, 16, 16, 1, 32, 0)
+    assert !bpp32.header_fallback && !bpp32.fallback_gate
+        && bpp32.bytes_per_pixel == 4 && bpp32.accepted
+    let negative_height = asset_image_pdf_bmp_header_projection(40, 16, -16, 1, 24, 0)
+    assert !negative_height.header_fallback && !negative_height.fallback_gate
+        && negative_height.bytes_per_pixel == 3 && negative_height.accepted
+    let short_dib = asset_image_pdf_bmp_header_projection(12, 16, 16, 1, 24, 0)
+    assert short_dib.header_fallback && short_dib.fallback_gate
+        && short_dib.bytes_per_pixel == 0 && !short_dib.accepted
+    let zero_width = asset_image_pdf_bmp_header_projection(40, 0, 16, 1, 24, 0)
+    assert zero_width.header_fallback && zero_width.fallback_gate
+        && zero_width.bytes_per_pixel == 0 && !zero_width.accepted
+    let negative_width = asset_image_pdf_bmp_header_projection(40, -1, 16, 1, 24, 0)
+    assert negative_width.header_fallback && negative_width.fallback_gate
+        && negative_width.bytes_per_pixel == 0 && !negative_width.accepted
+    let zero_height = asset_image_pdf_bmp_header_projection(40, 16, 0, 1, 24, 0)
+    assert zero_height.header_fallback && zero_height.fallback_gate
+        && zero_height.bytes_per_pixel == 0 && !zero_height.accepted
+    let planes = asset_image_pdf_bmp_header_projection(40, 16, 16, 2, 24, 0)
+    assert planes.header_fallback && planes.fallback_gate
+        && planes.bytes_per_pixel == 0 && !planes.accepted
+    let compression = asset_image_pdf_bmp_header_projection(40, 16, 16, 1, 24, 1)
+    assert compression.header_fallback && compression.fallback_gate
+        && compression.bytes_per_pixel == 0 && !compression.accepted
+    let unsupported_bpp = asset_image_pdf_bmp_header_projection(40, 16, 16, 1, 16, 0)
+    assert !unsupported_bpp.header_fallback && unsupported_bpp.fallback_gate
+        && unsupported_bpp.bytes_per_pixel == 0 && !unsupported_bpp.accepted
+}
+
+test "asset image PDF BMP row layout and bounds match native" {
+    let bpp24 = asset_image_pdf_bmp_layout_projection(3, 2, 3, 54, 40, 78, false, false)
+    assert bpp24.source_width == 3 && bpp24.source_height == 2 && !bpp24.top_down
+        && bpp24.row_stride == 12 && bpp24.pixel_bytes == 24
+        && bpp24.header_end == 54 && bpp24.end == 78
+        && !bpp24.dimensions_rejected && !bpp24.bounds_rejected && bpp24.accepted
+    let bpp32 = asset_image_pdf_bmp_layout_projection(2, 2, 4, 54, 40, 70, false, false)
+    assert bpp32.row_stride == 8 && bpp32.pixel_bytes == 16 && bpp32.end == 70
+        && bpp32.accepted
+    let top_down = asset_image_pdf_bmp_layout_projection(3, -2, 3, 54, 40, 78, false, false)
+    assert top_down.top_down && top_down.source_height == 2 && top_down.accepted
+    let padding = asset_image_pdf_bmp_layout_projection(1, 1, 3, 54, 40, 58, false, false)
+    assert padding.row_stride == 4 && padding.pixel_bytes == 4 && padding.end == 58
+        && padding.accepted
+    let offset_before_header = asset_image_pdf_bmp_layout_projection(3, 2, 3, 53, 40, 78, false, false)
+    assert offset_before_header.bounds_rejected && offset_before_header.invalid_rejected
+        && !offset_before_header.accepted && offset_before_header.end == 77
+    let truncated = asset_image_pdf_bmp_layout_projection(3, 2, 3, 54, 40, 77, false, false)
+    assert truncated.bounds_rejected && truncated.invalid_rejected
+        && !truncated.accepted && truncated.end == 78
+    let pixel_overflow = asset_image_pdf_bmp_layout_projection(3, 2, 3, 54, 40, 78, true, false)
+    assert pixel_overflow.pixel_overflow && pixel_overflow.pixel_bytes == 0
+        && pixel_overflow.end == 0 && pixel_overflow.invalid_rejected
+        && !pixel_overflow.accepted && !pixel_overflow.bounds_rejected
+    let end_overflow = asset_image_pdf_bmp_layout_projection(3, 2, 3, 54, 40, 78, false, true)
+    assert end_overflow.end_overflow && end_overflow.end == 0
+        && end_overflow.invalid_rejected && !end_overflow.accepted
+        && !end_overflow.bounds_rejected
+    let dimension_over = asset_image_pdf_bmp_layout_projection(8193, 1, 3, 54, 40, 78, false, false)
+    assert dimension_over.dimensions_rejected && dimension_over.row_stride == 0
+        && dimension_over.invalid_rejected && !dimension_over.accepted
+}
+
+test "asset image PDF BMP row order and alpha gates match native" {
+    let top_down_24 = asset_image_pdf_bmp_row_alpha_projection(0, 2, true, 3, 0)
+    assert top_down_24.source_row == 0 && !top_down_24.reverse_gate
+        && !top_down_24.swap_gate && top_down_24.output_alpha == 255 && top_down_24.opaque_gate
+    let bottom_up_24 = asset_image_pdf_bmp_row_alpha_projection(0, 2, false, 3, 0)
+    assert bottom_up_24.source_row == 1 && bottom_up_24.reverse_gate
+        && !bottom_up_24.swap_gate && bottom_up_24.output_alpha == 255 && bottom_up_24.opaque_gate
+    let top_down_32 = asset_image_pdf_bmp_row_alpha_projection(1, 2, true, 4, 128)
+    assert top_down_32.source_row == 1 && !top_down_32.reverse_gate
+        && !top_down_32.swap_gate && top_down_32.output_alpha == 128 && !top_down_32.opaque_gate
+    let bottom_up_32_zero = asset_image_pdf_bmp_row_alpha_projection(0, 2, false, 4, 0)
+    assert bottom_up_32_zero.source_row == 1 && bottom_up_32_zero.reverse_gate
+        && bottom_up_32_zero.swap_gate && bottom_up_32_zero.output_alpha == 255
+        && bottom_up_32_zero.opaque_gate
+    let bottom_up_32_nonzero = asset_image_pdf_bmp_row_alpha_projection(1, 2, false, 4, 200)
+    assert bottom_up_32_nonzero.source_row == 0 && bottom_up_32_nonzero.reverse_gate
+        && bottom_up_32_nonzero.swap_gate && bottom_up_32_nonzero.output_alpha == 200
+        && !bottom_up_32_nonzero.opaque_gate
+}
+
+test "asset image PDF BMP target-dimension gates match native" {
+    let fits = asset_image_pdf_bmp_target_projection(64, 32, 64, 64)
+    assert fits.direct_gate && !fits.thumbnail_gate
+    let exact = asset_image_pdf_bmp_target_projection(64, 64, 64, 64)
+    assert exact.direct_gate && !exact.thumbnail_gate
+    let width_over = asset_image_pdf_bmp_target_projection(65, 32, 64, 64)
+    assert width_over.thumbnail_gate && !width_over.direct_gate
+    let height_over = asset_image_pdf_bmp_target_projection(64, 65, 64, 64)
+    assert height_over.thumbnail_gate && !height_over.direct_gate
+    let both_over = asset_image_pdf_bmp_target_projection(128, 128, 64, 32)
+    assert both_over.thumbnail_gate && !both_over.direct_gate
+}
+
+test "asset image PDF BMP buffer gates match native" {
+    let dims = asset_image_check_dimensions_projection(3, 2)
+    let exact = asset_image_pdf_bmp_buffer_projection(dims, 24, false)
+    assert exact.expected_len == 24 && !exact.buffer_rejected && exact.accepted
+    let larger = asset_image_pdf_bmp_buffer_projection(dims, 25, false)
+    assert larger.expected_len == 24 && !larger.buffer_rejected && larger.accepted
+    let shorter = asset_image_pdf_bmp_buffer_projection(dims, 23, false)
+    assert shorter.expected_len == 24 && shorter.buffer_rejected && !shorter.accepted
+    let empty = asset_image_pdf_bmp_buffer_projection(dims, 0, false)
+    assert empty.buffer_rejected && !empty.accepted
+    let overflow = asset_image_pdf_bmp_buffer_projection(dims, 24, true)
+    assert overflow.length_overflow && overflow.expected_len == 0
+        && overflow.buffer_rejected && !overflow.accepted
+}

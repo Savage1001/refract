@@ -1,0 +1,18 @@
+namespace refract
+
+test "ports prompt width, initial focus, and button responses" {
+    assert prompt_width(1024.0) == 440.0
+    assert prompt_width(100.0) == 68.0
+    assert prompt_width(32.0) == 0.0
+    assert prompt_width(16.0) == 0.0
+    assert prompt_initial_focus(true) is .Cancel
+    assert prompt_initial_focus(false) is .Confirm
+    let confirm = prompt_button_projection("prompt-confirm", "Delete project", true)
+    assert confirm.id == "prompt-confirm" && confirm.label == "Delete project" && confirm.primary && confirm.enter && confirm.space
+    let cancel = prompt_button_projection("prompt-cancel", "Cancel", false)
+    assert cancel.id == "prompt-cancel" && cancel.label == "Cancel" && !cancel.primary && cancel.enter && cancel.space
+    assert prompt_keyboard_answer(true)
+    assert !prompt_keyboard_answer(false)
+    assert prompt_button_answer(true)
+    assert !prompt_button_answer(false)
+}

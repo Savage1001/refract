@@ -1,0 +1,179 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum ConversationMessageRole {
+    User,
+    Assistant,
+    Error,
+    Handoff,
+    Unsupported,
+}
+
+priv struct ConversationMessage {
+    role: ConversationMessageRole,
+    text: str = "",
+    steered: bool = false,
+}
+
+priv struct ConversationHistory {
+    title: Option<str> = .None,
+    provider: Option<str> = .None,
+    last_activity: Option<u64> = .None,
+    messages: Vec<ConversationMessage> = [],
+}
+
+@derive(Copy, std.Eq)
+priv enum ConversationProvider {
+    Codex,
+    OpenCode,
+    Antigravity,
+}
+
+@derive(std.Eq)
+priv struct ConversationSummary {
+    id: str,
+    title: str,
+    provider: Option<ConversationProvider> = .None,
+    last_activity: Option<u64> = .None,
+    pin_order: Option<u64> = .None,
+    recent_order: Option<u64> = .None,
+    draft_preview: Option<str> = .None,
+}
+
+priv struct ChatSidebar {
+    pinned: Vec<str> = [],
+    recent: Vec<str> = [],
+    opened: std.Map<str, u64>,
+}
+
+priv fn conversation_history_default() -> ConversationHistory {
+    ConversationHistory { title: .None, provider: .None, last_activity: .None, messages: [] }
+}
+
+priv fn chat_sidebar_default() -> ChatSidebar {
+    ChatSidebar { pinned: [], recent: [], opened: std.Map<str, u64>.new() }
+}
+
+priv fn conversation_provider_parse(value: str) -> Option<ConversationProvider> {
+    if value == "codex" { return .Some(.Codex) }
+    if value == "opencode" { return .Some(.OpenCode) }
+    if value == "antigravity" { return .Some(.Antigravity) }
+    .None
+}
+
+priv fn conversation_first_user(history: ConversationHistory) -> Option<str> {
+    for message in history.messages {
+        if message.role is .User { return .Some(message.text.clone()) }
+    }
+    .None
+}
+
+priv fn conversation_title_from_user(text: str) -> str {
+    let title: str = ""
+    let count: u64 = 0
+    for c: u32 in text.chars() {
+        let units: u64 = if c <= 65535 { 1 } else { 2 }
+        count += units
+        if count > 50 { break }
+        std.text.push_scalar(mut title, c)
+    }
+    title
+}
+
+priv fn conversation_summary_title(history: ConversationHistory, id: str, draft: ConversationDraft) -> Option<str> {
+    if history.messages.len() == 0 && history.title.is_none() && !conversation_draft_has_content(draft) {
+        return .None
+    }
+    let title: str = ""
+    if history.title is .Some(value) && !value.is_empty() {
+        title = value.clone()
+    } else if id == "default" {
+        title = "Chat"
+    } else {
+        let user = conversation_first_user(history)
+        if user is .Some(text) {
+            let candidate = conversation_title_from_user(text)
+            if !candidate.is_empty() { title = candidate } else { title = "New chat" }
+        } else {
+            title = "New chat"
+        }
+    }
+    .Some(title)
+}
+
+priv fn conversation_summary_base(history: ConversationHistory, id: str, draft: ConversationDraft, activity: Option<u64>) -> Option<ConversationSummary> {
+    let title = conversation_summary_title(history, id, draft)
+    if title is .Some(title) {
+        let preview = conversation_draft_preview(draft)
+        let provider_value: Option<str> = .None
+        if preview.is_some() && draft.provider is .Some(value) {
+            provider_value = .Some(value.clone())
+        } else if history.provider is .Some(value) {
+            provider_value = .Some(value.clone())
+        }
+        let provider: Option<ConversationProvider> = .None
+        if provider_value is .Some(value) { provider = conversation_provider_parse(value) }
+        .Some(ConversationSummary {
+            id: id.clone(),
+            title: title.clone(),
+            provider: provider,
+            last_activity: activity,
+            pin_order: .None,
+            recent_order: .None,
+            draft_preview: preview,
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn chat_sidebar_position(ids: Vec<str>, id: str) -> Option<u64> {
+    let index: u64 = 0
+    for entry in ids {
+        if entry == id { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+priv fn chat_sidebar_apply(sidebar: ChatSidebar, mut summary: ConversationSummary) {
+    summary.pin_order = chat_sidebar_position(sidebar.pinned, summary.id)
+    summary.recent_order = chat_sidebar_position(sidebar.recent, summary.id)
+    let opened = sidebar.opened.lookup_str(summary.id)
+    if opened is .Some(opened) {
+        if summary.last_activity is .Some(current) {
+            if opened > current { summary.last_activity = .Some(opened) }
+        } else {
+            summary.last_activity = .Some(opened)
+        }
+    }
+}
+
+priv fn conversation_compare_optional(left: Option<u64>, right: Option<u64>) -> std.Ordering {
+    if left is .Some(a) && right is .Some(b) {
+        if a < b { return .Less }
+        if a > b { return .Greater }
+        return .Equal
+    }
+    if left.is_some() && right.is_none() { return .Greater }
+    if left.is_none() && right.is_some() { return .Less }
+    .Equal
+}
+
+priv fn conversation_compare_summaries(left: ConversationSummary, right: ConversationSummary) -> std.Ordering {
+    let left_pin = left.pin_order?? std.u64.MAX
+    let right_pin = right.pin_order?? std.u64.MAX
+    if left_pin < right_pin { return .Less }
+    if left_pin > right_pin { return .Greater }
+    let left_recent: Option<u64> = .None
+    let right_recent: Option<u64> = .None
+    if left.draft_preview.is_none() { left_recent = left.recent_order }
+    if right.draft_preview.is_none() { right_recent = right.recent_order }
+    let recent = conversation_compare_optional(left_recent, right_recent)
+    if recent != .Equal { return recent }
+    conversation_compare_optional(right.last_activity, left.last_activity)
+}
+
+priv fn conversation_sort_summaries(mut summaries: Vec<ConversationSummary>) {
+    summaries.sort_by({ (left: ConversationSummary, right: ConversationSummary) -> std.Ordering => conversation_compare_summaries(left, right) })
+}

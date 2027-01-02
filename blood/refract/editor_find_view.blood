@@ -1,0 +1,81 @@
+namespace refract
+
+// Pure in-memory projections of native/src/editor_find_view.rs. Editor
+// windows, deferred selection actions, background tasks, and file I/O are not implied.
+@derive(std.Eq)
+priv struct EditorFindControlsProjection {
+    query_placeholder: str,
+    replacement_placeholder: str,
+    query_accessibility: str,
+    replacement_accessibility: str,
+    match_case_label: str,
+    whole_word_label: str,
+    wrap_label: str,
+    previous_icon: str,
+    previous_accessibility: str,
+    next_icon: str,
+    next_accessibility: str,
+    replace_label: str,
+    all_label: str,
+    replace_all_accessibility: str,
+    close_icon: str,
+    close_accessibility: str,
+}
+
+@derive(Copy, std.Eq)
+priv enum EditorFindConfirmAction {
+    Replace,
+    Navigate,
+}
+
+priv fn editor_find_status(results: EditorFindResults, query_empty: bool, edge: Option<str>) -> str {
+    if results.current is .Some(found) {
+        let status: str = ""
+        std.text.push_u64(mut status, found.index)
+        status.push(" / ")
+        std.text.push_u64(mut status, results.count)
+        return status
+    }
+    if results.count > 0 {
+        if edge is .Some(found) { return found.clone() }
+        let status: str = "– / "
+        std.text.push_u64(mut status, results.count)
+        return status
+    }
+    if query_empty { return "Type to search" }
+    "No matches"
+}
+
+priv fn editor_find_controls_projection() -> EditorFindControlsProjection {
+    EditorFindControlsProjection {
+        query_placeholder: "Find",
+        replacement_placeholder: "Replace",
+        query_accessibility: "Find in file",
+        replacement_accessibility: "Replace with",
+        match_case_label: "Match case",
+        whole_word_label: "Whole word",
+        wrap_label: "Wrap",
+        previous_icon: "↑",
+        previous_accessibility: "Previous match",
+        next_icon: "↓",
+        next_accessibility: "Next match",
+        replace_label: "Replace",
+        all_label: "All",
+        replace_all_accessibility: "Replace all",
+        close_icon: "×",
+        close_accessibility: "Close find",
+    }
+}
+
+priv fn editor_find_toggle_marker(checked: bool) -> Option<str> {
+    if checked { return .Some("✓") }
+    .None
+}
+
+priv fn editor_find_replace_enabled(restore_pending: bool, entry_write_pending: bool) -> bool {
+    !restore_pending && !entry_write_pending
+}
+
+priv fn editor_find_confirm_action(replacement_focused: bool) -> EditorFindConfirmAction {
+    if replacement_focused { .Replace } else { .Navigate }
+}

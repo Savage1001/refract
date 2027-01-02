@@ -1,0 +1,172 @@
+namespace refract
+
+// Pure in-memory projections of native/src/project_import_view.rs and the
+// can_create_project gate in project_management_view.rs. Archive reading,
+// dialogs, focus, prompts, filesystem writes, and background tasks are excluded.
+@derive(std.Eq)
+priv enum ProjectImportRootChoice {
+    Document(str),
+    All,
+}
+
+@derive(std.Eq)
+priv struct ProjectImportDraftProjection {
+    direct: bool,
+    present: bool,
+    superseded: bool,
+    choices: Vec<ProjectImportRootChoice>,
+    selected: Option<ProjectImportRootChoice>,
+    open_dialog: bool,
+    sequence: u64,
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectImportPendingProjection {
+    clear_draft: bool,
+    open_dialog: bool,
+    wait: bool,
+}
+
+@derive(std.Eq)
+priv struct ProjectImportSubmitProjection {
+    accepted: bool,
+    write: bool,
+    clear_draft: bool,
+    roots: Vec<str>,
+}
+
+priv fn project_import_root_title(choice: ProjectImportRootChoice) -> str {
+    if choice is .Document(path) { return path.clone() }
+    "Import all"
+}
+
+priv fn project_import_button_label() -> str {
+    "Import ZIP"
+}
+
+priv fn project_import_button_selector() -> str {
+    "import-zip"
+}
+
+priv fn project_import_button_enabled(can_create: bool) -> bool {
+    can_create
+}
+
+priv fn project_import_pick_gate(can_create: bool, active_dialog: bool) -> bool {
+    can_create && !active_dialog
+}
+
+priv fn project_import_inspected_plan(
+    roots: [str],
+    can_import_all: bool,
+    sequence: u64,
+    current_sequence: u64,
+    active_tab: bool
+) -> ProjectImportDraftProjection {
+    let choices: Vec<ProjectImportRootChoice> = []
+    for root in roots {
+        choices.push(ProjectImportRootChoice.Document(root.clone()))
+    }
+    if choices.len() == 1 {
+        return ProjectImportDraftProjection {
+            direct: true,
+            present: false,
+            superseded: false,
+            choices: choices,
+            selected: .None,
+            open_dialog: false,
+            sequence: sequence,
+        }
+    }
+    if sequence != current_sequence {
+        return ProjectImportDraftProjection {
+            direct: false,
+            present: false,
+            superseded: true,
+            choices: choices,
+            selected: .None,
+            open_dialog: false,
+            sequence: sequence,
+        }
+    }
+    let first: ProjectImportRootChoice = choices[0].clone()
+    if can_import_all { choices.push(.All) }
+    ProjectImportDraftProjection {
+        direct: false,
+        present: true,
+        superseded: false,
+        choices: choices,
+        selected: .Some(first),
+        open_dialog: active_tab,
+        sequence: sequence,
+    }
+}
+
+priv fn project_import_pending_plan(
+    draft_sequence: Option<u64>,
+    current_sequence: u64,
+    active_tab: bool,
+    active_dialog: bool,
+    preparing_exit: bool
+) -> ProjectImportPendingProjection {
+    if !active_tab || active_dialog {
+        return ProjectImportPendingProjection { clear_draft: false, open_dialog: false, wait: true }
+    }
+    if draft_sequence is .None {
+        return ProjectImportPendingProjection { clear_draft: false, open_dialog: false, wait: true }
+    }
+    if draft_sequence is .Some(sequence) {
+        if sequence != current_sequence {
+            return ProjectImportPendingProjection { clear_draft: true, open_dialog: false, wait: false }
+        }
+        if preparing_exit {
+            return ProjectImportPendingProjection { clear_draft: false, open_dialog: false, wait: true }
+        }
+        return ProjectImportPendingProjection { clear_draft: false, open_dialog: true, wait: false }
+    }
+    ProjectImportPendingProjection { clear_draft: false, open_dialog: false, wait: true }
+}
+
+priv fn project_import_submit_plan(
+    draft_present: bool,
+    selected: Option<ProjectImportRootChoice>,
+    archive_roots: [str]
+) -> ProjectImportSubmitProjection {
+    if !draft_present {
+        return ProjectImportSubmitProjection {
+            accepted: true,
+            write: false,
+            clear_draft: false,
+            roots: [],
+        }
+    }
+    if selected is .Some(choice) {
+        let roots: Vec<str> = []
+        if choice is .Document(path) {
+            roots.push(path.clone())
+        } else {
+            for root in archive_roots { roots.push(root.clone()) }
+        }
+        return ProjectImportSubmitProjection {
+            accepted: true,
+            write: true,
+            clear_draft: true,
+            roots: roots,
+        }
+    }
+    ProjectImportSubmitProjection {
+        accepted: false,
+        write: false,
+        clear_draft: false,
+        roots: [],
+    }
+}
+
+priv fn project_import_open_gate(
+    import_succeeded: bool,
+    selection_present: bool,
+    sequence_matches: bool,
+    preparing_exit: bool
+) -> bool {
+    import_succeeded && !selection_present && sequence_matches && !preparing_exit
+}

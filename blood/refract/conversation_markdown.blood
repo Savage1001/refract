@@ -1,0 +1,150 @@
+namespace refract
+
+// Pure in-memory projections of native/src/conversation_view/inline_math.rs
+// and native/src/conversation_view/markdown.rs. GPUI painting, text layout,
+// Markdown parsing, formula rendering, and provider/network behavior are not implied.
+@derive(Copy, std.Eq)
+priv struct ConversationTextRange {
+    start: u64,
+    end: u64,
+}
+
+@derive(Copy)
+priv struct ConversationTextBounds {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+@derive(Copy)
+priv struct ConversationTextHit {
+    range: ConversationTextRange,
+    bounds: ConversationTextBounds,
+    // Some(byte) is the already computed layout hit; None means no layout.
+    layout_byte: Option<u64>,
+}
+
+priv const CONVERSATION_FIRST_MARKER: u32 = 983040
+priv const CONVERSATION_MAX_FORMULAS: u64 = 32
+
+priv fn conversation_ordered_range(a: u64, b: u64) -> ConversationTextRange {
+    let start: u64 = if a < b { a } else { b }
+    let end: u64 = if a > b { a } else { b }
+    ConversationTextRange { start: start, end: end }
+}
+
+priv fn conversation_hit_distance(bounds: ConversationTextBounds, x: f32, y: f32) -> (f32, f32) {
+    let vertical: f32 = std.f32.max(
+        std.f32.max(bounds.top - y, y - bounds.bottom),
+        0.0
+    )
+    let horizontal: f32 = std.f32.max(
+        std.f32.max(bounds.left - x, x - bounds.right),
+        0.0
+    )
+    (vertical, horizontal)
+}
+
+priv fn conversation_hit_index(hits: [ConversationTextHit], x: f32, y: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_vertical: f32 = 0.0
+    let best_horizontal: f32 = 0.0
+    let index: u64 = 0
+    while index < hits.len() {
+        let hit = hits[index]
+        let distance = conversation_hit_distance(hit.bounds, x, y)
+        let vertical: f32 = distance.0
+        let horizontal: f32 = distance.1
+        if best.is_none() || vertical < best_vertical
+            || (vertical == best_vertical && horizontal < best_horizontal)
+        {
+            best = .Some(index)
+            best_vertical = vertical
+            best_horizontal = horizontal
+        }
+        index += 1
+    }
+    if best is .Some(found) {
+        let hit = hits[found]
+        if hit.layout_byte is .Some(byte) {
+            let length: u64 = hit.range.end - hit.range.start
+            let clamped: u64 = if byte < length { byte } else { length }
+            return .Some(hit.range.start + clamped)
+        }
+        let center: f32 = (hit.bounds.left + hit.bounds.right) / 2.0
+        if x < center { return .Some(hit.range.start) }
+        return .Some(hit.range.end)
+    }
+    .None
+}
+
+priv fn conversation_marker_index(c: u32) -> Option<u64> {
+    if c < CONVERSATION_FIRST_MARKER { return .None }
+    let index: u64 = (c - CONVERSATION_FIRST_MARKER).to_u64()
+    if index < CONVERSATION_MAX_FORMULAS { .Some(index) } else { .None }
+}
+
+priv fn conversation_contains_math_delimiter(markup: str) -> bool {
+    markup.contains("$") || markup.contains(r#"\["#) || markup.contains(r#"\("#)
+}
+
+priv fn conversation_list_follows(text: str, index: u64) -> bool {
+    if index >= text.len() { return true }
+    let current = std.text.byte(text, index)
+    current == 32 || current == 9
+}
+
+priv fn conversation_is_list_marker(trimmed: str) -> bool {
+    if trimmed.is_empty() { return false }
+    let first = std.text.byte(trimmed, 0)
+    if first == 45 || first == 42 || first == 43 {
+        return conversation_list_follows(trimmed, 1)
+    }
+    if first >= 48 && first <= 57 {
+        let digits: u64 = 0
+        while digits < trimmed.len() {
+            let current = std.text.byte(trimmed, digits)
+            if current >= 48 && current <= 57 {
+                digits += 1
+            } else {
+                break
+            }
+        }
+        if digits >= trimmed.len() { return false }
+        let marker = std.text.byte(trimmed, digits)
+        if marker != 46 && marker != 41 { return false }
+        return conversation_list_follows(trimmed, digits + 1)
+    }
+    false
+}
+
+priv fn conversation_literal_markdown(source: str) -> str {
+    // Match the native longest-backtick-run scan, including runs in UTF-8 text.
+    let longest: u64 = 0
+    let run: u64 = 0
+    let index: u64 = 0
+    while index < source.len() {
+        if std.text.byte(source, index) == 96 {
+            run += 1
+            if run > longest { longest = run }
+        } else {
+            run = 0
+        }
+        index += 1
+    }
+    let required: u64 = longest + 1
+    let fence_len: u64 = if required < 3 { 3 } else { required }
+    let fence: str = ""
+    let fence_index: u64 = 0
+    while fence_index < fence_len {
+        fence.push("`")
+        fence_index += 1
+    }
+    let result: str = fence.clone()
+    result.push("\n")
+    result.push(source)
+    result.push("\n")
+    result.push(fence)
+    result
+}

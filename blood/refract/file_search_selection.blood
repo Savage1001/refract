@@ -1,0 +1,57 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv struct FileSearchSelectionProjection {
+    line_index: u32,
+    start_scalar: u32,
+    end_scalar: u32,
+    start_byte: u64,
+    end_byte: u64,
+}
+
+priv fn file_search_byte_prefix(text: str, scalar_count: u32) -> u64 {
+    let byte: u64 = 0
+    let count: u32 = 0
+    while byte < text.len() && count < scalar_count {
+        let c = std.text.scalar_at(text, byte)
+        byte += pdf_text_char_bytes(c)
+        count += 1
+    }
+    byte
+}
+
+priv fn file_search_selection_projection(
+    text: str,
+    line: u32,
+    column: u64,
+    length: u64,
+) -> Option<FileSearchSelectionProjection> {
+    if line == 0 { return .None }
+    let line_index = line - 1
+    let target_index = line_index.to_u64()
+    let lines = text.split("\n")
+    if target_index >= lines.len() { return .None }
+    let raw_line = lines[target_index].clone()
+    let line_text = if raw_line.ends_with("\r") {
+        raw_line[..raw_line.len() - 1].clone()
+    } else {
+        raw_line
+    }
+    let start_scalar = file_search_character_column(line_text, column)
+    let end_scalar = file_search_character_column(line_text, column + length)
+    let line_start: u64 = 0
+    let index: u64 = 0
+    while index < target_index {
+        line_start += lines[index].len() + 1
+        index += 1
+    }
+    let start_byte = line_start + file_search_byte_prefix(line_text, start_scalar)
+    let end_byte = line_start + file_search_byte_prefix(line_text, end_scalar)
+    .Some(FileSearchSelectionProjection {
+        line_index: line_index,
+        start_scalar: start_scalar,
+        end_scalar: end_scalar,
+        start_byte: start_byte,
+        end_byte: end_byte,
+    })
+}

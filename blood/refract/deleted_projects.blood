@@ -1,0 +1,150 @@
+namespace refract
+
+priv const VERSION_HISTORY_LIMIT: u64 = 50
+priv const DELETED_RETENTION_DAYS: u64 = 30
+priv const DELETED_RETENTION_MILLISECONDS: i64 = 2_592_000_000
+priv const DAY_MILLISECONDS: i64 = 86_400_000
+priv const ORPHAN_ARCHIVE_MIN_AGE_SECONDS: u64 = 60
+
+@derive(Copy, std.Eq)
+priv struct DeletedProjectDate {
+    month: u8,
+    day: u8,
+    year: i32,
+    hour12: u8,
+    minute: u8,
+    pm: bool,
+}
+
+@derive(std.Eq)
+priv struct RecoveryButtonProjection {
+    id: str,
+    label: str,
+    enabled: bool,
+    icon: Option<str>,
+}
+
+@derive(std.Eq)
+priv struct RecoveryEmptyProjection {
+    title: str,
+    description: str,
+}
+
+@derive(std.Eq)
+priv struct DeletedProjectsButtonProjection {
+    selector: str,
+    accessibility: str,
+    tooltip: str,
+    icon: str,
+}
+
+@derive(std.Eq)
+priv struct DeletedProjectDetailsProjection {
+    name: str,
+    date: str,
+    remaining: Option<str>,
+    restore: RecoveryButtonProjection,
+}
+
+priv fn deleted_projects_days_remaining(elapsed_ms: i64) -> u64 {
+    let remaining = DELETED_RETENTION_MILLISECONDS - elapsed_ms
+    let remaining = if remaining < 0 { 0 } else { remaining }
+    let days = (remaining + DAY_MILLISECONDS - 1) / DAY_MILLISECONDS
+    days.to_u64()
+}
+
+priv fn deleted_projects_expired(elapsed_ms: i64) -> bool {
+    elapsed_ms >= DELETED_RETENTION_MILLISECONDS
+}
+
+priv fn recovery_button_projection(id: str, label: str, enabled: bool) -> RecoveryButtonProjection {
+    let icon: Option<str> = .None
+    if id == "restore" { icon = .Some("refract/restore.svg") }
+    RecoveryButtonProjection {
+        id: id.clone(),
+        label: label.clone(),
+        enabled: enabled,
+        icon: icon,
+    }
+}
+
+priv fn deleted_projects_button_projection() -> DeletedProjectsButtonProjection {
+    DeletedProjectsButtonProjection {
+        selector: "deleted-projects",
+        accessibility: "Deleted projects",
+        tooltip: "Deleted projects",
+        icon: "refract/trash.svg",
+    }
+}
+
+priv fn deleted_projects_empty_projection() -> RecoveryEmptyProjection {
+    RecoveryEmptyProjection {
+        title: "No deleted projects",
+        description: "Projects you delete appear here for up to 30 days.",
+    }
+}
+
+priv fn deleted_projects_loading_message() -> str {
+    "Loading deleted projects…"
+}
+
+priv fn deleted_projects_load_error_message(error: str) -> str {
+    let message: str = "Couldn’t load deleted projects. "
+    message.push(error)
+    message
+}
+
+priv fn deleted_projects_list_selector() -> str {
+    "deleted-projects-list"
+}
+
+priv fn deleted_projects_title() -> str {
+    "Deleted projects"
+}
+
+priv fn deleted_project_date_text(date: DeletedProjectDate) -> str {
+    let result: str = "Deleted "
+    std.text.push_u64(mut result, date.month.to_u64())
+    result.push("/")
+    std.text.push_u64(mut result, date.day.to_u64())
+    result.push("/")
+    std.text.push_i64(mut result, date.year.to_i64())
+    result.push(", ")
+    std.text.push_u64(mut result, date.hour12.to_u64())
+    result.push(":")
+    if date.minute < 10 { result.push("0") }
+    std.text.push_u64(mut result, date.minute.to_u64())
+    if date.pm { result.push(" PM") } else { result.push(" AM") }
+    result
+}
+
+priv fn deleted_projects_details_projection(name: str, date: Option<DeletedProjectDate>, days_remaining: Option<u64>, busy: bool) -> DeletedProjectDetailsProjection {
+    let date_text: str = "Deletion date unavailable"
+    if date is .Some(found) { date_text = deleted_project_date_text(found) }
+    let remaining: Option<str> = .None
+    if days_remaining is .Some(days) {
+        let text: str = ""
+        std.text.push_u64(mut text, days)
+        text.push(" days remaining")
+        remaining = .Some(text)
+    }
+    DeletedProjectDetailsProjection {
+        name: name.clone(),
+        date: date_text,
+        remaining: remaining,
+        restore: recovery_button_projection("restore", "Restore", !busy),
+    }
+}
+
+priv fn deleted_projects_restored_message(name: str) -> str {
+    let message: str = "Restored "
+    message.push(name)
+    message.push(".")
+    message
+}
+
+priv fn deleted_projects_restore_error_message(error: str) -> str {
+    let message: str = "Couldn’t restore project. "
+    message.push(error)
+    message
+}

@@ -1,0 +1,45 @@
+namespace refract
+
+priv fn chat_sidebar_open(mut sidebar: ChatSidebar, id: str, now: u64) {
+    sidebar.opened.insert_str_view(id, now)
+    sidebar.recent.retain({ (entry: str) -> bool => entry != id })
+}
+
+priv fn chat_sidebar_pin_first(mut sidebar: ChatSidebar, id: str) {
+    sidebar.pinned.retain({ (entry: str) -> bool => entry != id })
+    sidebar.pinned.insert(0, id.clone())?? ()
+}
+
+priv fn chat_sidebar_pin_last(mut sidebar: ChatSidebar, id: str) {
+    sidebar.pinned.retain({ (entry: str) -> bool => entry != id })
+    let index = sidebar.pinned.len()
+    sidebar.pinned.insert(index, id.clone())?? ()
+}
+
+priv fn chat_sidebar_pin_before(mut sidebar: ChatSidebar, id: str, target: str) {
+    sidebar.pinned.retain({ (entry: str) -> bool => entry != id })
+    let index = chat_sidebar_position(sidebar.pinned, target)?? sidebar.pinned.len()
+    sidebar.pinned.insert(index, id.clone())?? ()
+}
+
+priv fn chat_sidebar_arrange_recent(mut sidebar: ChatSidebar, id: str, rows: Vec<str>, index: u64) {
+    sidebar.pinned.retain({ (entry: str) -> bool => entry != id })
+    let recent = rows.clone()
+    let insertion = if index < rows.len() { index } else { rows.len() }
+    recent.insert(insertion, id.clone())?? ()
+    sidebar.recent = recent
+}
+
+priv fn chat_sidebar_unpin(mut sidebar: ChatSidebar, id: str) {
+    sidebar.pinned.retain({ (entry: str) -> bool => entry != id })
+}
+
+priv fn chat_sidebar_remove(mut sidebar: ChatSidebar, id: str) -> bool {
+    let was_pinned = chat_sidebar_position(sidebar.pinned, id).is_some()
+    sidebar.pinned.retain({ (entry: str) -> bool => entry != id })
+    let recent_count = sidebar.recent.len()
+    sidebar.recent.retain({ (entry: str) -> bool => entry != id })
+    let removed = sidebar.opened.remove(id.clone())
+    if removed.is_none() && !was_pinned && sidebar.recent.len() == recent_count { return false }
+    true
+}

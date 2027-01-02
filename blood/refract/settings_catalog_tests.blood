@@ -1,0 +1,81 @@
+namespace refract
+
+priv fn catalog_test_model(
+    id: str,
+    canonical: str,
+    display: str,
+    efforts: Vec<str>,
+    default: Option<str>,
+    is_default: bool,
+) -> CatalogModel {
+    CatalogModel {
+        id: id.clone(),
+        canonical_id: canonical.clone(),
+        display_name: display.clone(),
+        efforts: efforts.clone(),
+        effort_labels: [],
+        description: "",
+        default_effort: default.clone(),
+        is_default: is_default,
+    }
+}
+
+priv fn catalog_test_optional(value: Option<str>) -> str {
+    if value is .Some(found) { return found.clone() }
+    ""
+}
+
+priv fn catalog_test_index(models: Vec<CatalogEntry>, id: str) -> u64 {
+    let index: u64 = 0
+    while index < models.len() {
+        if models[index].id == id { return index }
+        index += 1
+    }
+    models.len()
+}
+
+test "formats names, source labels, and numeric versions" {
+    assert catalog_format_model_name("Example--4.10") == "Example 4.10"
+    assert catalog_format_model_name("Example-4.9") == "Example 4.9"
+    assert catalog_open_code_source("lmstudio/example") == "LM Studio"
+    assert catalog_open_code_source("OPENAI/example") == "OpenAI"
+    assert catalog_open_code_source("unknown/model") == "unknown"
+    assert catalog_model_version("Example-4.10", "openai/example-4.10") == "4.10"
+    assert catalog_model_version("No version", "openai/example-4.10") == "4.10"
+    assert catalog_model_version("No version", "no-id") == "0"
+    assert catalog_compare_numeric("Example 4.9", "Example 4.10") == .Less
+}
+
+test "groups codex canonical ids and filters unsupported efforts" {
+    let catalog: Vec<CatalogModel> = [
+        catalog_test_model("listing-1", "gpt-example", "GPT Example", ["high", "low", "deep"], .Some("high"), false),
+        catalog_test_model("listing-2", "gpt-example", "GPT Example", ["high"], .None, true),
+        catalog_test_model("gpt-example", "other-model", "Other", ["high"], .Some("high"), false),
+    ]
+    let models = catalog_codex_models(catalog)
+    assert models.len() == 2
+    assert models[0].id == "gpt-example" && models[0].legacy_ids.len() == 2
+    assert models[0].legacy_ids[0] == "listing-1" && models[0].legacy_ids[1] == "listing-2"
+    assert models[0].is_default && models[0].efforts.len() == 2
+    assert catalog_test_optional(models[0].default_effort) == "low"
+    assert models[1].id == "other-model" && models[1].legacy_ids.len() == 1
+    assert models[1].legacy_ids[0] == "gpt-example"
+}
+
+test "orders open code models and disambiguates duplicate labels" {
+    let catalog: Vec<CatalogModel> = [
+        catalog_test_model("openrouter/example-4.9", "openrouter/example-4.9", "Example-4.9", ["high", "low"], .None, false),
+        catalog_test_model("lmstudio/example-4.10", "lmstudio/example-4.10", "Example--4.10", ["high", "low"], .None, false),
+        catalog_test_model("openai/example-4.10", "openai/example-4.10", "Example-4.10", ["high", "low"], .None, false),
+        catalog_test_model("openai/other-4.10", "openai/other-4.10", "Example-4.10", ["high", "low"], .None, false),
+    ]
+    let models = catalog_open_code_models(catalog)
+    assert models.len() == 4
+    assert models[0].name == "Example 4.9" && models[1].name == "Example 4.10"
+    let local = catalog_test_index(models, "lmstudio/example-4.10")
+    assert local < models.len() && models[local].is_default
+    assert catalog_test_optional(models[local].disambiguator) == "LM Studio"
+    let hosted = catalog_test_index(models, "openai/example-4.10")
+    assert hosted < models.len()
+    assert catalog_test_optional(models[hosted].disambiguator) == "openai/example-4.10"
+}

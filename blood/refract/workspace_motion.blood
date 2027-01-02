@@ -1,0 +1,460 @@
+namespace refract
+
+@derive(Copy)
+priv struct WorkspaceBezier {
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    cx: f32,
+    cy: f32,
+}
+
+@derive(Copy)
+priv struct WorkspacePaneSizes {
+    left: f32,
+    editor: f32,
+    agent: f32,
+    sheet_mix: f32,
+}
+
+@derive(Copy)
+priv struct WorkspacePaneSlide {
+    start: f32,
+    end: f32,
+    from: WorkspacePaneSizes,
+    to: WorkspacePaneSizes,
+}
+
+priv struct WorkspacePaneTimeline {
+    previous: Option<(PaneVisibility, WorkspacePaneSizes, f32)>,
+    slide: Option<WorkspacePaneSlide>,
+}
+
+priv const WORKSPACE_LAYOUT_DURATION: f32 = 0.2
+
+priv fn workspace_bezier_new(x1: f32, y1: f32, x2: f32, y2: f32) -> WorkspaceBezier {
+    let cx: f32 = 3.0 * x1
+    let cy: f32 = 3.0 * y1
+    let bx: f32 = 3.0 * (x2 - x1) - cx
+    let by: f32 = 3.0 * (y2 - y1) - cy
+    let ax: f32 = 1.0 - cx - bx
+    let ay: f32 = 1.0 - cy - by
+    WorkspaceBezier { ax: ax, ay: ay, bx: bx, by: by, cx: cx, cy: cy }
+}
+
+priv fn workspace_bezier_x(curve: WorkspaceBezier, t: f32) -> f32 {
+    ((curve.ax * t + curve.bx) * t + curve.cx) * t
+}
+
+priv fn workspace_bezier_y(curve: WorkspaceBezier, t: f32) -> f32 {
+    ((curve.ay * t + curve.by) * t + curve.cy) * t
+}
+
+priv fn workspace_bezier_slope_x(curve: WorkspaceBezier, t: f32) -> f32 {
+    (3.0 * curve.ax * t + 2.0 * curve.bx) * t + curve.cx
+}
+
+priv fn workspace_bezier_solve(curve: WorkspaceBezier, t: f32) -> f32 {
+    let newton: f32 = t
+    let iteration: u64 = 0
+    while iteration < 8 {
+        let error = workspace_bezier_x(curve, newton) - t
+        if std.f32.abs(error) < 0.000001 { return newton }
+        let slope = workspace_bezier_slope_x(curve, newton)
+        if std.f32.abs(slope) < 0.000001 { break }
+        newton = std.f32.clamp(newton - error / slope, 0.0, 1.0)
+        iteration += 1
+    }
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    let sample: f32 = t
+    let iteration: u64 = 0
+    while iteration < 32 {
+        let x = workspace_bezier_x(curve, sample)
+        if std.f32.abs(x - t) < 0.000001 { break }
+        if x < t { low = sample } else { high = sample }
+        sample = (low + high) / 2.0
+        iteration += 1
+    }
+    sample
+}
+
+priv fn workspace_layout_ease(progress: f32) -> f32 {
+    let curve = workspace_bezier_new(0.2, 0.7, 0.2, 1.0)
+    let t = std.f32.clamp(progress, 0.0, 1.0)
+    let solved = workspace_bezier_solve(curve, t)
+    std.f32.clamp(workspace_bezier_y(curve, solved), 0.0, 1.0)
+}
+
+priv fn workspace_motion_progress_over(start: f32, now: f32, duration: f32) -> Option<f32> {
+    let elapsed: f32 = if now > start { now - start } else { 0.0 }
+    if elapsed < duration { return .Some(workspace_layout_ease(elapsed / duration)) }
+    .None
+}
+
+priv fn workspace_layout_progress(start: f32, now: f32) -> Option<f32> {
+    workspace_motion_progress_over(start, now, WORKSPACE_LAYOUT_DURATION)
+}
+
+priv fn workspace_motion_mix(from: f32, to: f32, progress: f32) -> f32 {
+    from + (to - from) * progress
+}
+
+priv fn workspace_pane_sizes_equal(left: WorkspacePaneSizes, right: WorkspacePaneSizes) -> bool {
+    left.left == right.left && left.editor == right.editor && left.agent == right.agent && left.sheet_mix == right.sheet_mix
+}
+
+priv fn workspace_pane_sizes_ne(left: WorkspacePaneSizes, right: WorkspacePaneSizes) -> bool {
+    !workspace_pane_sizes_equal(left, right)
+}
+
+priv fn workspace_pane_slide_sample(slide: WorkspacePaneSlide, now: f32) -> Option<WorkspacePaneSizes> {
+    let progress = workspace_motion_progress_over(slide.start, now, slide.end - slide.start)
+    if progress is .Some(progress) {
+        .Some(WorkspacePaneSizes {
+            left: workspace_motion_mix(slide.from.left, slide.to.left, progress),
+            editor: workspace_motion_mix(slide.from.editor, slide.to.editor, progress),
+            agent: workspace_motion_mix(slide.from.agent, slide.to.agent, progress),
+            sheet_mix: workspace_motion_mix(slide.from.sheet_mix, slide.to.sheet_mix, progress),
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn workspace_pane_timeline_default() -> WorkspacePaneTimeline {
+    WorkspacePaneTimeline { previous: .None, slide: .None }
+}
+
+priv fn workspace_pane_timeline_frame(mut timeline: WorkspacePaneTimeline, visible: PaneVisibility, target: WorkspacePaneSizes, viewport: f32, now: f32) -> Option<WorkspacePaneSizes> {
+    let old = timeline.previous
+    timeline.previous = .Some((visible, target, viewport))
+    if old is .Some(bound) {
+        let previous = bound.0
+        let sizes = bound.1
+        let previous_width = bound.2
+        if previous != visible {
+            let current: Option<(WorkspacePaneSizes, f32)> = .None
+            if timeline.slide is .Some(slide) {
+                let sampled = workspace_pane_slide_sample(slide, now)
+                if sampled is .Some(sample) { current = .Some((sample, slide.end)) }
+            }
+            let from: WorkspacePaneSizes = sizes
+            let end: f32 = now + WORKSPACE_LAYOUT_DURATION
+            if current is .Some(bound) {
+                from = bound.0
+                if previous_width != viewport { end = bound.1 } else { end = now + WORKSPACE_LAYOUT_DURATION }
+            }
+            if workspace_pane_sizes_ne(from, target) {
+                timeline.slide = .Some(WorkspacePaneSlide { start: now, end: end, from: from, to: target })
+            } else {
+                timeline.slide = .None
+            }
+        } else if workspace_pane_sizes_ne(sizes, target) {
+            if timeline.slide is .Some(slide) {
+                let sampled = workspace_pane_slide_sample(slide, now)
+                if sampled is .Some(from) && workspace_pane_sizes_ne(from, target) {
+                    timeline.slide = .Some(WorkspacePaneSlide { start: now, end: slide.end, from: from, to: target })
+                } else {
+                    timeline.slide = .None
+                }
+            } else {
+                timeline.slide = .None
+            }
+        }
+    }
+    let frame: Option<WorkspacePaneSizes> = .None
+    if timeline.slide is .Some(slide) { frame = workspace_pane_slide_sample(slide, now) }
+    if frame.is_none() { timeline.slide = .None }
+    frame
+}
+
+@derive(Copy)
+priv struct WorkspaceSidebarSlide {
+    start: f32,
+    from: f32,
+    to: f32,
+    viewport: f32,
+}
+
+priv fn workspace_sidebar_slide_width(slide: WorkspaceSidebarSlide, viewport: f32, target: f32, now: f32) -> Option<f32> {
+    if slide.viewport != viewport || slide.to != target { return .None }
+    let progress = workspace_layout_progress(slide.start, now)
+    if progress is .Some(progress) { return .Some(slide.from + (slide.to - slide.from) * progress) }
+    .None
+}
+
+priv fn workspace_sidebar_slide_new(previous: Option<WorkspaceSidebarSlide>, viewport: f32, from: f32, to: f32, now: f32) -> WorkspaceSidebarSlide {
+    let initial: f32 = from
+    if previous is .Some(slide) {
+        let sampled = workspace_sidebar_slide_width(slide, viewport, from, now)
+        if sampled is .Some(value) { initial = value }
+    }
+    WorkspaceSidebarSlide { start: now, from: initial, to: to, viewport: viewport }
+}
+
+@derive(Copy, std.Eq)
+priv enum WorkspaceSurface {
+    Shell,
+    Tools,
+    PdfPages,
+}
+
+@derive(Copy)
+priv struct WorkspaceLayoutChange {
+    focus_safe_surface: Option<WorkspaceSurface>,
+}
+
+@derive(Copy)
+priv struct WorkspaceVisibility {
+    shell: bool,
+    tools: bool,
+    pdf_pages: bool,
+}
+
+@derive(Copy)
+priv struct WorkspaceFocus {
+    shell: bool,
+    tools: bool,
+    pdf_pages: bool,
+}
+
+@derive(Copy)
+priv struct WorkspaceFade {
+    start: f32,
+    from: f32,
+}
+
+@derive(Copy)
+priv struct WorkspaceSurfaceFade {
+    surface: WorkspaceSurface,
+    fade: WorkspaceFade,
+}
+
+@derive(Copy)
+priv struct WorkspaceOpacity {
+    active: Option<(WorkspaceSurface, f32)>,
+}
+
+@derive(Copy)
+priv struct WorkspaceTimeline {
+    active: Option<WorkspaceSurfaceFade>,
+}
+
+priv const WORKSPACE_ENTRY_OPACITY: f32 = 0.82
+
+priv fn workspace_surface_visible(visible: WorkspaceVisibility, surface: WorkspaceSurface) -> bool {
+    if surface is .Shell { return visible.shell }
+    if surface is .Tools { return visible.tools }
+    return visible.pdf_pages
+}
+
+priv fn workspace_surface_keyboard_focused(focus: WorkspaceFocus, surface: WorkspaceSurface) -> bool {
+    if surface is .Shell { return focus.shell }
+    if surface is .Tools { return focus.tools }
+    return focus.pdf_pages
+}
+
+priv fn workspace_surface_available(visible: WorkspaceVisibility, focus: WorkspaceFocus, surface: WorkspaceSurface) -> bool {
+    workspace_surface_visible(visible, surface) && !workspace_surface_keyboard_focused(focus, surface)
+}
+
+priv fn workspace_opacity_for_surface(opacity: WorkspaceOpacity, surface: WorkspaceSurface) -> Option<f32> {
+    if opacity.active is .Some(bound) {
+        if bound.0 == surface { return .Some(bound.1) }
+    }
+    .None
+}
+
+priv fn workspace_fade_opacity(fade: WorkspaceFade, now: f32) -> Option<f32> {
+    let progress = workspace_layout_progress(fade.start, now)
+    if progress is .Some(progress) { return .Some(fade.from + (1.0 - fade.from) * progress) }
+    .None
+}
+
+priv fn workspace_timeline_default() -> WorkspaceTimeline {
+    WorkspaceTimeline { active: .None }
+}
+
+priv fn workspace_timeline_frame(mut timeline: WorkspaceTimeline, now: f32, layout: Option<WorkspaceLayoutChange>, entry: Option<WorkspaceSurface>, visible: WorkspaceVisibility, keyboard_focused: WorkspaceFocus) -> WorkspaceOpacity {
+    let previous: Option<WorkspaceSurfaceFade> = .None
+    if timeline.active is .Some(fade) && !workspace_surface_keyboard_focused(keyboard_focused, fade.surface) {
+        previous = .Some(fade)
+    }
+    let sampled: Option<f32> = .None
+    if previous is .Some(fade) {
+        let opacity = workspace_fade_opacity(fade.fade, now)
+        if opacity is .Some(value) { sampled = .Some(value) }
+    }
+    let next: Option<WorkspaceSurfaceFade> = .None
+    if layout is .Some(change) {
+        let surface: Option<WorkspaceSurface> = .None
+        if workspace_surface_keyboard_focused(keyboard_focused, .Shell) {
+            surface = change.focus_safe_surface
+        } else {
+            surface = .Some(.Shell)
+        }
+        if surface is .Some(surface) && workspace_surface_available(visible, keyboard_focused, surface) {
+            let from: f32 = WORKSPACE_ENTRY_OPACITY
+            if sampled is .Some(value) { from = value }
+            next = .Some(WorkspaceSurfaceFade { surface: surface, fade: WorkspaceFade { start: now, from: from } })
+        }
+    } else {
+        let keep: Option<WorkspaceSurfaceFade> = .None
+        if sampled.is_some() {
+            if previous is .Some(fade) && workspace_surface_visible(visible, fade.surface) {
+                keep = previous
+            }
+        }
+        if keep is .Some(fade) {
+            next = keep
+        } else if entry is .Some(surface) && workspace_surface_available(visible, keyboard_focused, surface) {
+            next = .Some(WorkspaceSurfaceFade { surface: surface, fade: WorkspaceFade { start: now, from: WORKSPACE_ENTRY_OPACITY } })
+        }
+    }
+    timeline.active = next
+    let opacity: Option<(WorkspaceSurface, f32)> = .None
+    if timeline.active is .Some(fade) {
+        let sample = workspace_fade_opacity(fade.fade, now)
+        if sample is .Some(value) { opacity = .Some((fade.surface, value)) }
+    }
+    WorkspaceOpacity { active: opacity }
+}
+
+@derive(Copy)
+priv struct WorkspaceLayoutFade {
+    active: Option<WorkspaceFade>,
+    initial_opacity: f32,
+}
+
+priv fn workspace_layout_fade_new(initial_opacity: f32) -> WorkspaceLayoutFade {
+    WorkspaceLayoutFade { active: .None, initial_opacity: initial_opacity }
+}
+
+priv fn workspace_layout_fade_restart(mut fade: WorkspaceLayoutFade, now: f32, enabled: bool) {
+    let previous: Option<WorkspaceFade> = .None
+    if fade.active is .Some(value) { previous = .Some(value) }
+    fade.active = .None
+    if enabled {
+        let from: f32 = fade.initial_opacity
+        if previous is .Some(value) {
+            let sampled = workspace_fade_opacity(value, now)
+            if sampled is .Some(sample) { from = sample }
+        }
+        fade.active = .Some(WorkspaceFade { start: now, from: from })
+    }
+}
+
+priv fn workspace_layout_fade_stop(mut fade: WorkspaceLayoutFade) {
+    fade.active = .None
+}
+
+priv fn workspace_layout_fade_frame(mut fade: WorkspaceLayoutFade, now: f32, enabled: bool) -> Option<f32> {
+    if fade.active is .Some(value) {
+        if enabled {
+            let sampled = workspace_fade_opacity(value, now)
+            if sampled is .Some(sample) { return .Some(sample) }
+        }
+        fade.active = .None
+    }
+    .None
+}
+
+@derive(Copy, std.Eq)
+priv enum WorkspaceTool {
+    ProjectInfo,
+    Versions,
+    Comments,
+    Logs,
+}
+
+@derive(Copy)
+priv struct WorkspaceMotionSelection {
+    tool: Option<WorkspaceTool>,
+    tools_expanded: bool,
+    versions_ready: bool,
+    comments_ready: bool,
+    pdf_ready: bool,
+}
+
+priv struct WorkspaceMotion {
+    timeline: WorkspaceTimeline,
+    panes: WorkspacePaneTimeline,
+    layout: Option<WorkspaceLayoutChange>,
+    tools_entry: bool,
+    last_tools_expanded: Option<bool>,
+    pdf_seen: bool,
+}
+
+priv fn workspace_motion_default() -> WorkspaceMotion {
+    WorkspaceMotion {
+        timeline: workspace_timeline_default(),
+        panes: workspace_pane_timeline_default(),
+        layout: .None,
+        tools_entry: false,
+        last_tools_expanded: .None,
+        pdf_seen: false,
+    }
+}
+
+priv fn workspace_motion_request_layout(mut motion: WorkspaceMotion, focus_safe_surface: Option<WorkspaceSurface>) {
+    motion.layout = .Some(WorkspaceLayoutChange { focus_safe_surface: focus_safe_surface })
+}
+
+priv fn workspace_motion_request_tools_entry(mut motion: WorkspaceMotion) {
+    motion.tools_entry = true
+}
+
+priv fn workspace_motion_clear_tools_entry(mut motion: WorkspaceMotion) {
+    motion.tools_entry = false
+}
+
+priv fn workspace_motion_tools_ready(selection: WorkspaceMotionSelection) -> bool {
+    if selection.tool is .Some(tool) {
+        if tool is .ProjectInfo { return true }
+        if tool is .Logs { return true }
+        if tool is .Versions { return selection.versions_ready }
+        if tool is .Comments { return selection.comments_ready }
+    }
+    false
+}
+
+priv fn workspace_motion_pane_frame(mut motion: WorkspaceMotion, visible: PaneVisibility, target: WorkspacePaneSizes, viewport: f32, now: f32, enabled: bool) -> Option<WorkspacePaneSizes> {
+    if !enabled {
+        motion.panes = workspace_pane_timeline_default()
+        return .None
+    }
+    workspace_pane_timeline_frame(mut motion.panes, visible, target, viewport, now)
+}
+
+priv fn workspace_motion_frame(mut motion: WorkspaceMotion, now: f32, selection: WorkspaceMotionSelection, panes: PaneVisibility, visible: WorkspaceVisibility, keyboard_focused: WorkspaceFocus, enabled: bool) -> WorkspaceOpacity {
+    let expanded: Option<bool> = .None
+    if selection.tool.is_some() { expanded = .Some(selection.tools_expanded) }
+    let previous_expanded = motion.last_tools_expanded
+    motion.last_tools_expanded = expanded
+    let layout: Option<WorkspaceLayoutChange> = .None
+    if motion.layout is .Some(change) {
+        layout = .Some(change)
+        motion.layout = .None
+    } else if expanded is .Some(current) && previous_expanded is .Some(previous) && current != previous {
+        layout = .Some(WorkspaceLayoutChange { focus_safe_surface: .Some(.Tools) })
+    }
+    let tools_ready = workspace_motion_tools_ready(selection)
+    let entry: Option<WorkspaceSurface> = .None
+    if tools_ready {
+        let requested = motion.tools_entry
+        motion.tools_entry = false
+        if requested { entry = .Some(.Tools) }
+    }
+    if entry.is_none() && panes.preview && selection.pdf_ready {
+        let first = !motion.pdf_seen
+        motion.pdf_seen = true
+        if first { entry = .Some(.PdfPages) }
+    }
+    if !enabled {
+        motion.timeline = workspace_timeline_default()
+        return WorkspaceOpacity { active: .None }
+    }
+    workspace_timeline_frame(mut motion.timeline, now, layout, entry, visible, keyboard_focused)
+}

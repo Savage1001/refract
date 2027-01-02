@@ -1,0 +1,153 @@
+namespace refract
+
+// Pure in-memory projections of native/src/pdf_view/controls.rs; no rasterizer,
+// fit-indicator animation, window focus, or GPUI element is implied here.
+@derive(Copy, std.Eq)
+priv enum PdfZoom {
+    FitWidth,
+    FitPage(u16),
+    Percentage(u16),
+}
+
+@derive(Copy, std.Eq)
+priv enum PdfFitMode {
+    Width,
+    Page,
+    Custom,
+}
+
+@derive(std.Eq)
+priv struct PdfControlsProjection {
+    zoom_label: str,
+    draft_label: str,
+    previous_enabled: bool,
+    next_enabled: bool,
+    zoom_out_enabled: bool,
+    zoom_in_enabled: bool,
+    draft_enabled: bool,
+    page_edit_active: bool,
+}
+
+priv fn pdf_zoom_percentage(zoom: PdfZoom) -> u16 {
+    match zoom {
+        .FitWidth => 100,
+        .FitPage(value) | .Percentage(value) => value,
+    }
+}
+
+priv fn pdf_fit_mode(zoom: PdfZoom) -> PdfFitMode {
+    match zoom {
+        .FitWidth => .Width,
+        .FitPage(_) => .Page,
+        .Percentage(_) => .Custom,
+    }
+}
+
+priv fn pdf_zoom_label(zoom: PdfZoom) -> str {
+    if zoom is .FitWidth { return "Fit" }
+    let label: str = ""
+    std.text.push_u64(mut label, pdf_zoom_percentage(zoom).to_u64())
+    label.push("%")
+    label
+}
+
+priv fn pdf_zoom_step(zoom: PdfZoom, delta: i16) -> PdfZoom {
+    let sum = pdf_zoom_percentage(zoom).to_i64() + delta.to_i64()
+    let clamped = if sum < 25 { 25 } else if sum > 250 { 250 } else { sum }
+    PdfZoom.Percentage(clamped.to_u16())
+}
+
+priv fn pdf_page_edit_index(value: str, count: u64) -> Option<u32> {
+    let current = std.text.trim(value)
+    let index: u64 = 0
+    while index < current.len() {
+        let byte = current.byte(index)
+        if byte < 48 || byte > 57 { return .None }
+        index += 1
+    }
+    let parsed = std.num.parse_u64(current)?? 0
+    if parsed == 0 || parsed > 4_294_967_295 { return .None }
+    let page = parsed - 1
+    if page >= count { return .None }
+    .Some(page.to_u32())
+}
+
+priv fn pdf_page_number_width(count: u64) -> f32 {
+    let normalized = if count < 1 { 1 } else { count }
+    let digits: u64 = 1
+    while normalized >= 10 {
+        normalized = normalized / 10
+        digits += 1
+    }
+    digits.to_f32() * 8.0 + 10.0
+}
+
+priv fn pdf_previous_label() -> str {
+    "Previous compiled PDF page"
+}
+
+priv fn pdf_next_label() -> str {
+    "Next compiled PDF page"
+}
+
+priv fn pdf_zoom_out_label() -> str {
+    "Zoom out compiled PDF"
+}
+
+priv fn pdf_zoom_in_label() -> str {
+    "Zoom in compiled PDF"
+}
+
+priv fn pdf_fit_width_label() -> str {
+    "Fit PDF to width"
+}
+
+priv fn pdf_fit_page_label() -> str {
+    "Fit PDF page to view"
+}
+
+priv fn pdf_current_page_label() -> str {
+    "Change compiled PDF page"
+}
+
+priv fn pdf_page_edit_label() -> str {
+    "Go to compiled PDF page"
+}
+
+priv fn pdf_draft_label(draft_mode: bool) -> str {
+    if draft_mode { return "Draft mode: On — image placeholders for faster compilation" }
+    "Draft mode: Off — image placeholders for faster compilation"
+}
+
+priv fn pdf_previous_enabled(page: u32) -> bool {
+    page > 0
+}
+
+priv fn pdf_next_enabled(page: u32, count: u32) -> bool requires count > 0 {
+    page < count - 1
+}
+
+priv fn pdf_zoom_out_enabled(zoom: PdfZoom) -> bool {
+    pdf_zoom_percentage(zoom) > 25
+}
+
+priv fn pdf_zoom_in_enabled(zoom: PdfZoom) -> bool {
+    pdf_zoom_percentage(zoom) < 250
+}
+
+priv fn pdf_draft_enabled(pending: bool) -> bool {
+    !pending
+}
+
+priv fn pdf_controls_projection(page: u32, count: u32, zoom: PdfZoom, draft_mode: bool, draft_pending: bool, page_edit: bool) -> PdfControlsProjection requires count > 0 {
+    PdfControlsProjection {
+        zoom_label: pdf_zoom_label(zoom),
+        draft_label: pdf_draft_label(draft_mode),
+        previous_enabled: pdf_previous_enabled(page),
+        next_enabled: pdf_next_enabled(page, count),
+        zoom_out_enabled: pdf_zoom_out_enabled(zoom),
+        zoom_in_enabled: pdf_zoom_in_enabled(zoom),
+        draft_enabled: pdf_draft_enabled(draft_pending),
+        page_edit_active: page_edit,
+    }
+}

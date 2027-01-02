@@ -1,0 +1,42 @@
+namespace refract
+
+test "round-trips the projects directory preference JSON" {
+    let encoded = profile_projects_dir_encode("C:\\papers")
+    assert encoded == r#"{"projects_dir":"C:\\papers"}"#
+    let decoded = std.json.decode<ProjectsDirPreference>(encoded)?
+    assert decoded.projects_dir == "C:\\papers"
+    assert profile_projects_dir_destination_valid("C:\\papers")
+    assert !profile_projects_dir_destination_valid("")
+}
+
+test "falls back for missing empty or damaged preference content" {
+    let profile = "C:\\profile"
+    let default = profile_default_projects_dir(profile)
+    for contents in ["", "{\"projects_dir\":\"\"}\n", "{", "{\"other\":1}\n", "{\"projects_dir\":\"   \"}"] {
+        assert profile_configured_projects_dir(profile, contents) == default
+        assert !profile_projects_dir_is_custom(profile, contents)
+    }
+    assert profile_projects_dir_stored(profile, std.text.repeat("x", 65537)).is_none()
+}
+
+test "resolves relative absolute and default stored paths in memory" {
+    let profile = "C:\\profile"
+    let relative = profile_configured_projects_dir(profile, "{\"projects_dir\":\"papers\"}")
+    assert relative == std.path.join(profile, "papers")
+    assert profile_projects_dir_is_custom(profile, "{\"projects_dir\":\"papers\"}")
+    let absolute = profile_configured_projects_dir(profile, "{\"projects_dir\":\"C:\\\\papers\"}")
+    assert absolute == "C:\\papers"
+    assert profile_projects_dir_is_custom(profile, "{\"projects_dir\":\"C:\\\\papers\"}")
+    let default = profile_default_projects_dir(profile)
+    let saved = profile_projects_dir_encode(default)
+    assert profile_configured_projects_dir(profile, saved) == default
+    assert !profile_projects_dir_is_custom(profile, saved)
+}
+
+test "accepts a UTF-8 BOM and keeps preference files in the profile" {
+    let profile = "C:\\profile"
+    let bom = std.text.from_scalar(0xFEFF)
+    let contents = std.text.concat(bom, "{\"projects_dir\":\"papers\"}")
+    assert profile_projects_dir_stored(profile, contents) is .Some(path) && path == std.path.join(profile, "papers")
+    assert profile_projects_dir_preference_file(profile) == std.path.join(profile, ".refract-native-projects-dir.json")
+}

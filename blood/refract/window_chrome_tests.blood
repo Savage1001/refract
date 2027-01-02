@@ -1,0 +1,133 @@
+namespace refract
+
+test "window chrome fullscreen gates match native" {
+    let normal = window_chrome_fullscreen_projection(false)
+    assert normal.controls_width == 137.0 && normal.overlay_present
+    let fullscreen = window_chrome_fullscreen_projection(true)
+    assert fullscreen.controls_width == 0.0 && !fullscreen.overlay_present
+}
+
+test "window chrome resize-strip branches match native" {
+    let maximized = window_chrome_resize_strip_projection(true, true, 10, 1.0)
+    assert maximized.resize_strip == 0.0 && maximized.maximized_gate
+        && !maximized.missing_hwnd_gate && !maximized.metrics_gate
+    let missing_hwnd = window_chrome_resize_strip_projection(false, false, 10, 1.0)
+    assert missing_hwnd.resize_strip == 5.0 && missing_hwnd.missing_hwnd_gate
+        && !missing_hwnd.metrics_gate
+    let metrics = window_chrome_resize_strip_projection(false, true, 10, 1.0)
+    assert metrics.resize_strip == 11.0 && metrics.metrics_gate
+    let scaled_metrics = window_chrome_resize_strip_projection(false, true, 10, 2.0)
+    assert scaled_metrics.resize_strip == 5.5 && scaled_metrics.metrics_gate
+    let zero_metrics = window_chrome_resize_strip_projection(false, true, 0, 1.0)
+    assert zero_metrics.resize_strip == 1.0 && zero_metrics.metrics_gate
+}
+
+test "window chrome caption-button data matches native" {
+    let minimize = window_chrome_caption_projection(.Minimize)
+    assert minimize.area is .Min && minimize.spacing == 0.0
+        && minimize.width == 45.0 && minimize.padding == 0.0 && minimize.symbol_size == 10.0
+    let maximize = window_chrome_caption_projection(.Maximize)
+    assert maximize.area is .Max && maximize.spacing == 1.0
+        && maximize.width == 46.0 && maximize.padding == 0.5 && maximize.symbol_size == 10.0
+    let restore = window_chrome_caption_projection(.Restore)
+    assert restore.area is .Max && restore.spacing == 1.0
+        && restore.width == 46.0 && restore.padding == 0.5 && restore.symbol_size == 10.0
+    let close = window_chrome_caption_projection(.Close)
+    assert close.area is .Close && close.spacing == 1.0
+        && close.width == 46.0 && close.padding == 0.5 && close.symbol_size == 10.0
+}
+
+test "window chrome caption id/label and invoke commands match native" {
+    let minimize = window_chrome_caption_command_projection(.Minimize, true)
+    assert minimize.id == "window-minimize" && minimize.label == "Minimize"
+        && minimize.message == 274 && minimize.command == 61472
+        && minimize.post_gate && !minimize.close_gate
+    let maximize = window_chrome_caption_command_projection(.Maximize, true)
+    assert maximize.id == "window-maximize" && maximize.label == "Maximize"
+        && maximize.message == 274 && maximize.command == 61488 && maximize.post_gate
+    let restore = window_chrome_caption_command_projection(.Restore, true)
+    assert restore.id == "window-restore" && restore.label == "Restore"
+        && restore.message == 274 && restore.command == 61728 && restore.post_gate
+    let close = window_chrome_caption_command_projection(.Close, true)
+    assert close.id == "window-close" && close.label == "Close"
+        && close.message == 16 && close.command == 0 && close.post_gate && close.close_gate
+    let absent = window_chrome_caption_command_projection(.Minimize, false)
+    assert !absent.post_gate && !absent.close_gate
+        && absent.message == 0 && absent.command == 0
+}
+
+test "window chrome caption symbol snapping data matches native" {
+    let unit = window_chrome_caption_snap_projection(1.25, 2.75, 1.0)
+    assert unit.origin_x == 1.0 && unit.origin_y == 3.0
+        && unit.extent == 10.0 && unit.stroke == 1.0
+    let scaled = window_chrome_caption_snap_projection(0.75, 1.25, 2.0)
+    assert scaled.origin_x == 1.0 && scaled.origin_y == 1.5
+        && scaled.extent == 10.0 && scaled.stroke == 1.0
+    let negative_tie = window_chrome_caption_snap_projection(-0.5, -1.5, 1.0)
+    assert negative_tie.origin_x == -1.0 && negative_tie.origin_y == -2.0
+        && negative_tie.extent == 10.0 && negative_tie.stroke == 1.0
+    let scaled_four = window_chrome_caption_snap_projection(0.375, 0.625, 4.0)
+    assert scaled_four.origin_x == 0.5 && scaled_four.origin_y == 0.75
+        && scaled_four.extent == 10.0 && scaled_four.stroke == 1.0
+}
+
+test "window chrome caption hover and pressed colors match native" {
+    let close = window_chrome_caption_style_projection(.Close, 0x123456, 0.25, 0xabcdef, 0.75)
+    assert close.hover_rgb == 0xe81123 && close.pressed_rgb == 0xe81123
+        && close.hover_alpha == 1.0 && close.pressed_alpha == 152.0 / 255.0
+        && close.hover_symbol_rgb == 0xffffff && close.hover_symbol_alpha == 1.0
+    let minimize = window_chrome_caption_style_projection(.Minimize, 0x123456, 1.0, 0xabcdef, 1.0)
+    assert minimize.hover_rgb == 0x123456 && minimize.pressed_rgb == 0x123456
+        && minimize.hover_alpha == 26.0 / 255.0 && minimize.pressed_alpha == 51.0 / 255.0
+        && minimize.hover_symbol_rgb == 0xabcdef && minimize.hover_symbol_alpha == 1.0
+    let scaled = window_chrome_caption_style_projection(.Restore, 0x123456, 0.5, 0xabcdef, 0.25)
+    assert scaled.hover_rgb == 0x123456 && scaled.pressed_rgb == 0x123456
+        && scaled.hover_alpha == 0.5 * (26.0 / 255.0)
+        && scaled.pressed_alpha == 0.5 * (51.0 / 255.0)
+        && scaled.hover_symbol_rgb == 0xabcdef && scaled.hover_symbol_alpha == 0.25
+}
+
+test "window chrome caption corner rounded-scale data matches native" {
+    let square = window_chrome_caption_corner_projection(false, 0.0)
+    assert square.corner == 0.0 && !square.rounded_gate
+    let unit = window_chrome_caption_corner_projection(true, 1.0)
+    assert unit.corner == 1.0 && unit.rounded_gate
+    let scaled = window_chrome_caption_corner_projection(true, 2.0)
+    assert scaled.corner == 1.5 && scaled.rounded_gate
+    let fractional = window_chrome_caption_corner_projection(true, 0.5)
+    assert fractional.corner == 0.0 && fractional.rounded_gate
+    let scaled_four = window_chrome_caption_corner_projection(true, 4.0)
+    assert scaled_four.corner == 1.5 && scaled_four.rounded_gate
+}
+
+test "window chrome caption minimize and restore geometry data matches native" {
+    let minimize = window_chrome_caption_geometry_projection(.Minimize, 1.0, 2.0, 1.0, 1.0, 1.0)
+    assert minimize is .Minimize(minimize_bounds) && minimize_bounds.x == 1.0
+        && minimize_bounds.y == 3.0 && minimize_bounds.width == 1.0 && minimize_bounds.height == 1.0
+    let scaled_minimize = window_chrome_caption_geometry_projection(.Minimize, 1.0, 2.0, 10.0, 1.0, 2.0)
+    assert scaled_minimize is .Minimize(scaled_bounds) && scaled_bounds.x == 1.0
+        && scaled_bounds.y == 7.0 && scaled_bounds.width == 10.0 && scaled_bounds.height == 1.0
+    let restore = window_chrome_caption_geometry_projection(.Restore, 1.0, 2.0, 10.0, 1.0, 1.0)
+    assert restore is .Restore(restore_geometry) && restore_geometry.front.x == 1.0
+        && restore_geometry.front.y == 4.0 && restore_geometry.front.width == 8.0
+        && restore_geometry.front.height == 8.0 && restore_geometry.rear.x == 3.0
+        && restore_geometry.rear.y == 2.0 && restore_geometry.rear.width == 8.0
+        && restore_geometry.rear.height == 8.0 && restore_geometry.mask_top.x == 1.0
+        && restore_geometry.mask_top.y == 2.0 && restore_geometry.mask_top.width == 10.0
+        && restore_geometry.mask_top.height == 2.0 && restore_geometry.mask_side.x == 9.0
+        && restore_geometry.mask_side.y == 4.0 && restore_geometry.mask_side.width == 2.0
+        && restore_geometry.mask_side.height == 8.0
+    let scaled_restore = window_chrome_caption_geometry_projection(.Restore, 1.0, 2.0, 10.0, 1.0, 2.0)
+    assert scaled_restore is .Restore(scaled_geometry) && scaled_geometry.front.y == 4.0
+        && scaled_geometry.rear.x == 3.0 && scaled_geometry.mask_side.x == 9.0
+        && scaled_geometry.mask_side.width == 2.0
+}
+
+test "window chrome caption maximize square geometry data matches native" {
+    let square = window_chrome_caption_maximize_geometry_projection(1.0, 2.0, 10.0)
+    assert square.x == 1.0 && square.y == 2.0
+        && square.width == 10.0 && square.height == 10.0
+    let fractional = window_chrome_caption_maximize_geometry_projection(3.0, 4.0, 5.0)
+    assert fractional.x == 3.0 && fractional.y == 4.0
+        && fractional.width == 5.0 && fractional.height == 5.0
+}

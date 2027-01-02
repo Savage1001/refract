@@ -1,0 +1,91 @@
+namespace refract
+
+priv fn project_drop_file_name(path: str) -> str {
+    let normalized = path.replace("\\", "/")
+    let parts = normalized.split("/")
+    if parts.is_empty() { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn project_drop_raw_extension(path: str) -> Option<str> {
+    let name = project_drop_file_name(path)
+    if name == "." || name == ".." { return .None }
+    let dot: u64 = std.u64.MAX
+    let index: u64 = 0
+    while index < name.len() {
+        if name.byte(index) == 46 { dot = index }
+        index += 1
+    }
+    if dot == std.u64.MAX || dot == 0 { return .None }
+    .Some(name[dot + 1..].clone())
+}
+
+priv fn project_drop_supported_extension(path: str) -> Option<str> {
+    let raw = project_drop_raw_extension(path)
+    if raw.is_none() { return .None }
+    let extension: str = raw?? ""
+    let folded = extension.lower()
+    for candidate in ["tex", "bib", "bst", "cls", "sty", "def", "fd", "ltx", "dtx", "ins", "pdf", "png", "jpg", "jpeg", "webp", "svg", "eps", "csv", "tsv", "md", "txt", "json", "yaml", "yml"] {
+        if candidate == folded { return .Some(folded) }
+    }
+    .None
+}
+
+priv fn project_drop_is_app_bundle(path: str) -> bool {
+    let raw = project_drop_raw_extension(path)
+    if raw.is_none() { return false }
+    (raw?? "").lower() == "app"
+}
+
+priv fn project_drop_rejection_message(
+    path: str,
+    is_dir: bool,
+    metadata_ok: bool,
+    is_symlink: bool,
+) -> str {
+    let name = project_drop_file_name(path)
+    let message: str = "Cannot add “"
+    message.push(name)
+    message.push("” to Project Files: ")
+    if is_dir && !project_drop_is_app_bundle(path) {
+        message.push("folders can’t be dropped. Use Add to project to upload a folder.")
+        return message
+    }
+    if !is_valid_project_component(name, true) {
+        message.push("file name is not allowed.")
+        return message
+    }
+    if project_drop_supported_extension(path).is_none() {
+        let raw = project_drop_raw_extension(path)
+        if raw is .Some(extension) {
+            message.push("unsupported file type (.")
+            message.push(extension)
+            message.push(").")
+        } else {
+            message.push("unsupported file type (no extension).")
+        }
+        return message
+    }
+    if !metadata_ok {
+        message.push("the file could not be read.")
+        return message
+    }
+    if is_symlink {
+        message.push("symbolic links can’t be dropped.")
+        return message
+    }
+    message.push("unsupported file type.")
+    message
+}
+
+priv fn project_drop_preview_label(valid_count: u64, all_folders: bool) -> str {
+    if valid_count == 0 && all_folders { return "Folders can’t be dropped here" }
+    if valid_count == 0 { return "File type not allowed" }
+    if valid_count > 1 {
+        let label: str = "Drop "
+        std.text.push_u64(mut label, valid_count)
+        label.push(" files into Project Files")
+        return label
+    }
+    "Drop into Project Files"
+}

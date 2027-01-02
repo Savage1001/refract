@@ -1,0 +1,87 @@
+namespace refract
+
+// Pure in-memory projections of native/src/file_transfer_view.rs; no transfer or persistence effects.
+@derive(std.Eq)
+priv enum FileTransfer {
+    File(str),
+    Zip,
+    Pdf(str),
+}
+
+@derive(std.Eq)
+priv enum FileTransferScope {
+    CloseFile(str),
+    Projects,
+}
+
+@derive(std.Eq)
+priv struct FileTransferGateProjection {
+    proceed: bool,
+    toast: Option<str>,
+}
+
+priv fn file_transfer_suggested_name(transfer: FileTransfer) -> str {
+    match transfer {
+        .File(path) => project_path_name(path),
+        .Zip => "project.zip",
+        .Pdf(_) => "main.pdf",
+    }
+}
+
+priv fn file_transfer_operation(transfer: FileTransfer) -> str {
+    match transfer {
+        .File(_) => "download file",
+        .Zip => "export project",
+        .Pdf(_) => "download PDF",
+    }
+}
+
+priv fn file_transfer_success_message(transfer: FileTransfer) -> str {
+    match transfer {
+        .File(_) => "File downloaded",
+        .Zip => "Project exported",
+        .Pdf(_) => "PDF downloaded",
+    }
+}
+
+priv fn file_transfer_scope(transfer: FileTransfer) -> FileTransferScope {
+    match transfer {
+        .File(path) => .CloseFile(path.clone()),
+        .Zip => .Projects,
+        .Pdf(_) => .Projects,
+    }
+}
+
+priv fn file_transfer_pending_message(transfer: FileTransfer) -> str {
+    let message: str = "Couldn’t "
+    message.push(file_transfer_operation(transfer))
+    message.push(". Save pending changes and try again.")
+    message
+}
+
+priv fn file_transfer_error_message(transfer: FileTransfer, error: str) -> str {
+    let message: str = "Couldn’t "
+    message.push(file_transfer_operation(transfer))
+    message.push(". ")
+    message.push(error)
+    message
+}
+
+priv fn file_transfer_gate(
+    transfer: FileTransfer,
+    active_dialog: bool,
+    selected: bool,
+    ready: bool,
+    has_edits: bool,
+) -> FileTransferGateProjection {
+    if active_dialog || !selected {
+        return FileTransferGateProjection { proceed: false, toast: .None }
+    }
+    if !ready || has_edits {
+        return FileTransferGateProjection {
+            proceed: false,
+            toast: .Some(file_transfer_pending_message(transfer)),
+        }
+    }
+    FileTransferGateProjection { proceed: true, toast: .None }
+}

@@ -1,0 +1,34 @@
+namespace refract
+
+priv fn settings_title_case(value: str) -> str {
+    if value == "xhigh" { return "Extra high" }
+    let replaced = value.replace("-", " ").replace("_", " ")
+    let result: str = ""
+    let first = true
+    for c: u32 in replaced.chars() {
+        if first {
+            std.text.push_char(mut result, std.text.upper_char(std.text.Char(c)))
+            first = false
+        } else {
+            std.text.push_scalar(mut result, c)
+        }
+    }
+    result
+}
+
+priv fn settings_pending_model_label(id: str) -> str {
+    let words: Vec<str> = []
+    let word: str = ""
+    for c: u32 in id.chars() {
+        if c == 45 || c == 95 {
+            if !word.is_empty() {
+                words.push(settings_title_case(word))
+                word = ""
+            }
+        } else {
+            std.text.push_scalar(mut word, c)
+        }
+    }
+    if !word.is_empty() { words.push(settings_title_case(word)) }
+    std.text.join(words, " ")
+}

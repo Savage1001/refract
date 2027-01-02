@@ -1,0 +1,34 @@
+namespace refract
+
+test "file search UTF16 floor and reverse windows preserve char boundaries" {
+    assert file_search_floor_units("é🚀x", 1) == 2
+    assert file_search_truncate_utf16("é🚀x", 1) == "é"
+    assert file_search_truncate_utf16("🚀x", 1) == ""
+    assert file_search_extend_back_units("a🚀", 5, 1) == 5
+    assert file_search_extend_back_units("a🚀", 5, 2) == 1
+}
+
+test "file search short excerpt keeps the original highlight range" {
+    assert file_search_windowed_excerpt("needle at the start", 0, 6, 240) is .Some(projection) && projection.excerpt == "needle at the start" && projection.highlight_start == 0 && projection.highlight_end == 6
+    assert file_search_windowed_excerpt("needle", 4, 2, 240).is_none()
+    assert file_search_windowed_excerpt("needle", 0, 7, 240).is_none()
+}
+
+test "file search centers a match past the UTF16 excerpt budget" {
+    let emoji = std.text.from_scalar(0x1F680)
+    let prefix = std.text.repeat("é", 150)
+    let line = std.text.concat(std.text.concat(prefix, emoji), std.text.concat(std.text.repeat("x", 149), "needle 🚀 tail"))
+    let start = prefix.len() + emoji.len() + 149
+    let expected = std.text.concat("…", std.text.concat(std.text.repeat("x", 77), "needle 🚀 tail"))
+    assert utf16_len(prefix) + 2 + 149 == 301
+    assert file_search_windowed_excerpt(line, start, start + 6, 240) is .Some(projection) && projection.excerpt == expected && projection.highlight_start == 80 && projection.highlight_end == 86
+}
+
+test "file search clamps an overlong match with ellipses on both ends" {
+    let emoji = std.text.from_scalar(0x1F680)
+    let line = std.text.concat("before ", std.text.repeat(emoji, 240))
+    let start = "before ".len()
+    let expected_body = std.text.repeat(emoji, 119)
+    let expected = std.text.concat("…", std.text.concat(expected_body, "…"))
+    assert file_search_windowed_excerpt(line, start, line.len(), 240) is .Some(projection) && projection.excerpt == expected && projection.highlight_start == 3 && projection.highlight_end == 479 && utf16_len(projection.excerpt) == 240
+}

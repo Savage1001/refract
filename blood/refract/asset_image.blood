@@ -1,0 +1,540 @@
+namespace refract
+
+// Pure data projections of native/src/asset_image.rs decode limits and dimension checks.
+// Caller-supplied dimensions keep decoding, rasterization, GPUI images, and App effects out.
+priv const ASSET_IMAGE_MAX_IMAGE_SIDE: u32 = 8192
+priv const ASSET_IMAGE_MAX_PIXEL_BYTES: u64 = 67_108_864
+priv const ASSET_IMAGE_MAX_ANIMATION_FRAMES: u64 = 2000
+
+@derive(Copy, std.Eq)
+priv struct AssetImageDecodeLimitsProjection {
+    max_width: u32,
+    max_height: u32,
+    max_alloc: u64,
+}
+
+priv fn asset_image_decode_limits_projection() -> AssetImageDecodeLimitsProjection {
+    return AssetImageDecodeLimitsProjection {
+        max_width: ASSET_IMAGE_MAX_IMAGE_SIDE,
+        max_height: ASSET_IMAGE_MAX_IMAGE_SIDE,
+        max_alloc: ASSET_IMAGE_MAX_PIXEL_BYTES,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct AssetImageDimensionsProjection {
+    capped_width: u32,
+    capped_height: u32,
+    byte_len: u64,
+    rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_check_dimensions_projection(
+    width: u32,
+    height: u32
+) -> AssetImageDimensionsProjection {
+    let capped_width: u32 = if width > ASSET_IMAGE_MAX_IMAGE_SIDE { ASSET_IMAGE_MAX_IMAGE_SIDE } else { width }
+    let capped_height: u32 = if height > ASSET_IMAGE_MAX_IMAGE_SIDE { ASSET_IMAGE_MAX_IMAGE_SIDE } else { height }
+    let byte_len: u64 = capped_width.to_u64() * capped_height.to_u64() * 4
+    let rejected = width > ASSET_IMAGE_MAX_IMAGE_SIDE || height > ASSET_IMAGE_MAX_IMAGE_SIDE
+        || byte_len == 0 || byte_len > ASSET_IMAGE_MAX_PIXEL_BYTES
+    return AssetImageDimensionsProjection {
+        capped_width: capped_width,
+        capped_height: capped_height,
+        byte_len: byte_len,
+        rejected: rejected,
+        accepted: !rejected,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs thumbnail_buffer decisions.
+// Caller-supplied dimensions and side keep decoding, resizing, rasterization, GPUI images,
+// and App effects out. Images that fit are kept; all others are gated for resize.
+@derive(Copy, std.Eq)
+priv struct AssetImageThumbnailDecisionProjection {
+    keep_original: bool,
+    resize_gate: bool,
+}
+
+priv fn asset_image_thumbnail_decision_projection(
+    width: u32,
+    height: u32,
+    side: u32
+) -> AssetImageThumbnailDecisionProjection {
+    let fits = width <= side && height <= side
+    return AssetImageThumbnailDecisionProjection {
+        keep_original: fits,
+        resize_gate: !fits,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs animation frame accumulation and limits.
+// Builds on the existing per-frame dimension projection. Caller-supplied prior totals and
+// frame counts keep decoding, rasterization, GPUI images, and App effects out. The checked
+// frame byte length is added before the accumulated pixel-budget and 2000-frame gates.
+@derive(Copy, std.Eq)
+priv struct AssetImageAnimationStepProjection {
+    total_bytes: u64,
+    decoded_frames: u64,
+    dimensions_rejected: bool,
+    frame_limit_reached: bool,
+    pixel_budget_exceeded: bool,
+    rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_animation_step_projection(
+    prior_total: u64,
+    prior_frames: u64,
+    frame: AssetImageDimensionsProjection
+) -> AssetImageAnimationStepProjection requires prior_total <= ASSET_IMAGE_MAX_PIXEL_BYTES && prior_frames <= ASSET_IMAGE_MAX_ANIMATION_FRAMES {
+    let dimensions_rejected = frame.rejected
+    let total_bytes: u64 = if dimensions_rejected { prior_total } else { prior_total + frame.byte_len }
+    let frame_limit_reached = !dimensions_rejected && prior_frames == ASSET_IMAGE_MAX_ANIMATION_FRAMES
+    let pixel_budget_exceeded = !dimensions_rejected && total_bytes > ASSET_IMAGE_MAX_PIXEL_BYTES
+    let rejected = dimensions_rejected || frame_limit_reached || pixel_budget_exceeded
+    let decoded_frames: u64 = if rejected { prior_frames } else { prior_frames + 1 }
+    return AssetImageAnimationStepProjection {
+        total_bytes: total_bytes,
+        decoded_frames: decoded_frames,
+        dimensions_rejected: dimensions_rejected,
+        frame_limit_reached: frame_limit_reached,
+        pixel_budget_exceeded: pixel_budget_exceeded,
+        rejected: rejected,
+        accepted: !rejected,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs animation loop break decisions.
+// Caller-supplied thumbnail presence and decoded-frame count keep decoding, rasterization,
+// GPUI images, and App effects out. Thumbnail decoding breaks after the first pushed frame;
+// full-size decoding retains the animation. Empty-frame rejection is a separate checkpoint.
+@derive(Copy, std.Eq)
+priv struct AssetImageAnimationBreakProjection {
+    decoded_frames: u64,
+    break_after_first: bool,
+    keep_animation: bool,
+}
+
+priv fn asset_image_animation_break_projection(
+    thumbnail_side_present: bool,
+    decoded_frames: u64
+) -> AssetImageAnimationBreakProjection {
+    return AssetImageAnimationBreakProjection {
+        decoded_frames: decoded_frames,
+        break_after_first: thumbnail_side_present,
+        keep_animation: !thumbnail_side_present,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs animation empty-frame result gate.
+// Caller-supplied decoded-frame count keeps decoding, rasterization, GPUI images, and App
+// effects out. Zero frames are rejected; nonempty results are accepted.
+@derive(Copy, std.Eq)
+priv struct AssetImageAnimationEmptyFrameProjection {
+    decoded_frames: u64,
+    empty_rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_animation_empty_frame_projection(
+    decoded_frames: u64
+) -> AssetImageAnimationEmptyFrameProjection {
+    let empty_rejected = decoded_frames == 0
+    return AssetImageAnimationEmptyFrameProjection {
+        decoded_frames: decoded_frames,
+        empty_rejected: empty_rejected,
+        accepted: !empty_rejected,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs render_svg scale selection.
+// Caller-supplied dimensions and thumbnail-side gates keep SVG parsing, rasterization, GPUI
+// images, and App effects out. Thumbnail mode divides the side by the longest dimension;
+// full-size mode selects min(1.0, 4096 / longest).
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgScaleProjection {
+    longest: f32,
+    scale: f32,
+    thumbnail_gate: bool,
+    full_size_gate: bool,
+}
+
+priv fn asset_image_svg_scale_projection(
+    width: f32,
+    height: f32,
+    thumbnail_side_present: bool,
+    thumbnail_side: u32
+) -> AssetImageSvgScaleProjection {
+    let longest: f32 = if width > height { width } else { height }
+    let scale: f32 = if thumbnail_side_present { thumbnail_side.to_f32() / longest } else { std.f32.min(1.0, 4096.0 / longest) }
+    return AssetImageSvgScaleProjection {
+        longest: longest,
+        scale: scale,
+        thumbnail_gate: thumbnail_side_present,
+        full_size_gate: !thumbnail_side_present,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs render_svg_icon scale selection.
+// Caller-supplied dimensions and pixel size keep SVG parsing, rasterization, GPUI images,
+// and App effects out. The scale is pixels divided by the longest dimension.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgIconScaleProjection {
+    longest: f32,
+    scale: f32,
+}
+
+priv fn asset_image_svg_icon_scale_projection(
+    width: f32,
+    height: f32,
+    pixels: f32
+) -> AssetImageSvgIconScaleProjection {
+    let longest: f32 = if width > height { width } else { height }
+    return AssetImageSvgIconScaleProjection {
+        longest: longest,
+        scale: pixels / longest,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs render_svg_tree output dimensions.
+// Caller-supplied dimensions and scale keep pixmap allocation, rasterization, GPUI images,
+// and App effects out. Each scaled dimension is ceiled before conversion to u32.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgOutputDimensionsProjection {
+    width: u32,
+    height: u32,
+}
+
+priv fn asset_image_svg_output_dimensions_projection(
+    width: f32,
+    height: f32,
+    scale: f32
+) -> AssetImageSvgOutputDimensionsProjection {
+    let ceiled_width = std.f32.ceil(width * scale)
+    let ceiled_height = std.f32.ceil(height * scale)
+    return AssetImageSvgOutputDimensionsProjection {
+        width: ceiled_width.to_u32(),
+        height: ceiled_height.to_u32(),
+    }
+}
+
+// Pure projection of native/src/asset_image.rs render_svg_tree pixmap allocation gate.
+// Caller-supplied allocation presence keeps pixmap allocation, rasterization, GPUI images,
+// and App effects out. A missing allocation is rejected; a present allocation is accepted.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgPixmapAllocationProjection {
+    width: u32,
+    height: u32,
+    allocation_rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_svg_pixmap_allocation_projection(
+    width: u32,
+    height: u32,
+    pixmap_allocation_present: bool
+) -> AssetImageSvgPixmapAllocationProjection {
+    let allocation_rejected = !pixmap_allocation_present
+    return AssetImageSvgPixmapAllocationProjection {
+        width: width,
+        height: height,
+        allocation_rejected: allocation_rejected,
+        accepted: pixmap_allocation_present,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs render_svg_tree bitmap buffer gate.
+// Caller-supplied buffer presence keeps pixel buffers, rasterization, GPUI images,
+// and App effects out. A missing bitmap buffer is rejected; a present buffer is accepted.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgBitmapGateProjection {
+    width: u32,
+    height: u32,
+    bitmap_rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_svg_bitmap_gate_projection(
+    width: u32,
+    height: u32,
+    bitmap_buffer_present: bool
+) -> AssetImageSvgBitmapGateProjection {
+    let bitmap_rejected = !bitmap_buffer_present
+    return AssetImageSvgBitmapGateProjection {
+        width: width,
+        height: height,
+        bitmap_rejected: bitmap_rejected,
+        accepted: bitmap_buffer_present,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs render_svg and render_svg_icon parse gates.
+// Caller-supplied tree presence keeps SVG parsing, rasterization, GPUI images, and App
+// effects out. A missing parsed tree is rejected; a present tree is accepted.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgParseGateProjection {
+    parse_rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_svg_parse_gate_projection(
+    svg_tree_present: bool
+) -> AssetImageSvgParseGateProjection {
+    let parse_rejected = !svg_tree_present
+    return AssetImageSvgParseGateProjection {
+        parse_rejected: parse_rejected,
+        accepted: svg_tree_present,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs render_svg and render_svg_icon parse errors.
+// Caller-supplied tree presence keeps SVG parsing, rasterization, GPUI images, and App
+// effects out. A failed parse maps to io::Error::other; a present tree has no parse error.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgParseErrorProjection {
+    parse_rejected: bool,
+    other_error: bool,
+}
+
+priv fn asset_image_svg_parse_error_projection(
+    svg_tree_present: bool
+) -> AssetImageSvgParseErrorProjection {
+    let parse_rejected = !svg_tree_present
+    return AssetImageSvgParseErrorProjection {
+        parse_rejected: parse_rejected,
+        other_error: parse_rejected,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs render_svg image-href resolver.
+// Caller-supplied href presence keeps font loading, SVG parsing, rasterization, GPUI
+// images, and App effects out. The resolver returns no image href for either input.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgImageHrefProjection {
+    href_present: bool,
+    href_resolved: bool,
+}
+
+priv fn asset_image_svg_image_href_projection(
+    href_present: bool
+) -> AssetImageSvgImageHrefProjection {
+    return AssetImageSvgImageHrefProjection {
+        href_present: href_present,
+        href_resolved: false,
+    }
+}
+
+// Pure data projections of native/src/asset_image.rs PDF BMP little-endian header readers.
+// Caller-supplied header bytes keep PDF decoding, rasterization, GPUI images, and App
+// effects out. These readers only assemble little-endian header values.
+priv fn asset_image_pdf_bmp_le_u16_projection(
+    bytes: [u8; 2]
+) -> u16 {
+    return bytes[0].to_u16() | (bytes[1].to_u16() << 8)
+}
+
+priv fn asset_image_pdf_bmp_le_u32_projection(
+    bytes: [u8; 4]
+) -> u32 {
+    return bytes[0].to_u32()
+        | (bytes[1].to_u32() << 8)
+        | (bytes[2].to_u32() << 16)
+        | (bytes[3].to_u32() << 24)
+}
+
+priv fn asset_image_pdf_bmp_le_i32_projection(
+    bytes: [u8; 4]
+) -> i32 {
+    let bits = asset_image_pdf_bmp_le_u32_projection(bytes)
+    return bits.to_i32()
+}
+
+// Pure projection of native/src/asset_image.rs decode_pdf_bmp header acceptance/fallback gates.
+// Caller-supplied header fields keep PDF decoding, rasterization, GPUI images, and App
+// effects out. Header-invalid and unsupported-bpp inputs select the fallback gate.
+@derive(Copy, std.Eq)
+priv struct AssetImagePdfBmpHeaderProjection {
+    header_fallback: bool,
+    fallback_gate: bool,
+    bytes_per_pixel: u32,
+    accepted: bool,
+}
+
+priv fn asset_image_pdf_bmp_header_projection(
+    dib_size: u32,
+    raw_width: i32,
+    raw_height: i32,
+    planes: u16,
+    bits_per_pixel: u16,
+    compression: u32
+) -> AssetImagePdfBmpHeaderProjection {
+    let header_fallback = dib_size < 40 || raw_width <= 0 || raw_height == 0
+        || planes != 1 || compression != 0
+    let supported_bpp = bits_per_pixel == 24 || bits_per_pixel == 32
+    let fallback_gate = header_fallback || !supported_bpp
+    let bytes_per_pixel: u32 = if fallback_gate { 0 }
+        else if bits_per_pixel == 24 { 3 } else { 4 }
+    return AssetImagePdfBmpHeaderProjection {
+        header_fallback: header_fallback,
+        fallback_gate: fallback_gate,
+        bytes_per_pixel: bytes_per_pixel,
+        accepted: !fallback_gate,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs decode_pdf_bmp row layout and bounds.
+// Caller-supplied header fields, byte length, and overflow gates keep PDF decoding,
+// pixel buffers, rasterization, GPUI images, and App effects out.
+@derive(Copy, std.Eq)
+priv struct AssetImagePdfBmpLayoutProjection {
+    source_width: u32,
+    source_height: u32,
+    top_down: bool,
+    row_stride: u64,
+    pixel_bytes: u64,
+    header_end: u64,
+    end: u64,
+    dimensions_rejected: bool,
+    pixel_overflow: bool,
+    end_overflow: bool,
+    bounds_rejected: bool,
+    invalid_rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_pdf_bmp_layout_projection(
+    raw_width: i32,
+    raw_height: i32,
+    bytes_per_pixel: u32,
+    data_offset: u64,
+    dib_size: u32,
+    bytes_len: u64,
+    pixel_overflow: bool,
+    end_overflow: bool
+) -> AssetImagePdfBmpLayoutProjection {
+    let source_width: u32 = raw_width.to_u32()
+    let height_magnitude: i64 = if raw_height < 0 { 0 - raw_height.to_i64() }
+        else { raw_height.to_i64() }
+    let source_height: u32 = height_magnitude.to_u32()
+    let top_down = raw_height < 0
+    let dimensions = asset_image_check_dimensions_projection(source_width, source_height)
+    let dimensions_rejected = dimensions.rejected
+    let row_bytes: u64 = source_width.to_u64() * bytes_per_pixel.to_u64()
+    let row_stride: u64 = if dimensions_rejected { 0 } else { (row_bytes + 3) / 4 * 4 }
+    let pixel_bytes: u64 = if dimensions_rejected || pixel_overflow { 0 }
+        else { row_stride * source_height.to_u64() }
+    let header_end: u64 = 14 + dib_size.to_u64()
+    let end: u64 = if dimensions_rejected || pixel_overflow || end_overflow { 0 }
+        else { data_offset + pixel_bytes }
+    let bounds_rejected = !dimensions_rejected && !pixel_overflow && !end_overflow
+        && (data_offset < header_end || end > bytes_len)
+    let invalid_rejected = dimensions_rejected || pixel_overflow || end_overflow || bounds_rejected
+    return AssetImagePdfBmpLayoutProjection {
+        source_width: source_width,
+        source_height: source_height,
+        top_down: top_down,
+        row_stride: row_stride,
+        pixel_bytes: pixel_bytes,
+        header_end: header_end,
+        end: end,
+        dimensions_rejected: dimensions_rejected,
+        pixel_overflow: pixel_overflow,
+        end_overflow: end_overflow,
+        bounds_rejected: bounds_rejected,
+        invalid_rejected: invalid_rejected,
+        accepted: !invalid_rejected,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs decode_pdf_bmp row order and alpha gates.
+// Caller-supplied row, height, and alpha values keep pixel buffers, rasterization, GPUI
+// images, and App effects out. Bottom-up rows reverse; 32bpp rows also select swap gates.
+@derive(Copy, std.Eq)
+priv struct AssetImagePdfBmpRowAlphaProjection {
+    source_row: u64,
+    reverse_gate: bool,
+    swap_gate: bool,
+    output_alpha: u8,
+    opaque_gate: bool,
+}
+
+priv fn asset_image_pdf_bmp_row_alpha_projection(
+    row: u64,
+    source_height: u64,
+    top_down: bool,
+    bytes_per_pixel: u32,
+    alpha: u8
+) -> AssetImagePdfBmpRowAlphaProjection requires row < source_height && (bytes_per_pixel == 3 || bytes_per_pixel == 4) {
+    let source_row: u64 = if top_down { row } else { source_height - 1 - row }
+    let reverse_gate = !top_down
+    let swap_gate = !top_down && bytes_per_pixel == 4
+    let opaque_gate = bytes_per_pixel == 3 || alpha == 0
+    let output_alpha: u8 = if opaque_gate { 255 } else { alpha }
+    return AssetImagePdfBmpRowAlphaProjection {
+        source_row: source_row,
+        reverse_gate: reverse_gate,
+        swap_gate: swap_gate,
+        output_alpha: output_alpha,
+        opaque_gate: opaque_gate,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs decode_pdf_bmp target-dimension gate.
+// Caller-supplied source and target dimensions keep thumbnail filtering, rasterization,
+// GPUI images, and App effects out. Either excess dimension selects the thumbnail gate.
+@derive(Copy, std.Eq)
+priv struct AssetImagePdfBmpTargetProjection {
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+    thumbnail_gate: bool,
+    direct_gate: bool,
+}
+
+priv fn asset_image_pdf_bmp_target_projection(
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32
+) -> AssetImagePdfBmpTargetProjection {
+    let thumbnail_gate = source_width > target_width || source_height > target_height
+    return AssetImagePdfBmpTargetProjection {
+        source_width: source_width,
+        source_height: source_height,
+        target_width: target_width,
+        target_height: target_height,
+        thumbnail_gate: thumbnail_gate,
+        direct_gate: !thumbnail_gate,
+    }
+}
+
+// Pure projection of native/src/asset_image.rs decode_pdf_bmp RgbaImage::from_raw buffer gate.
+// image 0.25.10 check_image_fits accepts buffer_len >= expected_len and uses checked length;
+// caller-supplied accepted dimensions and buffer length keep allocation and rasterization out.
+@derive(Copy, std.Eq)
+priv struct AssetImagePdfBmpBufferProjection {
+    expected_len: u64,
+    buffer_len: u64,
+    length_overflow: bool,
+    buffer_rejected: bool,
+    accepted: bool,
+}
+
+priv fn asset_image_pdf_bmp_buffer_projection(
+    dimensions: AssetImageDimensionsProjection,
+    buffer_len: u64,
+    length_overflow: bool
+) -> AssetImagePdfBmpBufferProjection requires dimensions.accepted {
+    let expected_len: u64 = if length_overflow { 0 } else { dimensions.byte_len }
+    let buffer_rejected = length_overflow || buffer_len < expected_len
+    return AssetImagePdfBmpBufferProjection {
+        expected_len: expected_len,
+        buffer_len: buffer_len,
+        length_overflow: length_overflow,
+        buffer_rejected: buffer_rejected,
+        accepted: !buffer_rejected,
+    }
+}

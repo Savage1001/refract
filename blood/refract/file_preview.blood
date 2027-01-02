@@ -1,0 +1,319 @@
+namespace refract
+
+// Pure in-memory projections of native/src/file_preview.rs; no file reads or decoded preview effects.
+@derive(Copy, std.Eq)
+priv enum FilePreviewImageKind {
+    Bmp,
+    Gif,
+    Jpeg,
+    Png,
+    Svg,
+    WebP,
+}
+
+@derive(Copy, std.Eq)
+priv enum FilePreviewKind {
+    Text,
+    Image(FilePreviewImageKind),
+    Pdf,
+    Binary,
+}
+
+@derive(std.Eq)
+priv enum FilePreviewProjection {
+    Text(str),
+    Image(FilePreviewImageKind),
+    Pdf,
+    Unsupported(str),
+}
+
+priv fn file_preview_ascii_lower(value: str) -> str {
+    let result: str = ""
+    for c: u32 in value.chars() {
+        if c >= 65 && c <= 90 {
+            std.text.push_scalar(mut result, c + 32)
+        } else {
+            std.text.push_scalar(mut result, c)
+        }
+    }
+    result
+}
+
+priv fn file_preview_extension(name: str) -> str {
+    let file = project_path_name(name)
+    let index: u64 = file.len()
+    while index > 0 {
+        index = index - 1
+        if file.byte(index) == 46 {
+            return file_preview_ascii_lower(file[index + 1..].clone())
+        }
+    }
+    ""
+}
+
+priv fn file_preview_bytes_start(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() { return false }
+    let index: u64 = 0
+    while index < prefix.len() {
+        if bytes[index] != prefix[index] { return false }
+        index += 1
+    }
+    true
+}
+
+priv fn file_preview_has_control(bytes: [u8]) -> bool {
+    let index: u64 = 0
+    while index < bytes.len() {
+        let b = bytes[index]
+        if b <= 8 || b == 11 || (b >= 14 && b <= 31) || b == 127 { return true }
+        index += 1
+    }
+    false
+}
+
+priv fn file_preview_pe_executable(bytes: [u8]) -> bool {
+    if bytes.len() < 64 { return false }
+    let offset: u64 = bytes[60].to_u64()
+        + bytes[61].to_u64() * 256
+        + bytes[62].to_u64() * 65536
+        + bytes[63].to_u64() * 16777216
+    if offset + 4 > bytes.len() { return false }
+    if bytes[offset] != 80 || bytes[offset + 1] != 69 || bytes[offset + 2] != 0 || bytes[offset + 3] != 0 { return false }
+    true
+}
+
+priv fn file_preview_binary_extension(extension: str) -> bool {
+    extension == "bin" || extension == "sqlite" || extension == "sqlite3" || extension == "db"
+        || extension == "class" || extension == "wasm" || extension == "npy" || extension == "pkl"
+        || extension == "rds" || extension == "zip" || extension == "gz" || extension == "tar"
+        || extension == "7z" || extension == "rar" || extension == "exe" || extension == "dll"
+        || extension == "so" || extension == "dylib" || extension == "woff" || extension == "woff2"
+        || extension == "ttf" || extension == "otf" || extension == "eot" || extension == "docx"
+        || extension == "xlsx" || extension == "pptx" || extension == "mp3" || extension == "mp4"
+        || extension == "mov" || extension == "avi" || extension == "eps"
+}
+
+priv fn file_preview_kind(name: str, bytes: [u8]) -> FilePreviewKind {
+    let extension = file_preview_extension(name)
+    if extension == "pdf" || file_preview_bytes_start(bytes, [37, 80, 68, 70, 45]) { return .Pdf }
+    if extension == "bmp" { return .Image(.Bmp) }
+    if extension == "png" { return .Image(.Png) }
+    if extension == "jpg" || extension == "jpeg" { return .Image(.Jpeg) }
+    if extension == "gif" { return .Image(.Gif) }
+    if extension == "webp" { return .Image(.WebP) }
+    if extension == "svg" { return .Image(.Svg) }
+    if file_preview_binary_extension(extension) { return .Binary }
+    if file_preview_bytes_start(bytes, [127, 69, 76, 70]) { return .Binary }
+    if file_preview_bytes_start(bytes, [77, 90]) && file_preview_pe_executable(bytes) { return .Binary }
+    if file_preview_bytes_start(bytes, [80, 75, 3, 4])
+        || file_preview_bytes_start(bytes, [80, 75, 5, 6])
+        || file_preview_bytes_start(bytes, [80, 75, 7, 8]) { return .Binary }
+    if file_preview_has_control(bytes) { return .Binary }
+    .Text
+}
+
+priv fn file_preview_is_text_asset(name: str, bytes: [u8]) -> bool {
+    file_preview_kind(name, bytes) is .Text
+}
+
+priv fn file_preview_not_text_message() -> str {
+    "This file cannot be previewed as text."
+}
+
+priv fn file_preview_too_large_message() -> str {
+    "This file is too large to preview."
+}
+
+priv fn file_preview_utf8(bytes: [u8]) -> Option<str> {
+    let decoded: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch { std.Malformed { .. } => .None }
+    decoded
+}
+
+priv fn file_preview_inspect_projection(name: str, bytes: [u8], too_large: bool) -> FilePreviewProjection {
+    if too_large { return .Unsupported(file_preview_too_large_message()) }
+    let kind = file_preview_kind(name, bytes)
+    match kind {
+        .Text => {
+            if file_preview_utf8(bytes) is .Some(text) { return .Text(text) }
+            return .Unsupported(file_preview_not_text_message())
+        }
+        .Image(image) => .Image(image),
+        .Pdf => .Pdf,
+        .Binary => .Unsupported(file_preview_not_text_message()),
+    }
+}
+
+// Pure data projection of native/src/file_preview.rs thumbnail_stamp.
+// Caller-supplied extension/metadata/link/modified outcomes keep Path::new,
+// extension/to_str/to_ascii_lowercase, fs::symlink_metadata, file_type.is_symlink,
+// project_management::is_link, metadata.len/modified, thumbnail generation,
+// filesystem, and App effects out. Existing file_preview extension/kind and
+// thumbnail-stamp value projections remain separate. extension_supported and
+// extension_rejected represent extension extraction/acceptance as data only;
+// metadata_* represents symlink_metadata.ok()?; symlink_rejected and
+// project_link_checked/project_link_rejected represent the native || rhs
+// short-circuit as data only; modified_* represents metadata.modified().ok()?;
+// stamp_returned/none_returned represent Some/None as data only. No filesystem,
+// thumbnail generation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct FilePreviewThumbnailStampProjection {
+    extension_supported: bool,
+    extension_rejected: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_failed: bool,
+    symlink_checked: bool,
+    symlink_rejected: bool,
+    project_link_checked: bool,
+    project_link_rejected: bool,
+    link_rejected: bool,
+    modified_attempted: bool,
+    modified_succeeded: bool,
+    modified_failed: bool,
+    stamp_returned: bool,
+    none_returned: bool,
+}
+
+priv fn file_preview_thumbnail_stamp_gate_projection(
+    extension_present: bool,
+    extension_supported: bool,
+    metadata_ok: bool,
+    symlink: bool,
+    project_link: bool,
+    modified_ok: bool
+) -> FilePreviewThumbnailStampProjection {
+    let extension_supported_gate = extension_present && extension_supported
+    let extension_rejected = !extension_supported_gate
+    let metadata_attempted = extension_supported_gate
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let symlink_checked = metadata_succeeded
+    let symlink_rejected = symlink_checked && symlink
+    let project_link_checked = symlink_checked && !symlink
+    let project_link_rejected = project_link_checked && project_link
+    let link_rejected = symlink_rejected || project_link_rejected
+    let modified_attempted = metadata_succeeded && !link_rejected
+    let modified_succeeded = modified_attempted && modified_ok
+    let modified_failed = modified_attempted && !modified_ok
+    let stamp_returned = modified_succeeded
+    let none_returned = extension_rejected || metadata_failed || link_rejected || modified_failed
+    return FilePreviewThumbnailStampProjection {
+        extension_supported: extension_supported_gate,
+        extension_rejected: extension_rejected,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_failed: metadata_failed,
+        symlink_checked: symlink_checked,
+        symlink_rejected: symlink_rejected,
+        project_link_checked: project_link_checked,
+        project_link_rejected: project_link_rejected,
+        link_rejected: link_rejected,
+        modified_attempted: modified_attempted,
+        modified_succeeded: modified_succeeded,
+        modified_failed: modified_failed,
+        stamp_returned: stamp_returned,
+        none_returned: none_returned,
+    }
+}
+
+// Pure data projection of native/src/file_preview.rs inspect_file initial gates.
+// Caller-supplied directory/path/read outcomes keep project_directory, source_path,
+// read_local_file, kind, String::from_utf8, filesystem, path evaluation, reading,
+// preview decoding, and App effects out. Existing generic bounded-read,
+// file_preview_inspect_projection, and read_source preview-match projections remain
+// separate. directory_*/path_* represent project_directory/source_path ...? as data
+// only; read_* represents read_local_file outcomes as data only; invalid_data_error
+// and too_large_returned represent Err(InvalidData) -> Ok(Unsupported(TOO_LARGE));
+// bytes_forwarded represents Ok(bytes) for later matching as data only;
+// error_propagated represents directory/path ? and other read errors as data only.
+// valid represents caller-supplied read roles 0/1/2. No filesystem, path, reading,
+// preview decoding, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct FilePreviewInspectInitialErrorProjection {
+    directory_attempted: bool,
+    directory_succeeded: bool,
+    directory_failed: bool,
+    path_attempted: bool,
+    path_succeeded: bool,
+    path_failed: bool,
+    read_attempted: bool,
+    read_succeeded: bool,
+    read_failed: bool,
+    invalid_data_error: bool,
+    too_large_returned: bool,
+    bytes_forwarded: bool,
+    error_propagated: bool,
+    valid: bool,
+}
+
+priv fn file_preview_inspect_initial_error_gate_projection(
+    directory_ok: bool,
+    path_ok: bool,
+    read_outcome: u64
+) -> FilePreviewInspectInitialErrorProjection {
+    let directory_attempted = true
+    let directory_succeeded = directory_ok
+    let directory_failed = !directory_ok
+    let path_attempted = directory_succeeded
+    let path_succeeded = path_attempted && path_ok
+    let path_failed = path_attempted && !path_ok
+    let read_attempted = path_succeeded
+    let read_succeeded = read_attempted && read_outcome == 0
+    let invalid_data_error = read_attempted && read_outcome == 1
+    let read_failed = read_attempted && read_outcome == 2
+    let too_large_returned = invalid_data_error
+    let bytes_forwarded = read_succeeded
+    let error_propagated = directory_failed || path_failed || read_failed
+    let valid = read_outcome <= 2
+    return FilePreviewInspectInitialErrorProjection {
+        directory_attempted: directory_attempted,
+        directory_succeeded: directory_succeeded,
+        directory_failed: directory_failed,
+        path_attempted: path_attempted,
+        path_succeeded: path_succeeded,
+        path_failed: path_failed,
+        read_attempted: read_attempted,
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        invalid_data_error: invalid_data_error,
+        too_large_returned: too_large_returned,
+        bytes_forwarded: bytes_forwarded,
+        error_propagated: error_propagated,
+        valid: valid,
+    }
+}
+
+// Pure data projection of native/src/file_preview.rs thumbnail_stamp value.
+// Caller-supplied size/modified outcomes keep metadata.len, metadata.modified,
+// filesystem, thumbnail generation, and App effects out. Existing
+// file_preview_thumbnail_stamp_gate_projection and PdfStamp value projections remain
+// separate. stamp_present represents Some(ThumbnailStamp) versus None as data only;
+// size/modified_* represent metadata.len and metadata.modified values as data only.
+// No filesystem, metadata, thumbnail generation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct FilePreviewThumbnailStampValueProjection {
+    stamp_present: bool,
+    size: u64,
+    modified_secs: i64,
+    modified_nanos: u32,
+}
+
+priv fn file_preview_thumbnail_stamp_value_projection(
+    modified_ok: bool,
+    size: u64,
+    modified_secs: i64,
+    modified_nanos: u32
+) -> FilePreviewThumbnailStampValueProjection {
+    let stamp_present = modified_ok
+    let returned_size = if stamp_present { size } else { 0 }
+    let returned_modified_secs = if stamp_present { modified_secs } else { 0 }
+    let returned_modified_nanos = if stamp_present { modified_nanos } else { 0 }
+    return FilePreviewThumbnailStampValueProjection {
+        stamp_present: stamp_present,
+        size: returned_size,
+        modified_secs: returned_modified_secs,
+        modified_nanos: returned_modified_nanos,
+    }
+}

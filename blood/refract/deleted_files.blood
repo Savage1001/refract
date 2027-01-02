@@ -1,0 +1,219 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum DeletedEntryKind {
+    File,
+    Folder,
+}
+
+@derive(std.Eq)
+priv struct DeletedFileRowProjection {
+    id: str,
+    name: str,
+    kind_label: str,
+    icon: str,
+    detail: str,
+    remaining: Option<str>,
+    restore: RecoveryButtonProjection,
+}
+
+@derive(std.Eq)
+priv struct DeletedFilePromptProjection {
+    message: str,
+    confirm: str,
+    cancel: str,
+}
+
+@derive(std.Eq)
+priv struct DeletedFileButtonProjection {
+    selector: str,
+    tooltip: str,
+    icon: str,
+}
+
+priv fn deleted_files_kind(kind: Option<DeletedEntryKind>) -> DeletedEntryKind {
+    if kind is .Some(found) { return found }
+    .File
+}
+
+priv fn deleted_files_kind_label(kind: DeletedEntryKind) -> str {
+    if kind is .File { return "File" }
+    "Folder"
+}
+
+priv fn deleted_files_row_name(path: str, kind: DeletedEntryKind) -> str {
+    if kind is .File { return path.clone() }
+    let name: str = path.clone()
+    name.push("/")
+    name
+}
+
+priv fn deleted_files_row_icon(kind: DeletedEntryKind) -> str {
+    if kind is .File { return "refract/preview.svg" }
+    "refract/folder.svg"
+}
+
+priv fn deleted_files_remaining_text(days: u64) -> str {
+    if days == 1 { return "1 day remaining" }
+    let text: str = ""
+    std.text.push_u64(mut text, days)
+    text.push(" days remaining")
+    text
+}
+
+priv fn deleted_files_detail(kind_label: str, date_text: Option<str>) -> str {
+    if date_text is .Some(formatted) {
+        let detail: str = kind_label.clone()
+        detail.push(" · Deleted ")
+        detail.push(formatted)
+        return detail
+    }
+    kind_label.clone()
+}
+
+priv fn deleted_files_details_projection(
+    id: str,
+    path: str,
+    kind: Option<DeletedEntryKind>,
+    date_text: Option<str>,
+    days_remaining: Option<u64>,
+    busy: bool,
+) -> DeletedFileRowProjection {
+    let actual = deleted_files_kind(kind)
+    let label = deleted_files_kind_label(actual)
+    let remaining: Option<str> = .None
+    if days_remaining is .Some(days) { remaining = .Some(deleted_files_remaining_text(days)) }
+    DeletedFileRowProjection {
+        id: id.clone(),
+        name: deleted_files_row_name(path, actual),
+        kind_label: label.clone(),
+        icon: deleted_files_row_icon(actual),
+        detail: deleted_files_detail(label, date_text),
+        remaining: remaining,
+        restore: recovery_button_projection("restore", "Restore", !busy),
+    }
+}
+
+priv fn deleted_files_button_projection() -> DeletedFileButtonProjection {
+    DeletedFileButtonProjection {
+        selector: "deleted-files",
+        tooltip: "Deleted files",
+        icon: "refract/trash.svg",
+    }
+}
+
+priv fn deleted_files_empty_projection() -> RecoveryEmptyProjection {
+    RecoveryEmptyProjection {
+        title: "No deleted files",
+        description: "Deleted files and folders from this project appear here for up to 30 days.",
+    }
+}
+
+priv fn deleted_files_loading_message() -> str {
+    "Loading deleted files…"
+}
+
+priv fn deleted_files_load_error_message(error: str) -> str {
+    let message: str = "Couldn’t load deleted files. "
+    message.push(error)
+    message
+}
+
+priv fn deleted_files_refresh_error_message(error: str) -> str {
+    let message: str = "Couldn’t refresh deleted files. "
+    message.push(error)
+    message
+}
+
+priv fn deleted_files_restore_error_message(error: str) -> str {
+    let message: str = "Couldn’t restore item. "
+    message.push(error)
+    message
+}
+
+priv fn deleted_files_delete_error_message(error: str) -> str {
+    let message: str = "Couldn’t delete item. "
+    message.push(error)
+    message
+}
+
+priv fn deleted_files_restored_message(path: str) -> str {
+    let message: str = "Restored "
+    message.push(path)
+    message
+}
+
+priv fn deleted_files_wait_message() -> str {
+    "Wait for the current project operation to finish."
+}
+
+priv fn deleted_files_save_pending_message() -> str {
+    "Save pending changes before deleting this item."
+}
+
+priv fn deleted_files_prompt_projection(path: str, kind: DeletedEntryKind) -> DeletedFilePromptProjection {
+    if kind is .File {
+        let message: str = "Delete "
+        message.push(path)
+        message.push("?")
+        DeletedFilePromptProjection {
+            message: message,
+            confirm: "Delete file",
+            cancel: "Cancel",
+        }
+    } else {
+        let message: str = "Move "
+        message.push(path)
+        message.push(" and its contents to Deleted files?")
+        DeletedFilePromptProjection {
+            message: message,
+            confirm: "Delete folder",
+            cancel: "Cancel",
+        }
+    }
+}
+
+priv fn deleted_files_expiry_notice(expired: u64) -> Option<str> {
+    if expired == 0 { return .None }
+    let text: str = ""
+    std.text.push_u64(mut text, expired)
+    text.push(" deleted item")
+    if expired != 1 { text.push("s") }
+    text.push(" expired after ")
+    std.text.push_u64(mut text, DELETED_RETENTION_DAYS)
+    text.push(" days and ")
+    if expired == 1 { text.push("was") } else { text.push("were") }
+    text.push(" removed.")
+    .Some(text)
+}
+
+priv fn deleted_files_list_selector() -> str {
+    "deleted-file-list"
+}
+
+priv fn deleted_files_dialog_selector() -> str {
+    "deleted-files-dialog"
+}
+
+priv fn deleted_files_key_context() -> str {
+    "DeletedFilesDialog"
+}
+
+priv fn deleted_files_title() -> str {
+    "Deleted files"
+}
+
+priv fn deleted_files_close_projection(busy: bool) -> RecoveryButtonProjection {
+    recovery_button_projection("close", "Close", !busy)
+}
+
+priv fn deleted_files_entry_contains(path: str, kind: DeletedEntryKind, candidate: str) -> bool {
+    if kind is .File { return path == candidate }
+    let folder = path.lower()
+    let candidate_lower = candidate.lower()
+    if candidate_lower.starts_with(folder) {
+        let tail = candidate_lower[folder.len()..]
+        return tail.is_empty() || tail.starts_with("/")
+    }
+    false
+}

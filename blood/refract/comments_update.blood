@@ -1,0 +1,63 @@
+namespace refract
+
+priv fn comments_record_to_comment(record: CommentRecord) -> Option<Comment> {
+    let anchor: Option<CommentAnchor> = .None
+    if record.anchor is .Some(record_anchor) {
+        let .Some(prefix) = comments_decode_context(record_anchor.prefix) else { return .None }
+        let .Some(suffix) = comments_decode_context(record_anchor.suffix) else { return .None }
+        anchor = .Some(CommentAnchor {
+            start: record_anchor.start,
+            end: record_anchor.end,
+            prefix: prefix,
+            suffix: suffix,
+            source_hash: record_anchor.source_hash.clone(),
+            status: record_anchor.status.clone(),
+        })
+    }
+    let replies: Vec<CommentReply> = []
+    for reply in record.replies {
+        replies.push(CommentReply { text: reply.text.clone() })
+    }
+    .Some(Comment {
+        id: record.id.clone(),
+        file: record.file.clone(),
+        quote: record.quote.clone(),
+        text: record.text.clone(),
+        created: record.created.clone(),
+        resolved: record.resolved,
+        replies: replies,
+        anchor: anchor,
+    })
+}
+
+priv fn comments_update_records(mut records: Vec<CommentRecord>, file: str, before: str, after: str) -> Option<str> {
+    let changed = false
+    let index: u64 = 0
+    while index < records.len() {
+        let record = records[index]
+        if record.anchor is .Some(anchor) && record.file == file && anchor.status != "orphaned" {
+            let .Some(comment) = comments_record_to_comment(record) else { return .None }
+            let update = comments_plan_comment_edit(comment, before, after)
+            if update is .Some(update) {
+                records[index].anchor = .Some(update.anchor)
+                records[index].quote = update.quote
+                changed = true
+            } else {
+                records[index].anchor = .Some(CommentRecordAnchor {
+                    start: anchor.start,
+                    end: anchor.end,
+                    prefix: anchor.prefix.clone(),
+                    suffix: anchor.suffix.clone(),
+                    source_hash: anchor.source_hash.clone(),
+                    status: "orphaned",
+                })
+                changed = true
+            }
+        }
+        index += 1
+    }
+    if !changed { return .None }
+    let json = std.json.encode(records)
+    if json.len() > 4 * 1024 * 1024 { return .None }
+    .Some(json)
+}

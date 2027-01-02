@@ -1,0 +1,74 @@
+namespace refract
+
+priv const SIDEBAR_FIRST: str = "default"
+priv const SIDEBAR_SECOND: str = "b3b9ffb5-13c0-4d22-b427-54520347684a"
+priv const SIDEBAR_THIRD: str = "b3b9ffb5-13c0-4d22-b427-54520347684b"
+
+priv fn sidebar_test_id(ids: Vec<str>, index: u64) -> str {
+    if index >= ids.len() { return "" }
+    ids[index].clone()
+}
+
+test "pins first last before and unpins without losing order" {
+    let sidebar = chat_sidebar_default()
+    chat_sidebar_pin_first(mut sidebar, SIDEBAR_FIRST)
+    chat_sidebar_pin_first(mut sidebar, SIDEBAR_SECOND)
+    chat_sidebar_pin_before(mut sidebar, SIDEBAR_THIRD, SIDEBAR_FIRST)
+    assert sidebar.pinned.len() == 3
+    assert sidebar_test_id(sidebar.pinned, 0) == SIDEBAR_SECOND
+    assert sidebar_test_id(sidebar.pinned, 1) == SIDEBAR_THIRD
+    assert sidebar_test_id(sidebar.pinned, 2) == SIDEBAR_FIRST
+    chat_sidebar_pin_last(mut sidebar, SIDEBAR_SECOND)
+    chat_sidebar_open(mut sidebar, SIDEBAR_FIRST, 100)
+    chat_sidebar_unpin(mut sidebar, SIDEBAR_FIRST)
+    chat_sidebar_unpin(mut sidebar, SIDEBAR_SECOND)
+    assert sidebar.pinned.len() == 1 && sidebar_test_id(sidebar.pinned, 0) == SIDEBAR_THIRD
+    assert sidebar.opened.lookup_str(SIDEBAR_FIRST) is .Some(now) && now == 100
+}
+
+test "arranges recent rows and open removes the id from recent" {
+    let sidebar = ChatSidebar { pinned: [SIDEBAR_THIRD], recent: [], opened: std.Map<str, u64>.new() }
+    chat_sidebar_arrange_recent(mut sidebar, SIDEBAR_THIRD, [SIDEBAR_FIRST, SIDEBAR_SECOND], 1)
+    assert sidebar.pinned.len() == 0
+    assert sidebar.recent.len() == 3
+    assert sidebar_test_id(sidebar.recent, 0) == SIDEBAR_FIRST
+    assert sidebar_test_id(sidebar.recent, 1) == SIDEBAR_THIRD
+    assert sidebar_test_id(sidebar.recent, 2) == SIDEBAR_SECOND
+    chat_sidebar_open(mut sidebar, SIDEBAR_SECOND, 200)
+    assert sidebar.recent.len() == 2
+    assert sidebar_test_id(sidebar.recent, 0) == SIDEBAR_FIRST
+    assert sidebar_test_id(sidebar.recent, 1) == SIDEBAR_THIRD
+    assert sidebar.opened.lookup_str(SIDEBAR_SECOND) is .Some(now) && now == 200
+}
+
+test "pins before a missing target at the end and clamps recent insertion" {
+    let sidebar = ChatSidebar { pinned: [SIDEBAR_FIRST], recent: [], opened: std.Map<str, u64>.new() }
+    chat_sidebar_pin_before(mut sidebar, SIDEBAR_SECOND, "missing")
+    assert sidebar.pinned.len() == 2
+    assert sidebar_test_id(sidebar.pinned, 0) == SIDEBAR_FIRST
+    assert sidebar_test_id(sidebar.pinned, 1) == SIDEBAR_SECOND
+    chat_sidebar_arrange_recent(mut sidebar, SIDEBAR_THIRD, [SIDEBAR_FIRST, SIDEBAR_SECOND], 99)
+    assert sidebar.recent.len() == 3
+    assert sidebar_test_id(sidebar.recent, 0) == SIDEBAR_FIRST
+    assert sidebar_test_id(sidebar.recent, 1) == SIDEBAR_SECOND
+    assert sidebar_test_id(sidebar.recent, 2) == SIDEBAR_THIRD
+}
+
+test "remove reports changes and preserves unrelated sidebar rows" {
+    let sidebar = ChatSidebar {
+        pinned: [SIDEBAR_FIRST, SIDEBAR_SECOND],
+        recent: [SIDEBAR_FIRST, SIDEBAR_THIRD],
+        opened: std.Map<str, u64>.new(),
+    }
+    sidebar.opened.insert_str_view(SIDEBAR_FIRST, 100)
+    assert chat_sidebar_remove(mut sidebar, SIDEBAR_FIRST)
+    assert sidebar.pinned.len() == 1 && sidebar_test_id(sidebar.pinned, 0) == SIDEBAR_SECOND
+    assert sidebar.recent.len() == 1 && sidebar_test_id(sidebar.recent, 0) == SIDEBAR_THIRD
+    assert sidebar.opened.lookup_str(SIDEBAR_FIRST).is_none()
+    let unchanged = chat_sidebar_default()
+    assert !chat_sidebar_remove(mut unchanged, SIDEBAR_FIRST)
+    let opened_only = ChatSidebar { pinned: [], recent: [], opened: std.Map<str, u64>.new() }
+    opened_only.opened.insert_str_view(SIDEBAR_FIRST, 100)
+    assert chat_sidebar_remove(mut opened_only, SIDEBAR_FIRST)
+    assert opened_only.opened.lookup_str(SIDEBAR_FIRST).is_none()
+}

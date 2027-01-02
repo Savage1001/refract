@@ -1,0 +1,121 @@
+namespace refract
+
+@derive(std.Json, std.Eq)
+priv struct ConversationAttachment {
+    token: str,
+    name: str,
+}
+
+@derive(std.Json, std.Eq)
+priv struct ConversationDraft {
+    text: str,
+    attachments: Vec<ConversationAttachment>,
+    provider: Option<str> = .None,
+}
+
+priv const CONVERSATION_DRAFT_LIMIT: u64 = 6_291_456
+priv const CONVERSATION_MAX_ATTACHMENTS: u64 = 10
+priv const CONVERSATION_PREVIEW_CHARS: u64 = 160
+
+priv fn conversation_id_parse(id: str) -> Option<str> {
+    if id != "default" && !is_project_id(id) { .None } else { .Some(id.clone()) }
+}
+
+priv fn conversation_draft_path(root: str, id: str) -> str {
+    std.path.join(std.path.join(root, ".refract-native-drafts"), std.text.concat(id, ".json"))
+}
+
+priv fn conversation_whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760
+        || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+priv fn conversation_draft_has_content(draft: ConversationDraft) -> bool {
+    if draft.attachments.len() > 0 { return true }
+    for c: u32 in draft.text.chars() {
+        if !conversation_whitespace(c) { return true }
+    }
+    false
+}
+
+priv fn conversation_draft_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word: str = ""
+    for c: u32 in text.chars() {
+        if conversation_whitespace(c) {
+            if !word.is_empty() {
+                words.push(word)
+                word = ""
+            }
+        } else {
+            std.text.push_scalar(mut word, c)
+        }
+    }
+    if !word.is_empty() { words.push(word) }
+    words
+}
+
+priv fn conversation_draft_preview(draft: ConversationDraft) -> Option<str> {
+    let words = conversation_draft_words(draft.text)
+    let result: str = ""
+    let count: u64 = 0
+    for word in words {
+        for c: u32 in word.chars() {
+            if count < CONVERSATION_PREVIEW_CHARS {
+                std.text.push_scalar(mut result, c)
+                count += 1
+            }
+        }
+        if count < CONVERSATION_PREVIEW_CHARS {
+            std.text.push_scalar(mut result, 32)
+            count += 1
+        }
+    }
+    if result.ends_with(" ") {
+        let view = std.text.get_view(result, 0, result.len() - 1)
+        if view is .Some(view) { result = view.to_owned() }
+    }
+    if !result.is_empty() { return .Some(result) }
+    if draft.attachments.len() > 0 {
+        let name = draft.attachments[0].name
+        let fallback: str = ""
+        let fallback_count: u64 = 0
+        for c: u32 in name.chars() {
+            if fallback_count < CONVERSATION_PREVIEW_CHARS {
+                std.text.push_scalar(mut fallback, c)
+                fallback_count += 1
+            }
+        }
+        return .Some(fallback)
+    }
+    .None
+}
+
+priv fn conversation_draft_parse(contents: str) -> Option<ConversationDraft> {
+    if contents.len() > CONVERSATION_DRAFT_LIMIT { return .None }
+    let decoded: Option<ConversationDraft> = try {
+        .Some(std.json.decode<ConversationDraft>(contents)?)
+    } catch { std.json.Bad { .. } => .None }
+    if decoded is .Some(draft) && draft.attachments.len() <= CONVERSATION_MAX_ATTACHMENTS { return .Some(draft.clone()) }
+    .None
+}
+
+priv fn conversation_draft_encode(draft: ConversationDraft) -> Option<str> {
+    if draft.attachments.len() > CONVERSATION_MAX_ATTACHMENTS { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"text\":")
+    out.push_str(std.json.encode<str>(draft.text.clone()))
+    out.push_str(",\"attachments\":")
+    out.push_str(std.json.encode<Vec<ConversationAttachment>>(draft.attachments.clone()))
+    if draft.provider is .Some(provider) {
+        out.push_str(",\"provider\":")
+        out.push_str(std.json.encode<str>(provider.clone()))
+    }
+    out.push_str("}")
+    let encoded = out.into_str_lossy()
+    if encoded.len() > CONVERSATION_DRAFT_LIMIT { .None } else { .Some(encoded) }
+}
+
+priv fn conversation_draft_remove(draft: ConversationDraft, has_history: bool) -> bool {
+    !conversation_draft_has_content(draft) && !has_history
+}

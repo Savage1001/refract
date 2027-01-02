@@ -1,0 +1,135 @@
+namespace refract
+
+// Pure in-memory projections of native/src/workspace_view.rs and
+// native/src/workspace_layout_view.rs. GPUI painting, window focus dispatch,
+// animation requests, timers, and persisted layout I/O are not implied.
+priv const WORKSPACE_HEADER_HEIGHT: f32 = 42.0
+priv const WORKSPACE_SIDEBAR_COLLAPSED_WIDTH: f32 = 56.0
+priv const WORKSPACE_HOME_OPACITY_START: f32 = 134.0
+priv const WORKSPACE_HOME_LABEL_MIN_WIDTH: f32 = 165.0
+priv const WORKSPACE_AGENT_BOTTOM_MARGIN: f32 = 10.0
+
+priv fn workspace_viewport_height(viewport_height: f32, tab_strip_height: f32) -> f32 {
+    std.f32.max(viewport_height - tab_strip_height, 0.0)
+}
+
+priv fn workspace_displayed_panes(
+    layout: WorkspaceLayout,
+    width: f32,
+    tool_present: bool,
+    tools_expanded: bool
+) -> PaneVisibility {
+    let visible = workspace_layout_visible(layout, width)
+    if !tool_present { return visible }
+    visible.preview = false
+    if workspace_layout_compact(width) || tools_expanded {
+        visible.editor = false
+        visible.agent = false
+    }
+    visible
+}
+
+priv fn workspace_sidebar_openness(sidebar_edge: f32, expanded_sidebar_width: f32) -> f32 {
+    std.f32.clamp(
+        (sidebar_edge - WORKSPACE_SIDEBAR_COLLAPSED_WIDTH) /
+            (expanded_sidebar_width - WORKSPACE_SIDEBAR_COLLAPSED_WIDTH),
+        0.0,
+        1.0
+    )
+}
+
+priv fn workspace_sidebar_slide_suppressed(
+    last_input_was_keyboard: bool,
+    sidebar_body_focused: bool,
+    home_focused: bool,
+    sidebar_resize_focused: bool
+) -> bool {
+    last_input_was_keyboard &&
+        (sidebar_body_focused || home_focused || sidebar_resize_focused)
+}
+
+priv fn workspace_sidebar_disclosure_active(
+    sidebar_collapsed: bool,
+    conversation_sidebar_open: bool
+) -> bool {
+    !sidebar_collapsed && !conversation_sidebar_open
+}
+
+priv fn workspace_content_width(width: f32, sidebar_edge: f32) -> f32 {
+    std.f32.max(width - sidebar_edge, 0.0)
+}
+
+priv fn workspace_docked_agent_height(
+    layout: WorkspaceLayout,
+    viewport_width: f32,
+    viewport_height: f32,
+    tab_strip_height: f32,
+    has_messages: bool
+) -> f32 {
+    workspace_chat_height(
+        layout,
+        viewport_width,
+        workspace_viewport_height(viewport_height, tab_strip_height),
+        has_messages
+    )
+}
+
+priv fn workspace_agent_height(
+    visible_agent: bool,
+    visible_editor: bool,
+    docked_agent_height: f32,
+    content_height: f32
+) -> f32 {
+    if !visible_agent { return 0.0 }
+    if visible_editor {
+        return std.f32.min(
+            docked_agent_height + WORKSPACE_AGENT_BOTTOM_MARGIN,
+            content_height
+        )
+    }
+    content_height
+}
+
+priv fn workspace_pane_target(
+    visible: PaneVisibility,
+    tool_present: bool,
+    editor_width: f32,
+    content_width: f32,
+    content_height: f32,
+    agent_height: f32
+) -> WorkspacePaneSizes {
+    let left_visible: bool = visible.editor || visible.agent
+    let split: bool = left_visible && (visible.preview || tool_present)
+    let left: f32 = if split { editor_width } else if left_visible { content_width } else { 0.0 }
+    let editor: f32 = if visible.editor { content_height - agent_height } else { 0.0 }
+    WorkspacePaneSizes {
+        left: left,
+        editor: editor,
+        agent: agent_height,
+        sheet_mix: if visible.editor { 1.0 } else { 0.0 },
+    }
+}
+
+priv fn workspace_preview_width(content_width: f32, sizes_left: f32) -> f32 {
+    std.f32.max(content_width - sizes_left, 0.0)
+}
+
+priv fn workspace_preview_visible(
+    visible_preview: bool,
+    pane_slide_present: bool,
+    preview_width: f32
+) -> bool {
+    visible_preview || (pane_slide_present && preview_width > 0.0)
+}
+
+priv fn workspace_home_opacity(sidebar_edge: f32, sidebar_width: f32) -> f32 {
+    std.f32.clamp(
+        (sidebar_edge - WORKSPACE_HOME_OPACITY_START) / (sidebar_width - WORKSPACE_HOME_OPACITY_START),
+        0.0,
+        1.0
+    )
+}
+
+priv fn workspace_home_label_visible(sidebar_width: f32) -> bool {
+    sidebar_width > WORKSPACE_HOME_LABEL_MIN_WIDTH
+}

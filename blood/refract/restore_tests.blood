@@ -1,0 +1,82 @@
+namespace refract
+
+priv fn sample_stage(target: str, before: str) -> RestoreStage {
+    RestoreStage {
+        id: "11111111-1111-4111-8111-111111111111",
+        owner: "22222222-2222-4222-8222-222222222222",
+        target_id: target.clone(),
+        before_id: before.clone(),
+        files: ["chapter/text.tex"],
+        blockers: ["chapter"],
+    }
+}
+
+test "validates restore record and cleanup names" {
+    let cleanup = ".refract-cleanup-33333333-3333-4333-8333-333333333333.json"
+    assert (record_id(cleanup, ".refract-cleanup-", ".json")?? "") == "33333333-3333-4333-8333-333333333333"
+    assert record_id(".refract-cleanup-not-a-uuid.json", ".refract-cleanup-", ".json").is_none()
+    assert record_id("other-33333333-3333-4333-8333-333333333333.json", ".refract-cleanup-", ".json").is_none()
+    assert valid_sidecar_name(".refract-restore-comments-original-44444444-4444-4444-8444-444444444444.json", ".refract-restore-comments-original-")
+    assert !valid_sidecar_name(".refract-restore-comments-staged-not-a-uuid.json", ".refract-restore-comments-staged-")
+    assert valid_version_path("chapter\\text.tex")
+    assert !valid_version_path("../outside.tex")
+    assert !valid_version_path(".hidden")
+    assert (stage_index("12")?? 0) == 12
+    assert stage_index("01").is_none()
+    assert stage_index("-1").is_none()
+    assert stage_index("18446744073709551616").is_none()
+}
+
+test "decodes a restore journal with single-file and comment references" {
+    let record = std.json.decode<RestoreRecord>(r#"{"recoveryId":"b3b9ffb5-13c0-4d22-b427-54520347684a","singleFile":{"file":"chapter/text.tex","targetId":"55555555-5555-4555-8555-555555555555"},"comments":{"original":".refract-restore-comments-original-66666666-6666-4666-8666-666666666666.json","staged":".refract-restore-comments-staged-77777777-7777-4777-8777-777777777777.json"},"rollbackCommentPaths":["chapter/text.tex"]}"#)?
+    assert record.recovery_id == "b3b9ffb5-13c0-4d22-b427-54520347684a"
+    assert record.single_file is .Some(single) && single.file == "chapter/text.tex"
+    assert record.comments is .Some(comments) && comments.original.starts_with(".refract-restore-comments-original-")
+    assert record.rollback_comment_paths.len() == 1
+    let ids = referenced_version_ids(record)
+    assert ids is .Some(id_set) && id_set.contains_str("b3b9ffb5-13c0-4d22-b427-54520347684a") && id_set.contains_str("55555555-5555-4555-8555-555555555555")
+}
+
+test "collects active journal and retained cleanup version IDs" {
+    let target = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    let before = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    let recovery = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    let single = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    let record = RestoreRecord {
+        recovery_id: recovery.clone(),
+        stages: .Some([sample_stage(target, before)]),
+        comments: .None,
+        single_file: .Some(SingleFileRestore { file: "main.tex", target_id: single.clone() }),
+        rollback_comment_paths: [],
+    }
+    let ids = referenced_version_ids(record)
+    assert ids is .Some(id_set) && id_set.contains_str(recovery) && id_set.contains_str(single) && id_set.contains_str(target) && id_set.contains_str(before) && id_set.len() == 4
+
+    let cleanup = CleanupRecord { stages: [sample_stage(target, before)] }
+    let cleanup_ids = cleanup_referenced_version_ids(cleanup)
+    assert cleanup_ids is .Some(id_set) && id_set.contains_str(target) && id_set.contains_str(before) && id_set.len() == 2
+}
+
+test "invalid journal and cleanup references preserve everything" {
+    let record = RestoreRecord {
+        recovery_id: "not-a-uuid",
+        stages: .None,
+        comments: .None,
+        single_file: .None,
+        rollback_comment_paths: [],
+    }
+    assert referenced_version_ids(record).is_none()
+
+    let bad_stage = sample_stage("not-a-uuid", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+    let cleanup = CleanupRecord { stages: [bad_stage] }
+    assert cleanup_referenced_version_ids(cleanup).is_none()
+
+    let bad_single = RestoreRecord {
+        recovery_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        stages: .None,
+        comments: .None,
+        single_file: .Some(SingleFileRestore { file: "../outside.tex", target_id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" }),
+        rollback_comment_paths: [],
+    }
+    assert referenced_version_ids(bad_single).is_none()
+}

@@ -1,0 +1,290 @@
+namespace refract
+
+@derive(std.Eq)
+priv enum KeyToken {
+    Control,
+    Command,
+    Shift,
+    Alt,
+    Tab,
+    Enter,
+    Space,
+    Escape,
+    F3,
+    PageUp,
+    PageDown,
+    ArrowLeft,
+    ArrowRight,
+    Text(str),
+}
+
+@derive(std.Eq)
+priv struct KeybindEntry {
+    id: str,
+    title: str,
+    description: str,
+    chords: Vec<Vec<str>>,
+    aliases: str,
+}
+
+@derive(std.Eq)
+priv struct KeybindSection {
+    name: str,
+    entries: Vec<KeybindEntry>,
+}
+
+priv fn keybind_token_label(token: KeyToken, macos: bool) -> str {
+    match token {
+        .Control => if macos { "⌃" } else { "Ctrl" },
+        .Command => if macos { "⌘" } else { "Ctrl" },
+        .Shift => if macos { "⇧" } else { "Shift" },
+        .Alt => if macos { "⌥" } else { "Alt" },
+        .Tab => "Tab",
+        .Enter => if macos { "↵" } else { "Enter" },
+        .Space => "Space",
+        .Escape => "Esc",
+        .F3 => "F3",
+        .PageUp => "PgUp",
+        .PageDown => "PgDn",
+        .ArrowLeft => "←",
+        .ArrowRight => "→",
+        .Text(text) => text.clone(),
+    }
+}
+
+priv fn keybind_format_chord(chord: Vec<KeyToken>, macos: bool) -> Vec<str> {
+    let labels: Vec<str> = []
+    for token in chord {
+        labels.push(keybind_token_label(token, macos))
+    }
+    labels
+}
+
+priv fn keybind_entry_search_text(section: str, entry: KeybindEntry) -> str {
+    let text: str = section.lower()
+    text.push(" ")
+    text.push(entry.title.lower())
+    text.push(" ")
+    text.push(entry.description.lower())
+    text.push(" ")
+    text.push(entry.aliases)
+    for chord in entry.chords {
+        text.push(" ")
+        text.push(std.text.join(chord, "+").lower())
+    }
+    text
+}
+
+priv fn keybind_filter_catalog(sections: Vec<KeybindSection>, query: str) -> Vec<KeybindSection> {
+    let term = query.trim().lower()
+    if term.is_empty() { return sections.clone() }
+    let filtered: Vec<KeybindSection> = []
+    for section in sections {
+        let entries: Vec<KeybindEntry> = []
+        for entry in section.entries {
+            if keybind_entry_search_text(section.name, entry).contains(term) {
+                entries.push(entry.clone())
+            }
+        }
+        if entries.len() > 0 {
+            filtered.push(KeybindSection { name: section.name.clone(), entries: entries })
+        }
+    }
+    filtered
+}
+
+priv fn keybind_text_aliases(text: str) -> Vec<str> {
+    let lowered = text.lower()
+    let hyphenated = lowered.replace("–", "-")
+    let changed = hyphenated != lowered
+    let aliases: Vec<str> = [lowered]
+    if changed { aliases.push(hyphenated) }
+    aliases
+}
+
+priv fn keybind_token_aliases(token: KeyToken) -> Vec<str> {
+    match token {
+        .Control => ["ctrl", "control", "⌃"],
+        .Command => ["cmd", "command", "⌘"],
+        .Shift => ["shift", "⇧"],
+        .Alt => ["alt", "opt", "option", "⌥"],
+        .Tab => ["tab"],
+        .Enter => ["enter", "return", "↵"],
+        .Space => ["space"],
+        .Escape => ["esc", "escape"],
+        .F3 => ["f3"],
+        .PageUp => ["pgup", "pageup", "page up"],
+        .PageDown => ["pgdn", "pagedown", "page down"],
+        .ArrowLeft => ["left", "arrowleft", "arrow left", "←"],
+        .ArrowRight => ["right", "arrowright", "arrow right", "→"],
+        .Text(text) => keybind_text_aliases(text),
+    }
+}
+
+priv fn keybind_alias_combinations(per_token: Vec<Vec<str>>, separator: str) -> Vec<str> {
+    let combinations: Vec<str> = [""]
+    for aliases in per_token {
+        let next: Vec<str> = []
+        for prefix in combinations {
+            for alias in aliases {
+                if prefix.is_empty() {
+                    next.push(alias.clone())
+                } else {
+                    let combined: str = prefix.clone()
+                    combined.push(separator)
+                    combined.push(alias)
+                    next.push(combined)
+                }
+            }
+        }
+        combinations = next
+    }
+    combinations
+}
+
+priv fn keybind_chord_has_command(chord: Vec<KeyToken>) -> bool {
+    for token in chord {
+        if token is .Command { return true }
+    }
+    false
+}
+
+priv fn keybind_primaries(per_token: Vec<Vec<str>>) -> Vec<str> {
+    let primaries: Vec<str> = []
+    for aliases in per_token {
+        primaries.push(aliases[0].clone())
+    }
+    primaries
+}
+
+priv fn keybind_ctrl_primaries(primaries: Vec<str>) -> Vec<str> {
+    let ctrl: Vec<str> = []
+    for primary in primaries {
+        if primary == "cmd" { ctrl.push("ctrl") } else { ctrl.push(primary.clone()) }
+    }
+    ctrl
+}
+
+priv fn keybind_ctrl_aliases(chord: Vec<KeyToken>) -> Vec<Vec<str>> {
+    let aliases: Vec<Vec<str>> = []
+    for token in chord {
+        if token is .Command {
+            aliases.push(keybind_token_aliases(.Control))
+        } else {
+            aliases.push(keybind_token_aliases(token))
+        }
+    }
+    aliases
+}
+
+priv fn keybind_bindings_alias_text(bindings: Vec<Vec<KeyToken>>) -> str {
+    let text: str = ""
+    for chord in bindings {
+        let per_token: Vec<Vec<str>> = []
+        for token in chord {
+            per_token.push(keybind_token_aliases(token))
+        }
+        let primaries = keybind_primaries(per_token)
+        text.push(std.text.join(primaries, "+"))
+        text.push(" ")
+        text.push(std.text.join(primaries, " "))
+        text.push(" ")
+        if keybind_chord_has_command(chord) {
+            let ctrl = keybind_ctrl_primaries(primaries)
+            text.push(std.text.join(ctrl, "+"))
+            text.push(" ")
+            text.push(std.text.join(ctrl, " "))
+            text.push(" ")
+        }
+        for aliases in per_token {
+            text.push(std.text.join(aliases, " "))
+            text.push(" ")
+        }
+        for separator in ["+", " "] {
+            for combination in keybind_alias_combinations(per_token, separator) {
+                text.push(combination)
+                text.push(" ")
+            }
+        }
+        if keybind_chord_has_command(chord) {
+            let ctrl_per_token = keybind_ctrl_aliases(chord)
+            for separator in ["+", " "] {
+                for combination in keybind_alias_combinations(ctrl_per_token, separator) {
+                    text.push(combination)
+                    text.push(" ")
+                }
+            }
+        }
+    }
+    text
+}
+
+priv fn keybind_entry_new(id: str, title: str, description: str, bindings: Vec<Vec<KeyToken>>, macos: bool) -> KeybindEntry {
+    let chords: Vec<Vec<str>> = []
+    for chord in bindings {
+        chords.push(keybind_format_chord(chord, macos))
+    }
+    KeybindEntry {
+        id: id.clone(),
+        title: title.clone(),
+        description: description.clone(),
+        chords: chords,
+        aliases: keybind_bindings_alias_text(bindings),
+    }
+}
+
+priv fn keybind_catalog(macos: bool) -> Vec<KeybindSection> {
+    let next_tab: Vec<Vec<KeyToken>> = if macos {
+        [[.Control, .Tab], [.Control, .PageDown], [.Command, .Alt, .ArrowRight]]
+    } else {
+        [[.Control, .Tab], [.Control, .PageDown]]
+    }
+    let previous_tab: Vec<Vec<KeyToken>> = if macos {
+        [[.Control, .Shift, .Tab], [.Control, .PageUp], [.Command, .Alt, .ArrowLeft]]
+    } else {
+        [[.Control, .Shift, .Tab], [.Control, .PageUp]]
+    }
+    let command_suggestions: Vec<Vec<KeyToken>> = if macos {
+        [[.Command, .Space], [.Control, .Space]]
+    } else {
+        [[.Control, .Space]]
+    }
+    let sections: Vec<KeybindSection> = [
+        KeybindSection {
+            name: "PROJECT TABS",
+            entries: [
+                keybind_entry_new("project.search", "Search projects & open tabs", "Open the quick switcher to filter open tabs or open a library project", [[.Command, .Shift, .Text("A")]], macos),
+                keybind_entry_new("project.new", "New project tab", "Open a new tab to create or pick a project", [[.Command, .Text("T")]], macos),
+                keybind_entry_new("project.close", "Close active tab", "Close the current project tab", [[.Command, .Text("W")]], macos),
+                keybind_entry_new("project.reopen", "Reopen closed tab", "Restore the most recently closed project tab", [[.Command, .Shift, .Text("T")]], macos),
+                keybind_entry_new("project.next", "Next project tab", "Switch to the next open project tab", next_tab, macos),
+                keybind_entry_new("project.previous", "Previous project tab", "Switch to the previous open project tab", previous_tab, macos),
+                keybind_entry_new("project.jump", "Jump to tab 1–8", "Switch directly to a project tab by position", [[.Command, .Text("1–8")]], macos),
+                keybind_entry_new("project.jump_last", "Jump to last tab", "Switch directly to the rightmost open project tab", [[.Command, .Text("9")]], macos),
+                keybind_entry_new("project.move_left", "Move active tab left", "Reorder the active tab one slot to the left", [[.Control, .Shift, .PageUp]], macos),
+                keybind_entry_new("project.move_right", "Move active tab right", "Reorder the active tab one slot to the right", [[.Control, .Shift, .PageDown]], macos),
+            ],
+        },
+        KeybindSection {
+            name: "EDITOR & FIND",
+            entries: [
+                keybind_entry_new("editor.save", "Save active file", "Save changes in the current LaTeX editor", [[.Command, .Text("S")]], macos),
+                keybind_entry_new("editor.commands", "LaTeX command suggestions", "Open autocomplete for LaTeX commands", command_suggestions, macos),
+                keybind_entry_new("find.open", "Find in file", "Open the in-file search bar", [[.Command, .Text("F")]], macos),
+                keybind_entry_new("find.next", "Find next match", "Jump to the next search match", [[.F3], [.Enter]], macos),
+                keybind_entry_new("find.previous", "Find previous match", "Jump to the previous search match", [[.Shift, .F3], [.Shift, .Enter]], macos),
+                keybind_entry_new("find.close", "Close find bar", "Dismiss the in-file search bar", [[.Escape]], macos),
+            ],
+        },
+        KeybindSection {
+            name: "PDF & ASSISTANT",
+            entries: [
+                keybind_entry_new("pdf.synctex", "SyncTeX jump to source", "Jump from the focused PDF page to its LaTeX source", [[.Enter], [.Space]], macos),
+                keybind_entry_new("chat.new", "New chat", "Start a new chat while the agent pane is visible", [[.Control, .Shift, .Text("O")]], macos),
+                keybind_entry_new("chat.new_line", "New line in chat composer", "Insert a line break without sending the prompt", [[.Shift, .Enter]], macos),
+                keybind_entry_new("chat.quick_select_model", "Quick-select AI model", "Pick a model by position when the model picker is open", [[.Control, .Text("1–9")]], macos),
+            ],
+        },
+    ]
+    sections
+}

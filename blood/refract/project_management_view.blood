@@ -1,0 +1,190 @@
+namespace refract
+
+// Pure in-memory projections of native/src/project_management_view.rs.
+// Project file operations, dialogs, focus handles, and deferred tab updates are not implied.
+@derive(Copy, std.Eq)
+priv enum ProjectManagementAction {
+    Duplicate,
+    Delete,
+}
+
+@derive(std.Eq)
+priv struct ProjectMenuItemProjection {
+    label: str,
+    icon: str,
+    enter: bool,
+    space: bool,
+}
+
+@derive(std.Eq)
+priv struct ProjectMenuProjection {
+    current: Option<str>,
+    dismissed: bool,
+}
+
+@derive(std.Eq)
+priv struct ProjectConfirmPromptProjection {
+    title: str,
+    confirm: str,
+}
+
+@derive(Copy, std.Eq)
+priv enum ProjectRenameOpenProjection {
+    Skip,
+    RenameOpenProject,
+    OpenDialog,
+}
+
+@derive(std.Eq)
+priv struct ProjectRenameSubmission {
+    name: str,
+}
+
+@derive(std.Eq)
+priv enum ProjectRenameSubmitProjection {
+    Blocked,
+    NoDraft,
+    Invalid,
+    Submit(ProjectRenameSubmission),
+}
+
+@derive(Copy, std.Eq)
+priv enum ProjectRenameTabProjection {
+    TabUpdate,
+    Catalog,
+}
+
+priv fn project_management_action_label(action: ProjectManagementAction) -> str {
+    if action is .Duplicate { return "Duplicate" }
+    "Delete"
+}
+
+priv fn project_management_action_icon(action: ProjectManagementAction) -> str {
+    if action is .Duplicate { return "refract/copy.svg" }
+    "refract/trash.svg"
+}
+
+priv fn project_menu_item_projection(label: str, icon: str) -> ProjectMenuItemProjection {
+    ProjectMenuItemProjection {
+        label: label.clone(),
+        icon: icon.clone(),
+        enter: true,
+        space: true,
+    }
+}
+
+priv fn project_can_create(
+    projects_loaded: bool,
+    selection_present: bool,
+    library_task: bool,
+    rename_task: bool,
+    action_prompt: bool,
+    deleted_dialog: bool,
+    import_draft: bool
+) -> bool {
+    projects_loaded && !selection_present && !library_task && !rename_task &&
+        !action_prompt && !deleted_dialog && !import_draft
+}
+
+priv fn project_can_rename(rename_task: bool, library_task: bool, restore_task: bool) -> bool {
+    !rename_task && !library_task && !restore_task
+}
+
+priv fn project_menu_toggle(current: Option<str>, id: str) -> ProjectMenuProjection {
+    let dismissed: bool = false
+    let next: Option<str> = .None
+    if current is .Some(current_id) {
+        if current_id == id {
+            dismissed = true
+        } else {
+            next = .Some(id.clone())
+        }
+    } else {
+        next = .Some(id.clone())
+    }
+    ProjectMenuProjection { current: next, dismissed: dismissed }
+}
+
+priv fn project_operation_blocked_message(action: ProjectManagementAction) -> str {
+    if action is .Duplicate { return "Close the project tab before duplicating the project." }
+    "Close the project tab before deleting the project."
+}
+
+priv fn project_operation_action_name(action: Option<ProjectManagementAction>) -> str {
+    if action is .Some(selected) {
+        if selected is .Duplicate { return "duplicate" }
+        return "delete"
+    }
+    "create"
+}
+
+priv fn project_operation_error_message(action: str, error: str) -> str {
+    let message: str = "Couldn’t "
+    message.push(action)
+    message.push(" project. ")
+    message.push(error)
+    message
+}
+
+priv fn project_confirm_prompt(action: ProjectManagementAction, project_name: str) -> ProjectConfirmPromptProjection {
+    if action is .Duplicate {
+        let title: str = "Duplicate "
+        title.push(project_name)
+        title.push("?")
+        return ProjectConfirmPromptProjection { title: title, confirm: "Duplicate" }
+    }
+    let title: str = "Move "
+    title.push(project_name)
+    title.push(" to Deleted projects?")
+    ProjectConfirmPromptProjection { title: title, confirm: "Delete project" }
+}
+
+priv fn project_confirm_gate(can_create: bool, menu_matches: bool) -> bool {
+    can_create && menu_matches
+}
+
+priv fn project_rename_open_projection(
+    draft_present: bool,
+    can_rename: bool,
+    dialog_active: bool,
+    project_open: bool,
+    tab_present: bool
+) -> ProjectRenameOpenProjection {
+    if draft_present || !can_rename || dialog_active { return .Skip }
+    if project_open && tab_present { return .RenameOpenProject }
+    .OpenDialog
+}
+
+priv fn project_rename_submit_projection(
+    can_rename: bool,
+    draft_present: bool,
+    name: str
+) -> ProjectRenameSubmitProjection {
+    if !can_rename { return .Blocked }
+    if !draft_present { return .NoDraft }
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return .Invalid }
+    .Submit(ProjectRenameSubmission { name: trimmed })
+}
+
+priv fn project_rename_error_message(error: str) -> str {
+    let message: str = "Couldn’t rename project. "
+    message.push(error)
+    message
+}
+
+priv fn project_rename_query_focus_gate(
+    selection_present: bool,
+    query_matches: bool,
+    actions_focused: bool
+) -> bool {
+    !selection_present && !query_matches && actions_focused
+}
+
+priv fn project_rename_tab_projection(tab_present: bool, tab_home: bool) -> ProjectRenameTabProjection {
+    if tab_present && !tab_home { .TabUpdate } else { .Catalog }
+}
+
+priv fn project_rename_selection_matches(selection_present: bool, project_ids_match: bool) -> bool {
+    selection_present && project_ids_match
+}

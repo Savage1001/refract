@@ -1,0 +1,65 @@
+namespace refract
+
+priv fn conversation_test_attachments(count: u64) -> Vec<ConversationAttachment> {
+    let attachments: Vec<ConversationAttachment> = []
+    let index: u64 = 0
+    while index < count {
+        attachments.push(ConversationAttachment { token: "token.png", name: "Screenshot.png" })
+        index += 1
+    }
+    attachments
+}
+
+test "round-trips draft JSON and omits an absent provider" {
+    let draft = ConversationDraft {
+        text: "Check the introduction",
+        attachments: [ConversationAttachment { token: "28a08ee7-40a1-4ca9-9b12-877bc839e95c.png", name: "Screenshot.png" }],
+        provider: .Some("opencode"),
+    }
+    let encoded = conversation_test_encode(draft)
+    assert conversation_draft_parse(encoded) is .Some(restored) && restored == draft
+    let without_provider = ConversationDraft { text: "hello", attachments: [], provider: .None }
+    let plain = conversation_test_encode(without_provider)
+    assert !plain.contains("\"provider\"")
+}
+
+test "validates draft size and attachment count" {
+    assert conversation_draft_parse(std.text.repeat("x", 6_291_457)).is_none()
+    let too_many = ConversationDraft { text: "hello", attachments: conversation_test_attachments(11), provider: .None }
+    assert conversation_draft_encode(too_many).is_none()
+    let valid = ConversationDraft { text: "hello", attachments: conversation_test_attachments(10), provider: .None }
+    assert conversation_draft_encode(valid).is_some()
+}
+
+test "detects content and chooses the remove-empty-draft path" {
+    let empty = ConversationDraft { text: " \t\n", attachments: [], provider: .None }
+    assert !conversation_draft_has_content(empty)
+    assert conversation_draft_remove(empty, false)
+    assert !conversation_draft_remove(empty, true)
+    let attached = ConversationDraft { text: "", attachments: [ConversationAttachment { token: "t", name: "n" }], provider: .None }
+    assert conversation_draft_has_content(attached)
+    let unicode = ConversationDraft { text: std.text.from_scalar(0x2003), attachments: [], provider: .None }
+    assert !conversation_draft_has_content(unicode)
+}
+
+test "previews Unicode whitespace and bounded character counts" {
+    let draft = ConversationDraft { text: "  Hello\u{2003}world  ", attachments: [], provider: .None }
+    assert conversation_draft_preview(draft) is .Some(preview) && preview == "Hello world"
+    let long = ConversationDraft { text: std.text.repeat("a", 200), attachments: [], provider: .None }
+    assert conversation_draft_preview(long) is .Some(preview) && preview.len() == 160
+    let fallback = ConversationDraft { text: "  ", attachments: [ConversationAttachment { token: "t", name: "Screenshot.png" }], provider: .None }
+    assert conversation_draft_preview(fallback) is .Some(preview) && preview == "Screenshot.png"
+    let none = ConversationDraft { text: "", attachments: [], provider: .None }
+    assert conversation_draft_preview(none).is_none()
+}
+
+test "parses chat IDs and builds draft paths in memory" {
+    assert conversation_id_parse("default") is .Some(id) && id == "default"
+    assert conversation_id_parse("b3b9ffb5-13c0-4d22-b427-54520347684a").is_some()
+    assert conversation_id_parse("../main.tex").is_none()
+    assert conversation_draft_path("C:\\project", "default") == std.path.join(std.path.join("C:\\project", ".refract-native-drafts"), "default.json")
+}
+
+priv fn conversation_test_encode(draft: ConversationDraft) -> str {
+    conversation_draft_encode(draft)?? ""
+}

@@ -1,0 +1,126 @@
+namespace refract
+
+priv fn comments_slice(text: str, start: u64, end: u64) -> Option<str> {
+    let view = std.text.get_view(text, start, end)
+    if view is .Some(view) { .Some(view.to_owned()) } else { .None }
+}
+
+priv fn comments_utf16_to_str(units: Vec<u16>) -> Option<str> {
+    let text: str = ""
+    let index: u64 = 0
+    while index < units.len() {
+        let unit = units[index]
+        if unit >= 55296 && unit <= 56319 {
+            if index + 1 >= units.len() { return .None }
+            let next = units[index + 1]
+            if next < 56320 || next > 57343 { return .None }
+            let high = (unit - 55296).to_u32()
+            let low = (next - 56320).to_u32()
+            std.text.push_scalar(mut text, 65536 + high * 1024 + low)
+            index += 2
+        } else if unit >= 56320 && unit <= 57343 {
+            return .None
+        } else {
+            std.text.push_scalar(mut text, unit.to_u32())
+            index += 1
+        }
+    }
+    .Some(text)
+}
+
+priv fn comments_encode_context(units: Vec<u16>) -> str {
+    let decoded = comments_utf16_to_str(units)
+    if decoded is .Some(text) { return std.json.encode(text) }
+    let encoded: str = "\""
+    for unit in units {
+        encoded.push("\\u")
+        encoded.push(std.text.fmt_hex_u64(unit.to_u64(), 4))
+    }
+    encoded.push("\"")
+    encoded
+}
+
+priv fn comments_hex_digit(byte: u8) -> Option<u32> {
+    if byte >= 48 && byte <= 57 { .Some((byte - 48).to_u32()) }
+    else if byte >= 65 && byte <= 70 { .Some((byte - 65 + 10).to_u32()) }
+    else if byte >= 97 && byte <= 102 { .Some((byte - 97 + 10).to_u32()) }
+    else { .None }
+}
+
+priv fn comments_hex4(text: str, start: u64) -> Option<u16> {
+    let value: u32 = 0
+    let index: u64 = 0
+    while index < 4 {
+        let digit = comments_hex_digit(std.text.byte(text, start + index))
+        if digit is .Some(digit) {
+            value = value * 16 + digit
+        } else {
+            return .None
+        }
+        index += 1
+    }
+    .Some(value.to_u16())
+}
+
+priv fn comments_escape_unit(byte: u8) -> Option<u16> {
+    if byte == 34 || byte == 92 || byte == 47 { .Some(byte.to_u16()) }
+    else if byte == 98 { .Some(8) }
+    else if byte == 102 { .Some(12) }
+    else if byte == 110 { .Some(10) }
+    else if byte == 114 { .Some(13) }
+    else if byte == 116 { .Some(9) }
+    else { .None }
+}
+
+priv fn comments_decode_context(json: str) -> Option<Vec<u16>> {
+    if json.len() < 2 || std.text.byte(json, 0) != 34 || std.text.byte(json, json.len() - 1) != 34 { return .None }
+    let body = comments_slice(json, 1, json.len() - 1)
+    if body is .None { return .None }
+    let text = body?? ""
+    let units: Vec<u16> = []
+    let chunk_start: u64 = 0
+    let byte: u64 = 0
+    while byte < text.len() {
+        let current = std.text.byte(text, byte)
+        if current == 92 {
+            let chunk = comments_slice(text, chunk_start, byte)
+            if chunk is .Some(chunk) {
+                for unit in comment_utf16(chunk) { units.push(unit) }
+            } else {
+                return .None
+            }
+            byte += 1
+            if byte >= text.len() { return .None }
+            let first = std.text.byte(text, byte)
+            if first == 117 {
+                if byte + 4 >= text.len() { return .None }
+                let value = comments_hex4(text, byte + 1)
+                if value is .Some(value) {
+                    units.push(value)
+                } else {
+                    return .None
+                }
+                byte += 5
+            } else {
+                let escaped = comments_escape_unit(first)
+                if escaped is .Some(escaped) {
+                    units.push(escaped)
+                } else {
+                    return .None
+                }
+                byte += 1
+            }
+            chunk_start = byte
+        } else {
+            let c = std.text.scalar_at(text, byte)
+            byte += comment_char_bytes(c)
+        }
+    }
+    let chunk = comments_slice(text, chunk_start, text.len())
+    if chunk is .Some(chunk) {
+        for unit in comment_utf16(chunk) { units.push(unit) }
+    } else {
+        return .None
+    }
+    .Some(units)
+}

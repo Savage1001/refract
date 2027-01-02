@@ -1,0 +1,44 @@
+namespace refract
+
+// Pure in-memory projections of native/src/prompt_view.rs.
+// Dialog windows, focus handles, palette painting, and channel delivery are not implied.
+@derive(Copy, std.Eq)
+priv enum PromptInitialFocus {
+    Confirm,
+    Cancel,
+}
+
+@derive(std.Eq)
+priv struct PromptButtonProjection {
+    id: str,
+    label: str,
+    primary: bool,
+    enter: bool,
+    space: bool,
+}
+
+priv fn prompt_width(viewport_width: f32) -> f32 {
+    std.f32.clamp(viewport_width - 32.0, 0.0, 440.0)
+}
+
+priv fn prompt_initial_focus(cancel_present: bool) -> PromptInitialFocus {
+    if cancel_present { .Cancel } else { .Confirm }
+}
+
+priv fn prompt_button_projection(id: str, label: str, primary: bool) -> PromptButtonProjection {
+    PromptButtonProjection {
+        id: id.clone(),
+        label: label.clone(),
+        primary: primary,
+        enter: true,
+        space: true,
+    }
+}
+
+priv fn prompt_keyboard_answer(confirm_focused: bool) -> bool {
+    confirm_focused
+}
+
+priv fn prompt_button_answer(primary: bool) -> bool {
+    primary
+}

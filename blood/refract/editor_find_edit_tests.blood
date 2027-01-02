@@ -1,0 +1,30 @@
+namespace refract
+
+test "ports editor find post-edit invalidation and queued-navigation clearing" {
+    let selection = EditorFindRange { start: 5, end: 8 }
+    let state = EditorFindEditState {
+        doc_revision: 41,
+        find_generation: 7,
+        pending_key: .Some(editor_find_cache_key_new(7, 41, "needle", true, false)),
+        pending: EditorFindPendingNavigation { seeks: std.VecDeque.new<bool>(), seed: .None },
+    }
+    assert editor_find_queue_navigation(mut state.pending, false, selection)
+    assert !editor_find_queue_navigation(mut state.pending, true, selection)
+    editor_find_invalidate_after_edit(mut state)
+    assert state.doc_revision == 42 && state.find_generation == 8
+    assert state.pending_key.is_none()
+    assert state.pending.seeks.is_empty() && state.pending.seed.is_none()
+}
+
+test "ports editor find wrapping edit invalidation" {
+    let state = EditorFindEditState {
+        doc_revision: std.u64.MAX,
+        find_generation: std.u64.MAX,
+        pending_key: .None,
+        pending: EditorFindPendingNavigation { seeks: std.VecDeque.new<bool>(), seed: .None },
+    }
+    editor_find_invalidate_after_edit(mut state)
+    assert state.doc_revision == 0 && state.find_generation == 0
+    assert state.pending_key.is_none()
+    assert state.pending.seeks.is_empty() && state.pending.seed.is_none()
+}

@@ -1,0 +1,96 @@
+namespace refract
+
+priv fn project_drag_test_close(actual: f32, expected: f32) -> bool {
+    std.f32.abs(actual - expected) < 0.0001
+}
+
+test "ports project drag pickup progress and immediate frame" {
+    let finished = project_drag_progress(10.0, 10.19, PROJECT_DRAG_PICKUP_SECONDS)
+    assert project_drag_test_close(finished, 1.0)
+    let reversed = project_drag_progress(10.0, 9.0, PROJECT_DRAG_PICKUP_SECONDS)
+    assert reversed == 0.0
+    let immediate = project_drag_pickup_frame(0.0, 5.0, false, 20.0, 30.0, 500.0, 400.0)
+    assert immediate.offset_x == 10.0 && immediate.offset_y == 10.0
+    assert immediate.scale == 1.0 && immediate.opacity == 1.0 && !immediate.moving
+}
+
+test "ports project drag pickup start and viewport clamping" {
+    let start = project_drag_pickup_frame(0.0, 0.0, true, 20.0, 30.0, 500.0, 400.0)
+    assert project_drag_test_close(start.offset_x, 0.0) && project_drag_test_close(start.offset_y, 0.0)
+    assert project_drag_test_close(start.scale, 0.73) && project_drag_test_close(start.opacity, 0.4) && start.moving
+    let clamped = project_drag_pickup_frame(0.0, 0.0, true, 200.0, 150.0, 150.0, 100.0)
+    assert project_drag_test_close(clamped.offset_x, -181.4) && project_drag_test_close(clamped.offset_y, -114.24)
+    assert project_drag_test_close(clamped.scale, 0.73) && project_drag_test_close(clamped.opacity, 0.4) && clamped.moving
+}
+
+test "ports project drag pickup midpoint interpolation" {
+    let middle = project_drag_pickup_frame(0.0, 0.095, true, 20.0, 30.0, 500.0, 400.0)
+    assert project_drag_test_close(middle.offset_x, 8.75) && project_drag_test_close(middle.offset_y, 8.75)
+    assert project_drag_test_close(middle.scale, 0.96625) && project_drag_test_close(middle.opacity, 0.925) && middle.moving
+}
+
+test "ports project drag landing finished and reveal decisions" {
+    let start = project_drag_landing_motion(0.0, 0.0)
+    assert !start.finished && start.reveal == 0.0
+    let reversed = project_drag_landing_motion(1.0, 0.0)
+    assert !reversed.finished && reversed.reveal == 0.0
+    let threshold = project_drag_landing_motion(0.0, 0.144)
+    assert !threshold.finished && threshold.reveal == 0.0
+    let middle = project_drag_landing_motion(0.0, 0.192)
+    assert !middle.finished && project_drag_test_close(middle.reveal, 0.5)
+    let finished = project_drag_landing_motion(0.0, 0.24)
+    assert finished.finished && project_drag_test_close(finished.reveal, 1.0)
+}
+
+test "ports project drag landing frame geometry and opacity" {
+    let start = project_drag_landing_frame(0.0, 0.0, 100.0, 200.0, 180.0, 88.0, 0.8, 0.7, 300.0, 400.0, 200.0, 100.0)
+    assert start.origin_x == 100.0 && start.origin_y == 200.0 && start.width == 180.0 && start.height == 88.0
+    assert start.scale == 0.8 && start.opacity == 0.7 && start.request_animation
+    let middle = project_drag_landing_frame(0.0, 0.12, 100.0, 200.0, 180.0, 88.0, 0.8, 0.7, 300.0, 400.0, 200.0, 100.0)
+    assert project_drag_test_close(middle.origin_x, 275.0) && project_drag_test_close(middle.origin_y, 375.0)
+    assert project_drag_test_close(middle.width, 197.5) && project_drag_test_close(middle.height, 98.5)
+    assert middle.scale == 0.8 && middle.opacity == 0.7 && middle.request_animation
+    let revealing = project_drag_landing_frame(0.0, 0.192, 100.0, 200.0, 180.0, 88.0, 0.8, 0.7, 300.0, 400.0, 200.0, 100.0)
+    assert project_drag_test_close(revealing.origin_x, 298.4) && project_drag_test_close(revealing.origin_y, 398.4)
+    assert project_drag_test_close(revealing.width, 199.84) && project_drag_test_close(revealing.height, 99.904)
+    assert project_drag_test_close(revealing.opacity, 0.35) && revealing.request_animation
+    let finished = project_drag_landing_frame(0.0, 0.24, 100.0, 200.0, 180.0, 88.0, 0.8, 0.7, 300.0, 400.0, 200.0, 100.0)
+    assert finished.origin_x == 300.0 && finished.origin_y == 400.0 && finished.width == 200.0 && finished.height == 100.0
+    assert project_drag_test_close(finished.opacity, 0.0) && finished.request_animation
+}
+
+test "ports project drag render state and motion cancellation" {
+    let active = project_drag_render_projection(false, true, true, 0.0, 0.0, 20.0, 30.0, 500.0, 400.0)
+    assert active.animate && active.rendered_at == 0.0 && active.frame.moving && active.request_animation
+    let reduced = project_drag_render_projection(true, true, true, 0.0, 0.0, 20.0, 30.0, 500.0, 400.0)
+    assert !reduced.animate && reduced.rendered_at == 0.0 && !reduced.frame.moving && !reduced.request_animation
+    assert reduced.frame.scale == 1.0 && reduced.frame.opacity == 1.0 && reduced.frame.offset_x == 10.0 && reduced.frame.offset_y == 10.0
+    let hidden = project_drag_render_projection(false, false, true, 0.0, 0.0, 20.0, 30.0, 500.0, 400.0)
+    assert !hidden.animate && !hidden.frame.moving && !hidden.request_animation && hidden.frame.scale == 1.0
+    let immediate = project_drag_render_projection(false, true, false, 0.0, 0.0, 20.0, 30.0, 500.0, 400.0)
+    assert !immediate.animate && !immediate.frame.moving && !immediate.request_animation && immediate.frame.scale == 1.0
+}
+
+test "ports project drag card construction and content fallback" {
+    let project = project_drag_card_from_project("id", "Project", false)
+    assert project.id == "id" && project.name == "Project" && project.icon.is_none() && !project.has_thumbnail
+    let folder = project_drag_card_from_entry("sections", "Sections", true, true)
+    assert folder.id == "sections" && folder.name == "Sections" && folder.has_thumbnail
+    assert folder.icon is .Some(icon) && icon == "refract/folder.svg"
+    let file = project_drag_card_from_entry("main.tex", "Main", false, false)
+    assert file.id == "main.tex" && file.name == "Main" && !file.has_thumbnail
+    assert file.icon is .Some(icon) && icon == "refract/preview.svg"
+    assert project_drag_content(true, true) is .Thumbnail
+    assert project_drag_content(true, false) is .Thumbnail
+    assert project_drag_content(false, true) is .Icon
+    assert project_drag_content(false, false) is .Tex
+}
+
+test "ports project drag landing creation and drop targets" {
+    let missing = project_drag_landing_from_pickup(false, "id", false, "", 0.0, 0.0, true, 5.0, 20.0, 30.0, 500.0, 400.0)
+    assert missing.is_none()
+    let library = project_drag_landing_from_pickup(true, "id", false, "", 0.0, 0.0, true, 5.0, 20.0, 30.0, 500.0, 400.0)
+    assert library is .Some(current) && current.start == 5.0 && current.from_x == 20.0 && current.from_y == 30.0 && current.preview.id == "id" && current.preview.target.folder.is_none() && project_drag_test_close(current.from_width, 131.4) && project_drag_test_close(current.from_height, 64.24) && project_drag_test_close(current.scale, 0.73) && project_drag_test_close(current.opacity, 0.4)
+    let folder = project_drag_landing_from_pickup(true, "id", true, "sections", 0.0, 0.0, false, 5.0, 20.0, 30.0, 500.0, 400.0)
+    assert folder is .Some(current) && current.start == 5.0 && current.from_x == 30.0 && current.from_y == 40.0 && current.preview.id == "id" && current.preview.target.folder is .Some(target) && target == "sections" && current.from_width == 180.0 && current.from_height == 88.0 && current.scale == 1.0 && current.opacity == 1.0
+}

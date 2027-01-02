@@ -1,0 +1,58 @@
+namespace refract
+
+test "ports model menu provider labels and filter rail" {
+    assert conversation_model_provider_label(.Codex) == "Codex"
+    assert conversation_model_provider_label(.OpenCode) == "OpenCode"
+    assert conversation_model_provider_label(.Antigravity) == "Antigravity"
+    let filters = conversation_model_filter_rail()
+    assert filters.len() == 4
+    assert filters[0].id == "filter-favorites" && filters[0].label == "Favorites" && filters[0].accessible_label == "Favorite models"
+    assert filters[0].scope is .Favorites
+    assert filters[1].id == "filter-codex" && filters[1].label == "Codex" && filters[1].accessible_label == "Codex models"
+    assert filters[1].scope is .Provider(.Codex)
+    assert filters[2].id == "filter-opencode" && filters[2].label == "OpenCode" && filters[2].accessible_label == "OpenCode models"
+    assert filters[2].scope is .Provider(.OpenCode)
+    assert filters[3].id == "filter-antigravity" && filters[3].label == "Antigravity" && filters[3].accessible_label == "Antigravity models"
+    assert filters[3].scope is .Provider(.Antigravity)
+}
+
+test "ports opening and search scope projections" {
+    assert conversation_model_opening_scope(.None, false) is .All
+    assert conversation_model_opening_scope(.Some(.Codex), false) is .Provider(.Codex)
+    assert conversation_model_opening_scope(.Some(.OpenCode), true) is .Favorites
+    assert conversation_model_opening_scope(.Some(.Antigravity), false) is .Provider(.Antigravity)
+    assert conversation_model_search_scope(.Favorites, true) is .Favorites
+    assert conversation_model_search_scope(.Favorites, false) is .All
+    assert conversation_model_search_scope(.Provider(.Codex), true) is .Provider(.Codex)
+}
+
+test "ports model menu popup geometry" {
+    let below = conversation_model_popup_geometry(100.0, 150.0, 400.0, 800.0, 600.0)
+    assert below.x == 10.0 && below.y == 158.0 && below.width == 554.0 && below.height == 392.0
+    assert !below.overlay && !below.place_above
+    let overlay = conversation_model_popup_geometry(100.0, 200.0, 400.0, 800.0, 400.0)
+    assert overlay.x == 10.0 && overlay.y == 10.0 && overlay.width == 554.0 && overlay.height == 380.0
+    assert overlay.overlay && !overlay.place_above
+    let above = conversation_model_popup_geometry(500.0, 550.0, 400.0, 800.0, 800.0)
+    assert above.x == 10.0 && above.y == 100.0 && above.width == 554.0 && above.height == 392.0
+    assert !above.overlay && above.place_above
+    let narrow = conversation_model_popup_geometry(100.0, 150.0, 80.0, 100.0, 600.0)
+    assert narrow.width == 80.0
+}
+
+test "ports model menu empty and unavailable notices" {
+    let no_match = conversation_model_empty_notice(.All, 0, 0, false)
+    assert no_match is .Some(notice) && notice.title == "No matching models" && notice.detail == "Try another name or provider." && notice.clear_search && notice.clear_id == "clear-model-search" && notice.clear_label == "Clear search"
+    let favorites = conversation_model_empty_notice(.Favorites, 0, 0, true)
+    assert favorites is .Some(notice) && notice.title == "No favorites yet" && notice.detail == "Use the star beside a model to find it here." && !notice.clear_search
+    let providers = conversation_model_empty_notice(.All, 0, 0, true)
+    assert providers is .Some(notice) && notice.title == "No providers found" && notice.detail == "Install and authenticate an assistant provider to use it." && !notice.clear_search
+    assert conversation_model_empty_notice(.Provider(.Codex), 0, 0, true).is_none()
+    assert conversation_model_empty_notice(.Favorites, 0, 1, true).is_none()
+    let codex = conversation_model_unavailable_notice(.Codex)
+    assert codex.title == "Codex unavailable" && codex.detail == "Install and authenticate this provider to use it." && !codex.clear_search
+    let opencode = conversation_model_unavailable_notice(.OpenCode)
+    assert opencode.title == "OpenCode unavailable" && opencode.detail == "Install and authenticate this provider to use it."
+    let antigravity = conversation_model_unavailable_notice(.Antigravity)
+    assert antigravity.title == "Antigravity unavailable" && antigravity.detail == "In Home Settings, choose Sign in with Google under Antigravity connection."
+}

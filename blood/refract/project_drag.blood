@@ -1,0 +1,238 @@
+namespace refract
+
+// Pure in-memory projections of native/src/project_drag.rs.
+// GPUI cards, windows, painting, and animation-frame requests are not implied.
+priv const PROJECT_DRAG_WIDTH: f32 = 180.0
+priv const PROJECT_DRAG_HEIGHT: f32 = 88.0
+priv const PROJECT_DRAG_PICKUP_SECONDS: f32 = 0.19
+
+@derive(Copy, std.Eq)
+priv struct ProjectDragPickupFrame {
+    offset_x: f32,
+    offset_y: f32,
+    scale: f32,
+    opacity: f32,
+    moving: bool,
+}
+
+priv fn project_drag_progress(start: f32, now: f32, duration: f32) -> f32 {
+    let elapsed: f32 = if now > start { now - start } else { 0.0 }
+    std.f32.min(elapsed / duration, 1.0)
+}
+
+// Pure Pickup::frame geometry; cursor capture, painting, and animation requests are not implied.
+priv fn project_drag_pickup_frame(
+    start: f32,
+    now: f32,
+    animate: bool,
+    cursor_x: f32,
+    cursor_y: f32,
+    viewport_width: f32,
+    viewport_height: f32
+) -> ProjectDragPickupFrame {
+    let t: f32 = if animate { project_drag_progress(start, now, PROJECT_DRAG_PICKUP_SECONDS) } else { 1.0 }
+    let eased = settings_theme_ease_out_cubic(t)
+    let scale: f32 = 0.73 + 0.27 * eased
+    let origin_x: f32 = cursor_x + 10.0 * eased
+    let origin_y: f32 = cursor_y + 10.0 * eased
+    let max_x = std.f32.max(viewport_width - PROJECT_DRAG_WIDTH * scale, 0.0)
+    let max_y = std.f32.max(viewport_height - PROJECT_DRAG_HEIGHT * scale, 0.0)
+    let visible_x = std.f32.clamp(origin_x, 0.0, max_x)
+    let visible_y = std.f32.clamp(origin_y, 0.0, max_y)
+    ProjectDragPickupFrame {
+        offset_x: visible_x - cursor_x,
+        offset_y: visible_y - cursor_y,
+        scale: scale,
+        opacity: 0.4 + 0.6 * eased,
+        moving: t < 1.0,
+    }
+}
+
+priv const PROJECT_DRAG_LANDING_SECONDS: f32 = 0.24
+
+@derive(Copy, std.Eq)
+priv struct ProjectDragLandingMotion {
+    finished: bool,
+    reveal: f32,
+}
+
+// Pure DragLanding finished/reveal decisions; creation, painting, and window effects are not implied.
+priv fn project_drag_landing_motion(start: f32, now: f32) -> ProjectDragLandingMotion {
+    let t = project_drag_progress(start, now, PROJECT_DRAG_LANDING_SECONDS)
+    ProjectDragLandingMotion {
+        finished: t >= 1.0,
+        reveal: std.f32.clamp((t - 0.6) / 0.4, 0.0, 1.0),
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectDragLandingFrame {
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+    scale: f32,
+    opacity: f32,
+    request_animation: bool,
+}
+
+// Pure DragLanding::render geometry; the request flag is data only, and painting/window effects are not implied.
+priv fn project_drag_landing_frame(
+    start: f32,
+    now: f32,
+    from_x: f32,
+    from_y: f32,
+    from_width: f32,
+    from_height: f32,
+    scale: f32,
+    opacity: f32,
+    to_x: f32,
+    to_y: f32,
+    to_width: f32,
+    to_height: f32
+) -> ProjectDragLandingFrame {
+    let t = project_drag_progress(start, now, PROJECT_DRAG_LANDING_SECONDS)
+    let eased = settings_theme_ease_out_cubic(t)
+    let reveal = project_drag_landing_motion(start, now).reveal
+    ProjectDragLandingFrame {
+        origin_x: from_x + (to_x - from_x) * eased,
+        origin_y: from_y + (to_y - from_y) * eased,
+        width: from_width + (to_width - from_width) * eased,
+        height: from_height + (to_height - from_height) * eased,
+        scale: scale,
+        opacity: opacity * (1.0 - reveal),
+        request_animation: true,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectDragRenderProjection {
+    animate: bool,
+    rendered_at: f32,
+    frame: ProjectDragPickupFrame,
+    request_animation: bool,
+}
+
+// Pure ProjectDragView::render state decisions; window, painting, and animation requests are not implied.
+priv fn project_drag_render_projection(
+    reduce_motion: bool,
+    visible: bool,
+    animate: bool,
+    start: f32,
+    now: f32,
+    cursor_x: f32,
+    cursor_y: f32,
+    viewport_width: f32,
+    viewport_height: f32
+) -> ProjectDragRenderProjection {
+    let effective_animate = animate && !reduce_motion && visible
+    let frame = project_drag_pickup_frame(start, now, effective_animate, cursor_x, cursor_y, viewport_width, viewport_height)
+    ProjectDragRenderProjection {
+        animate: effective_animate,
+        rendered_at: now,
+        frame: frame,
+        request_animation: frame.moving,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum ProjectDragContent {
+    Thumbnail,
+    Icon,
+    Tex,
+}
+
+@derive(std.Eq)
+priv struct ProjectDragCardProjection {
+    id: str,
+    name: str,
+    icon: Option<str>,
+    has_thumbnail: bool,
+}
+
+// Pure ProjectDrag/DragCard data; thumbnail images, SVG rendering, and painting are not implied.
+priv fn project_drag_card_from_project(id: str, name: str, has_thumbnail: bool) -> ProjectDragCardProjection {
+    ProjectDragCardProjection {
+        id: id.clone(),
+        name: name.clone(),
+        icon: .None,
+        has_thumbnail: has_thumbnail,
+    }
+}
+
+priv fn project_drag_card_from_entry(path: str, name: str, folder: bool, has_thumbnail: bool) -> ProjectDragCardProjection {
+    let icon: Option<str> = if folder { .Some("refract/folder.svg") } else { .Some("refract/preview.svg") }
+    ProjectDragCardProjection {
+        id: path.clone(),
+        name: name.clone(),
+        icon: icon,
+        has_thumbnail: has_thumbnail,
+    }
+}
+
+priv fn project_drag_content(has_thumbnail: bool, has_icon: bool) -> ProjectDragContent {
+    if has_thumbnail { return .Thumbnail }
+    if has_icon { return .Icon }
+    .Tex
+}
+
+@derive(std.Eq)
+priv struct ProjectDropTargetProjection {
+    folder: Option<str>,
+}
+
+@derive(std.Eq)
+priv struct ProjectDropPreviewProjection {
+    id: str,
+    target: ProjectDropTargetProjection,
+}
+
+@derive(std.Eq)
+priv struct ProjectDragLandingProjection {
+    preview: ProjectDropPreviewProjection,
+    start: f32,
+    from_x: f32,
+    from_y: f32,
+    from_width: f32,
+    from_height: f32,
+    scale: f32,
+    opacity: f32,
+}
+
+priv fn project_drop_preview_projection(id: str, folder: bool, folder_id: str) -> ProjectDropPreviewProjection {
+    let target_folder: Option<str> = if folder { .Some(folder_id.clone()) } else { .None }
+    ProjectDropPreviewProjection {
+        id: id.clone(),
+        target: ProjectDropTargetProjection { folder: target_folder },
+    }
+}
+
+// Pure ProjectLanding/DragLanding::new data; card painting, window cursor, and window effects are not implied.
+priv fn project_drag_landing_from_pickup(
+    has_pickup: bool,
+    id: str,
+    folder: bool,
+    folder_id: str,
+    pickup_start: f32,
+    rendered_at: f32,
+    animate: bool,
+    now: f32,
+    cursor_x: f32,
+    cursor_y: f32,
+    viewport_width: f32,
+    viewport_height: f32
+) -> Option<ProjectDragLandingProjection> {
+    if !has_pickup { return .None }
+    let frame = project_drag_pickup_frame(pickup_start, rendered_at, animate, cursor_x, cursor_y, viewport_width, viewport_height)
+    let preview = project_drop_preview_projection(id, folder, folder_id)
+    .Some(ProjectDragLandingProjection {
+        preview: preview,
+        start: now,
+        from_x: cursor_x + frame.offset_x,
+        from_y: cursor_y + frame.offset_y,
+        from_width: PROJECT_DRAG_WIDTH * frame.scale,
+        from_height: PROJECT_DRAG_HEIGHT * frame.scale,
+        scale: frame.scale,
+        opacity: frame.opacity,
+    })
+}

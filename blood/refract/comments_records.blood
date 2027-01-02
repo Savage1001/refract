@@ -1,0 +1,29 @@
+namespace refract
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+priv struct CommentRecordAnchor {
+    start: u64,
+    end: u64,
+    prefix: str,
+    suffix: str,
+    source_hash: str,
+    status: str,
+}
+
+@derive(std.Json, std.Eq)
+priv struct CommentRecordReply {
+    text: str,
+}
+
+@derive(std.Json, std.Eq)
+priv struct CommentRecord {
+    id: str,
+    file: str,
+    quote: str = "",
+    text: str,
+    created: Option<str> = .None,
+    resolved: bool = false,
+    replies: Vec<CommentRecordReply> = [],
+    anchor: Option<CommentRecordAnchor> = .None,
+}

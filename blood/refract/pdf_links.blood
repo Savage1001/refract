@@ -1,0 +1,66 @@
+namespace refract
+
+@derive(Copy) priv struct PdfTransform {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+}
+
+@derive(Copy) priv struct PdfRect {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+@derive(Copy) priv struct PdfPoint {
+    x: f64,
+    y: f64,
+}
+
+@derive(Copy) priv struct PdfLinkRect {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+priv fn pdf_viewport_rect(width: f64, height: f64, transform: PdfTransform, rect: PdfRect) -> Option<PdfLinkRect> {
+    if width <= 0.0 || height <= 0.0 || !std.f64.is_finite(width) || !std.f64.is_finite(height) { return .None }
+    let corners: Vec<PdfPoint> = [
+        PdfPoint { x: rect.x0, y: rect.y0 },
+        PdfPoint { x: rect.x0, y: rect.y1 },
+        PdfPoint { x: rect.x1, y: rect.y0 },
+        PdfPoint { x: rect.x1, y: rect.y1 },
+    ]
+    let left: f64 = std.f64.INFINITY
+    let top: f64 = std.f64.INFINITY
+    let right: f64 = std.f64.NEG_INFINITY
+    let bottom: f64 = std.f64.NEG_INFINITY
+    for corner in corners {
+        let mapped_x = (transform.a * corner.x + transform.c * corner.y + transform.e) / width
+        let mapped_y = (transform.b * corner.x + transform.d * corner.y + transform.f) / height
+        if !std.f64.is_finite(mapped_x) || !std.f64.is_finite(mapped_y) { return .None }
+        left = std.f64.min(left, mapped_x)
+        top = std.f64.min(top, mapped_y)
+        right = std.f64.max(right, mapped_x)
+        bottom = std.f64.max(bottom, mapped_y)
+    }
+    let left = std.f64.clamp(left, 0.0, 1.0).to_f32()
+    let top = std.f64.clamp(top, 0.0, 1.0).to_f32()
+    let right = std.f64.clamp(right, 0.0, 1.0).to_f32()
+    let bottom = std.f64.clamp(bottom, 0.0, 1.0).to_f32()
+    if left < right && top < bottom {
+        .Some(PdfLinkRect {
+            left: left,
+            top: top,
+            right: right,
+            bottom: bottom,
+        })
+    } else {
+        .None
+    }
+}

@@ -1,0 +1,44 @@
+namespace refract
+
+priv fn settings_keybinds_filter_placeholder() -> str {
+    "Filter keybinds..."
+}
+
+priv fn settings_keybinds_filter_label() -> str {
+    "Filter keybinds"
+}
+
+priv fn settings_keybinds_filter_selector() -> str {
+    "settings-keybinds-filter"
+}
+
+priv fn settings_keybinds_clear_visible(query: str) -> bool {
+    !query.is_empty()
+}
+
+priv fn settings_keybinds_clear_selector() -> str {
+    "settings-keybinds-clear"
+}
+
+priv fn settings_keybinds_clear_accessibility() -> str {
+    "Clear filter"
+}
+
+priv fn settings_keybinds_empty_selector() -> str {
+    "settings-keybinds-empty"
+}
+
+priv fn settings_keybinds_empty_clear_selector() -> str {
+    "settings-keybinds-clear-filter"
+}
+
+priv fn settings_keybinds_empty_clear_label() -> str {
+    "Clear filter"
+}
+
+priv fn settings_keybinds_empty_message(query: str) -> str {
+    let message: str = "No keybinds matching \""
+    message.push(query.trim())
+    message.push("\"")
+    message
+}

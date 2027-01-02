@@ -1,0 +1,34 @@
+namespace refract
+
+test "lexical path normalization compares Windows spellings" {
+    let dir = r#"C:\root\a"#
+    assert profile_lexical_normalize(r#"C:\root\a\./"#) == dir
+    assert profile_lexical_normalize(r#"C:\root\a\b\.."#) == dir
+    assert profile_lexical_normalize(r#"C:\root\missing\..\a"#) == dir
+    assert profile_lexical_paths_equal_windows(dir, r#"C:\root\a\./"#)
+    assert profile_lexical_paths_equal_windows(r#"C:\root\a\b\.."#, dir)
+    assert profile_lexical_paths_equal_windows(r#"C:\root\missing\..\a"#, dir)
+    assert !profile_lexical_paths_equal_windows(dir, r#"C:\root\other"#)
+    assert profile_lexical_paths_equal_windows(r#"c:\ROOT\A"#, dir)
+    assert profile_lexical_normalize(r#"\\?\C:\root\a\b\.."#) == r#"\\?\C:\root\a"#
+}
+
+test "lexical path starts with compares components with Windows casing" {
+    let base = r#"C:\root\Projects"#
+    let child = r#"C:\root\Projects\inner"#
+    assert profile_lexical_path_starts_with_windows(child, base)
+    assert profile_lexical_path_starts_with_windows(base, base)
+    assert !profile_lexical_path_starts_with_windows(base, child)
+    assert !profile_lexical_path_starts_with_windows(r#"C:\root\other"#, base)
+    assert profile_lexical_path_starts_with_windows(r#"C:\root\MISSING\child"#, r#"C:\root\missing"#)
+    assert profile_lexical_path_starts_with_windows(r#"c:\ROOT\PROJECTS\INNER"#, r#"C:\root\projects"#)
+}
+
+test "lexical normalization preserves roots and relative dot rules" {
+    assert profile_lexical_normalize("") == "."
+    assert profile_lexical_normalize(".") == "."
+    assert profile_lexical_normalize("..") == "."
+    assert profile_lexical_normalize(r#"a\.."#) == "."
+    assert profile_lexical_normalize(r#"C:\.."#) == r#"C:\"#
+    assert profile_lexical_normalize(r#"\\server\share\dir\.."#) == r#"\\server\share\"#
+}

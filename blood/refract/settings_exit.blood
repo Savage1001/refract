@@ -1,0 +1,56 @@
+namespace refract
+
+// Pure in-memory projections of native/src/settings_view.rs exit state.
+// GPUI focus, cancellation, background tasks, persistence, and notifications are not implied.
+priv fn settings_dialog_open_projection(dialog_is_open: bool) -> bool {
+    dialog_is_open
+}
+
+priv fn settings_ready_to_exit_projection(
+    work_present: bool,
+    save_present: bool,
+    account_local_work_pending: bool,
+    antigravity_work_present: bool,
+    antigravity_refresh_present: bool,
+    opencode_work_present: bool,
+    storage_move_task_present: bool,
+    storage_open_task_present: bool
+) -> bool {
+    !work_present &&
+        !save_present &&
+        !account_local_work_pending &&
+        !antigravity_work_present &&
+        !antigravity_refresh_present &&
+        !opencode_work_present &&
+        !storage_move_task_present &&
+        !storage_open_task_present
+}
+
+@derive(Copy, std.Eq)
+priv struct SettingsPrepareExitProjection {
+    account_cancel: bool,
+    opencode_cancel: bool,
+    antigravity_work_cancel: bool,
+    antigravity_refresh_cancel: bool,
+    work_cancel: bool,
+    storage_move_cancel: bool,
+}
+
+priv fn settings_prepare_exit_projection(
+    account_can_cancel: bool,
+    account_work_present: bool,
+    opencode_work_present: bool,
+    antigravity_work_present: bool,
+    antigravity_refresh_present: bool,
+    work_present: bool,
+    storage_move_cancel_present: bool
+) -> SettingsPrepareExitProjection {
+    SettingsPrepareExitProjection {
+        account_cancel: account_cancel_requested(account_can_cancel, account_work_present),
+        opencode_cancel: opencode_work_present,
+        antigravity_work_cancel: antigravity_work_present,
+        antigravity_refresh_cancel: antigravity_refresh_present,
+        work_cancel: work_present,
+        storage_move_cancel: storage_move_cancel_present,
+    }
+}

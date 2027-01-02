@@ -1,0 +1,751 @@
+namespace refract
+
+test "move constructor preserves native path errors and normalization" {
+    assert (file_move_error("", "paper.tex", .File)?? "missing") == "Invalid file or folder path"
+    assert (file_move_error("main.tex", "", .File)?? "missing") == "Invalid file or folder path"
+    assert (file_move_error("../outside.tex", "paper.tex", .File)?? "missing") == "Invalid file or folder path"
+    assert (file_move_error("main.tex", "main.tex", .File)?? "missing") == "Choose a destination outside the original path"
+    assert (file_move_error("chapters", "chapters/sections", .Folder)?? "missing") == "Choose a destination outside the original path"
+    assert file_move_error("chapters", "chapters-old", .Folder).is_none()
+    assert file_move_error("main.tex", "main.tex/nested.tex", .File).is_none()
+    assert file_move_projection("chapters", "draft\\sections", .Folder) is .Some(entry) && entry.source == "chapters" && entry.destination == "draft/sections"
+    assert file_move_projection("main.tex", "paper.tex", .File).is_some()
+}
+
+test "move remapping is exact for files and case-sensitive for folders" {
+    let folder = ProjectEntryMoveProjection { source: "chapters", destination: "draft/sections", kind: .Folder }
+    assert (file_move_remap_path(folder, "chapters")?? "missing") == "draft/sections"
+    assert (file_move_remap_path(folder, "chapters/paper.tex")?? "missing") == "draft/sections/paper.tex"
+    assert file_move_remap_path(folder, "chapters-old/file.tex").is_none()
+    assert file_move_remap_path(folder, "chapters/").is_none()
+    let file = ProjectEntryMoveProjection { source: "main.tex", destination: "paper.tex", kind: .File }
+    assert (file_move_remap_path(file, "main.tex")?? "missing") == "paper.tex"
+    assert file_move_remap_path(file, "main.tex/other.tex").is_none()
+    let notes = ProjectEntryMoveProjection { source: "Notes", destination: "notes/moved", kind: .Folder }
+    assert (file_move_remap_path(notes, "Notes/paper.tex")?? "missing") == "notes/moved/paper.tex"
+    assert file_move_remap_path(notes, "notes/other.tex").is_none()
+}
+
+test "drag destinations exclude parents sources descendants and root targets" {
+    assert file_tree_drag_destination("sections/drafts", "sections").is_none()
+    assert file_tree_drag_destination("sections/drafts", "sections/drafts").is_none()
+    assert file_tree_drag_destination("sections/drafts", "sections/drafts/nested").is_none()
+    assert (file_tree_drag_destination("sections/drafts", "sections/other")?? "missing") == "sections/other/drafts"
+    assert (file_tree_drag_destination("main.tex", "sections")?? "missing") == "sections/main.tex"
+    assert file_tree_drag_destination("main.tex", "").is_none()
+    assert file_tree_drag_destination("main.tex", "main.tex").is_none()
+    assert file_tree_drag_destination("main.tex", "main.tex/child").is_none()
+}
+
+test "drop collision decisions use exact names then folded names and explicit metadata" {
+    assert !file_tree_can_move_into("drafts", "sections", ["drafts"], true)
+    assert file_tree_can_move_into("drafts", "sections", ["Drafts"], true)
+    assert !file_tree_can_move_into("drafts", "sections", ["Drafts"], false)
+    assert file_tree_can_move_into("drafts", "sections", ["other"], false)
+    assert !file_tree_can_move_into("sections/drafts", "sections", [], true)
+}
+
+test "ports file drag set-tree row rearm and measured-row clearing gates" {
+    let active = file_drag_set_tree_rows_projection(true)
+    assert active is .Some(projection) && projection.rows_rearmed && projection.rows_pending
+        && projection.target_cleared && projection.last_hit_cleared && projection.gap_cleared
+        && projection.before_cleared && projection.after_cleared && projection.measured_rows_cleared
+    assert file_drag_set_tree_rows_projection(false).is_none()
+}
+
+test "ports file drag pending row snapshot acceptance gates" {
+    let accepted = file_drag_pending_row_snapshot_projection(true, true, true, false, true)
+    assert accepted is .Some(projection) && projection.source_geometry_updated
+        && projection.snapshot_accepted && projection.rows_replaced
+        && projection.rows_pending_cleared && projection.scroll_updated && projection.last_hit_cleared
+    let existing_geometry = file_drag_pending_row_snapshot_projection(true, true, false, true, true)
+    assert existing_geometry is .Some(projection) && !projection.source_geometry_updated
+        && projection.snapshot_accepted && projection.rows_replaced
+    let missing_geometry = file_drag_pending_row_snapshot_projection(true, true, false, false, true)
+    assert missing_geometry is .Some(projection) && !projection.source_geometry_updated
+        && !projection.snapshot_accepted && !projection.rows_replaced
+        && !projection.rows_pending_cleared && !projection.scroll_updated && !projection.last_hit_cleared
+    let empty_measured = file_drag_pending_row_snapshot_projection(true, true, false, true, false)
+    assert empty_measured is .Some(projection) && !projection.snapshot_accepted
+    assert file_drag_pending_row_snapshot_projection(false, true, true, false, true).is_none()
+    assert file_drag_pending_row_snapshot_projection(true, false, true, false, true).is_none()
+}
+
+test "ports file drag preview match and notification gates" {
+    let matched = file_drag_preview_match_projection(true, true, true, true, false)
+    assert matched.matched && matched.last_hit_updated && matched.notify_file_tree
+    let wrong_project = file_drag_preview_match_projection(true, false, true, true, false)
+    assert !wrong_project.matched && !wrong_project.last_hit_updated && !wrong_project.notify_file_tree
+    let wrong_source = file_drag_preview_match_projection(true, true, true, false, false)
+    assert !wrong_source.matched && !wrong_source.last_hit_updated && !wrong_source.notify_file_tree
+    let submitted = file_drag_preview_match_projection(true, true, true, true, true)
+    assert !submitted.matched && !submitted.last_hit_updated && !submitted.notify_file_tree
+    let no_motion = file_drag_preview_match_projection(true, true, false, true, false)
+    assert !no_motion.matched && !no_motion.last_hit_updated && !no_motion.notify_file_tree
+    let no_selection = file_drag_preview_match_projection(false, true, true, true, false)
+    assert !no_selection.matched && !no_selection.last_hit_updated && !no_selection.notify_file_tree
+}
+
+test "ports file drag finish-drop decision gates" {
+    let into = file_drag_finish_drop_projection(true, true, true, true, false, true, true)
+    assert into.sync_pending_gate && into.motion_matched && into.target_accepted
+        && into.drop_dispatched && into.into_drop_dispatched && !into.reorder_drop_dispatched
+    let reorder = file_drag_finish_drop_projection(true, true, true, true, false, true, false)
+    assert reorder.drop_dispatched && !reorder.into_drop_dispatched && reorder.reorder_drop_dispatched
+    let wrong_project = file_drag_finish_drop_projection(true, false, true, true, false, true, true)
+    assert !wrong_project.sync_pending_gate && !wrong_project.motion_matched
+        && !wrong_project.target_accepted && !wrong_project.drop_dispatched
+    let wrong_source = file_drag_finish_drop_projection(true, true, true, false, false, true, true)
+    assert wrong_source.sync_pending_gate && !wrong_source.motion_matched && !wrong_source.drop_dispatched
+    let submitted = file_drag_finish_drop_projection(true, true, true, true, true, true, true)
+    assert submitted.sync_pending_gate && !submitted.motion_matched && !submitted.drop_dispatched
+    let no_target = file_drag_finish_drop_projection(true, true, true, true, false, false, true)
+    assert no_target.motion_matched && !no_target.target_accepted && !no_target.drop_dispatched
+    let no_motion = file_drag_finish_drop_projection(true, true, false, true, false, true, true)
+    assert no_motion.sync_pending_gate && !no_motion.motion_matched && !no_motion.drop_dispatched
+    let no_selection = file_drag_finish_drop_projection(false, true, true, true, false, true, true)
+    assert !no_selection.sync_pending_gate && !no_selection.motion_matched && !no_selection.drop_dispatched
+}
+
+test "ports file drag return data decisions" {
+    let active = file_drag_return_projection(true, true, false, false, true, true, true)
+    assert active.drag_taken && active.landing_candidate
+        && active.reorder_data_present && active.expiry_gate
+    let reduced = file_drag_return_projection(true, true, false, true, true, true, true)
+    assert reduced.drag_taken && !reduced.landing_candidate
+        && !reduced.reorder_data_present && !reduced.expiry_gate
+    let hidden = file_drag_return_projection(true, true, false, false, false, true, true)
+    assert hidden.drag_taken && !hidden.landing_candidate && !hidden.reorder_data_present
+    let no_geometry = file_drag_return_projection(true, true, false, false, true, false, true)
+    assert no_geometry.drag_taken && !no_geometry.landing_candidate
+        && no_geometry.reorder_data_present && no_geometry.expiry_gate
+    let no_intersection = file_drag_return_projection(true, true, false, false, true, true, false)
+    assert no_intersection.drag_taken && !no_intersection.landing_candidate
+        && no_intersection.reorder_data_present
+    let no_selection = file_drag_return_projection(false, true, false, false, true, true, true)
+    assert !no_selection.drag_taken && !no_selection.landing_candidate && !no_selection.reorder_data_present
+    let no_motion = file_drag_return_projection(true, false, false, false, true, true, true)
+    assert !no_motion.drag_taken && !no_motion.landing_candidate && !no_motion.reorder_data_present
+    let submitted = file_drag_return_projection(true, true, true, false, true, true, true)
+    assert !submitted.drag_taken && !submitted.landing_candidate && !submitted.reorder_data_present
+}
+
+priv fn file_drag_reorder_test_order(
+    entries: Vec<ProjectTreeNode>,
+    source_path: str,
+    target_path: str,
+    source_name: str,
+    before: bool
+) -> Option<FileDragReorderOrderProjection> {
+    return file_drag_reorder_order_projection(
+        false, true, true, true, true, true, true, true, true,
+        entries, source_path, target_path, source_name, before
+    )
+}
+
+test "ports file drag reorder order construction and gates" {
+    let entries: Vec<ProjectTreeNode> = [
+        file_tree_test_file("a.tex", "a.tex", false),
+        file_tree_test_file("b.tex", "b.tex", false),
+        file_tree_test_file("c.tex", "c.tex", false),
+    ]
+    let changed = file_drag_reorder_test_order(entries, "c.tex", "a.tex", "c.tex", true)
+    assert changed is .Some(projection) && projection.order.len() == 3
+        && projection.order[0] == "c.tex" && projection.order[1] == "a.tex" && projection.order[2] == "b.tex"
+    let unchanged = file_drag_reorder_test_order(entries, "b.tex", "a.tex", "b.tex", false)
+    assert unchanged.is_none()
+    assert file_drag_reorder_order_projection(
+        true, true, true, true, true, true, true, true, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, false, true, true, true, true, true, true, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, true, false, true, true, true, true, true, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, true, true, false, true, true, true, true, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, true, true, true, false, true, false, true, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, true, true, true, true, false, true, true, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, true, true, true, true, true, true, false, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, true, true, true, true, true, true, true, false,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+}
+
+test "file order persistence round-trips siblings through atomic JSON" {
+    provide { std.sys.MemFs } {
+        let siblings = std.Map<str, Vec<str>>.new()
+        siblings.insert("", ["b.tex", "a.tex"])
+        siblings.insert("sections", ["intro.tex", "drafts"])
+        file_order_save("projects", "paper", siblings)?
+        let loaded = file_order_load("projects", "paper")
+        assert loaded.len() == 2
+        let root = loaded.lookup_str("")
+        assert root is .Some(order) && order.len() == 2 && order[0] == "b.tex" && order[1] == "a.tex"
+        let sections = loaded.lookup_str("sections")
+        assert sections is .Some(order) && order.len() == 2 && order[0] == "intro.tex" && order[1] == "drafts"
+        let text = std.sys.Fs.read_text("projects/.file-order/paper.json")?
+        assert text.starts_with("{") && text.ends_with("}")
+    }
+}
+
+test "file order load defaults for missing damaged and oversized records" {
+    provide { std.sys.MemFs } {
+        assert file_order_load("projects", "paper").len() == 0
+        std.sys.Fs.make_dir_all("projects/.file-order")?
+        std.sys.write_text("projects/.file-order/paper.json", "not json")?
+        assert file_order_load("projects", "paper").len() == 0
+        std.sys.write_text("projects/.file-order/paper.json", std.text.repeat("x", 2097153))?
+        assert file_order_load("projects", "paper").len() == 0
+        std.sys.write_text("projects/.file-order/paper.json", r#"{"":["b.tex","a.tex"]}"#)?
+        let loaded = file_order_load("projects", "paper")
+        assert loaded.len() == 1
+        let root = loaded.lookup_str("")
+        assert root is .Some(order) && order.len() == 2 && order[0] == "b.tex" && order[1] == "a.tex"
+    }
+}
+
+test "file order remap keeps moved subtree order over deleted destination records" {
+    let entry = ProjectEntryMoveProjection { source: "draft", destination: "archive/draft", kind: .Folder }
+    let siblings = std.Map<str, Vec<str>>.new()
+    siblings.insert("draft", ["b.tex", "a.tex"])
+    siblings.insert("archive/draft", ["a.tex", "b.tex"])
+    siblings.insert("archive/draft/old", ["stale.tex"])
+    let remapped = file_order_remap_siblings(entry, siblings, .None)
+    assert remapped.len() == 1
+    let saved = remapped.lookup_str("archive/draft")
+    assert saved is .Some(order) && order.len() == 2 && order[0] == "b.tex" && order[1] == "a.tex"
+    assert remapped.lookup_str("draft").is_none()
+    assert remapped.lookup_str("archive/draft/old").is_none()
+}
+
+test "file order remap saves root order atomically" {
+    provide { std.sys.MemFs } {
+        let entry = ProjectEntryMoveProjection { source: "draft", destination: "archive/draft", kind: .Folder }
+        let siblings = std.Map<str, Vec<str>>.new()
+        let remapped = file_order_remap("projects", "paper", entry, siblings, .Some(["root.tex", "other.tex"]))?
+        assert remapped.len() == 1
+        let root = remapped.lookup_str("")
+        assert root is .Some(order) && order.len() == 2 && order[0] == "root.tex" && order[1] == "other.tex"
+        let loaded = file_order_load("projects", "paper")
+        assert loaded.len() == 1
+        let saved = loaded.lookup_str("")
+        assert saved is .Some(order) && order.len() == 2 && order[0] == "root.tex" && order[1] == "other.tex"
+    }
+}
+
+test "ports file order remap retry and pending-order decisions" {
+    let remap_failed = file_order_retry_decision(false, true, true)
+    assert !remap_failed.retry_attempted && remap_failed.order_error
+        && remap_failed.pending_insert && !remap_failed.pending_remove
+    let retry_failed = file_order_retry_decision(true, true, false)
+    assert retry_failed.retry_attempted && retry_failed.order_error
+        && retry_failed.pending_insert && !retry_failed.pending_remove
+    let retry_succeeded = file_order_retry_decision(true, true, true)
+    assert retry_succeeded.retry_attempted && !retry_succeeded.order_error
+        && !retry_succeeded.pending_insert && retry_succeeded.pending_remove
+    let no_pending = file_order_retry_decision(true, false, false)
+    assert !no_pending.retry_attempted && !no_pending.order_error
+        && !no_pending.pending_insert && no_pending.pending_remove
+}
+
+test "file order retry saves pending siblings atomically" {
+    provide { std.sys.MemFs } {
+        let siblings = std.Map<str, Vec<str>>.new()
+        siblings.insert("", ["b.tex", "a.tex"])
+        file_order_retry("projects", "paper", siblings)?
+        let loaded = file_order_load("projects", "paper")
+        assert loaded.len() == 1
+        let root = loaded.lookup_str("")
+        assert root is .Some(order) && order.len() == 2 && order[0] == "b.tex" && order[1] == "a.tex"
+    }
+}
+
+test "ports file order root-order construction gates and destination placement" {
+    let entries: Vec<ProjectTreeNode> = [
+        file_tree_test_file("main.tex", "main.tex", false),
+        file_tree_test_file("draft", "draft", false),
+        file_tree_test_file("other.tex", "other.tex", false),
+    ]
+    let constructed = file_order_root_order_projection(true, true, true, entries, "draft", "draft")
+    assert constructed is .Some(order) && order.len() == 3
+        && order[0] == "main.tex" && order[1] == "other.tex" && order[2] == "draft"
+    assert file_order_root_order_projection(
+        false, true, true, file_tree_test_tree(), "draft", "draft"
+    ).is_none()
+    assert file_order_root_order_projection(
+        true, false, true, file_tree_test_tree(), "draft", "draft"
+    ).is_none()
+    assert file_order_root_order_projection(
+        true, true, false, file_tree_test_tree(), "draft", "draft"
+    ).is_none()
+}
+
+test "ports file order pending-order restore and retry decisions" {
+    let restored = file_order_pending_restore_decision(true, true)
+    assert restored.use_pending && restored.retry_attempted
+        && restored.pending_remove_attempted && !restored.pending_reinserted && !restored.load_from_disk
+    let retry_failed = file_order_pending_restore_decision(true, false)
+    assert retry_failed.use_pending && retry_failed.retry_attempted
+        && retry_failed.pending_remove_attempted && retry_failed.pending_reinserted && !retry_failed.load_from_disk
+    let absent = file_order_pending_restore_decision(false, false)
+    assert !absent.use_pending && !absent.retry_attempted
+        && !absent.pending_remove_attempted && !absent.pending_reinserted && absent.load_from_disk
+}
+
+test "ports file order reorder save and pending-tree update decisions" {
+    let save_failed = file_order_reorder_save_projection(false, true)
+    assert save_failed.save_failed && save_failed.reorder_aborted
+        && !save_failed.drag_cleared && !save_failed.siblings_committed
+        && !save_failed.pending_remove_attempted && !save_failed.tree_applied
+        && !save_failed.name_cache_refreshed && !save_failed.tree_revision_incremented
+    let saved_with_tree = file_order_reorder_save_projection(true, true)
+    assert !saved_with_tree.save_failed && !saved_with_tree.reorder_aborted
+        && saved_with_tree.drag_cleared && saved_with_tree.siblings_committed
+        && saved_with_tree.pending_remove_attempted && saved_with_tree.tree_applied
+        && saved_with_tree.name_cache_refreshed && saved_with_tree.tree_revision_incremented
+    let saved_without_tree = file_order_reorder_save_projection(true, false)
+    assert !saved_without_tree.save_failed && !saved_without_tree.reorder_aborted
+        && saved_without_tree.drag_cleared && saved_without_tree.siblings_committed
+        && saved_without_tree.pending_remove_attempted && !saved_without_tree.tree_applied
+        && !saved_without_tree.name_cache_refreshed && !saved_without_tree.tree_revision_incremented
+}
+
+test "ports file order save-error toast messages without delivery" {
+    assert file_order_save_error_projection(.None).is_none()
+    let message = file_order_save_error_projection(.Some("disk full"))
+    assert message is .Some(text) && text == "Couldn’t save file order: disk full"
+}
+
+test "ports file order pending-map finish updates" {
+    let pending = std.Map<str, std.Map<str, Vec<str>>>.new()
+    let current = std.Map<str, Vec<str>>.new()
+    current.insert("", ["new.tex"])
+    let retained = file_order_pending_finish_update(mut pending, "paper", current, true)
+    assert retained.len() == 1
+    let saved = retained.lookup_str("paper")
+    assert saved is .Some(siblings) && siblings.len() == 1
+        && (siblings.lookup_str("") is .Some(order) && order.len() == 1 && order[0] == "new.tex")
+    let current = std.Map<str, Vec<str>>.new()
+    let removed = file_order_pending_finish_update(mut retained, "paper", current, false)
+    assert removed.len() == 0
+}
+
+test "ports file order pending-map restore updates" {
+    let pending = std.Map<str, std.Map<str, Vec<str>>>.new()
+    let current = std.Map<str, Vec<str>>.new()
+    current.insert("", ["pending.tex"])
+    pending.insert("paper", current)
+    let restored = file_order_pending_restore_update(mut pending, "paper", true)
+    assert restored.len() == 0
+    let pending = std.Map<str, std.Map<str, Vec<str>>>.new()
+    let current = std.Map<str, Vec<str>>.new()
+    current.insert("", ["pending.tex"])
+    pending.insert("paper", current)
+    let retained = file_order_pending_restore_update(mut pending, "paper", false)
+    assert retained.len() == 1
+    let saved = retained.lookup_str("paper")
+    assert saved is .Some(siblings) && siblings.len() == 1
+        && (siblings.lookup_str("") is .Some(order) && order.len() == 1 && order[0] == "pending.tex")
+}
+
+test "ports file entry reorder offset data and gates" {
+    let offsets = std.Map<str, f32>.new()
+    offsets.insert("sections", 12.0)
+    let projected = file_entry_reorder_offset_projection(1.0, 1.0, offsets, "sections")
+    assert projected is .Some(offset) && offset == 12.0
+    let offsets = std.Map<str, f32>.new()
+    offsets.insert("sections", 12.0)
+    let projected = file_entry_reorder_offset_projection(1.0, 1.1, offsets, "sections")
+    assert projected is .Some(offset)
+        && (workspace_layout_progress(1.0, 1.1) is .Some(progress) && offset == 12.0 * (1.0 - progress))
+    let offsets = std.Map<str, f32>.new()
+    offsets.insert("sections", 12.0)
+    assert file_entry_reorder_offset_projection(1.0, 1.0, offsets, "missing").is_none()
+    let offsets = std.Map<str, f32>.new()
+    offsets.insert("sections", 12.0)
+    assert file_entry_reorder_offset_projection(0.0, WORKSPACE_LAYOUT_DURATION, offsets, "sections").is_none()
+}
+
+test "ports file drag motion progress offset and opacity data" {
+    assert file_drag_motion_progress_projection(false, 0.0, WORKSPACE_LAYOUT_DURATION) == 1.0
+    assert file_drag_motion_progress_projection(true, 1.0, 1.0) == 0.0
+    assert file_drag_motion_progress_projection(true, 0.0, WORKSPACE_LAYOUT_DURATION) == 1.0
+    let before = std.Map<str, f32>.new()
+    before.insert("sections", 10.0)
+    let after = std.Map<str, f32>.new()
+    after.insert("sections", 20.0)
+    let offset = file_drag_motion_offset_projection(false, 0.0, 0.0, before, after, "sections")
+    assert offset is .Some(value) && value == 20.0
+    let before = std.Map<str, f32>.new()
+    before.insert("sections", 10.0)
+    let after = std.Map<str, f32>.new()
+    let offset = file_drag_motion_offset_projection(true, 1.0, 1.0, before, after, "sections")
+    assert offset is .Some(value) && value == 10.0
+    let before = std.Map<str, f32>.new()
+    let after = std.Map<str, f32>.new()
+    assert file_drag_motion_offset_projection(false, 0.0, 0.0, before, after, "sections").is_none()
+    assert file_drag_motion_highlight_opacity_projection(false, 0.0, 0.0, false).is_none()
+    let highlight = file_drag_motion_highlight_opacity_projection(false, 0.0, 0.0, true)
+    assert highlight is .Some(value) && value == 0.16
+    let highlight = file_drag_motion_highlight_opacity_projection(true, 1.0, 1.0, true)
+    assert highlight is .Some(value) && value == 0.04
+    assert file_drag_motion_source_opacity_projection(false, 0.0, 0.0, false) == 0.18
+    assert file_drag_motion_source_opacity_projection(false, 0.0, 0.0, true) == 0.0
+    assert file_drag_motion_source_opacity_projection(true, 1.0, 1.0, true) == 0.18
+}
+
+test "ports file drag gap data and gates" {
+    let active = file_drag_gap_data_projection(0.5, true, true, true)
+    assert active is .Some(projection) && projection.animation_requested
+        && projection.target_root && projection.opacity == 0.625
+    let settled = file_drag_gap_data_projection(1.0, true, true, false)
+    assert settled is .Some(projection) && !projection.animation_requested
+        && !projection.target_root && projection.opacity == 1.0
+    assert file_drag_gap_data_projection(0.5, false, true, true).is_none()
+    assert file_drag_gap_data_projection(0.5, true, false, true).is_none()
+}
+
+test "ports file drag gap-bounds numeric data and gates" {
+    let flat = file_drag_gap_bounds_data_projection(true, true, false, 10.0, 2.0, 30.0, 20.0, 0.5)
+    assert flat is .Some(projection) && projection.origin_y == 12.0 && projection.root_adjustment == 0.0
+    let rooted = file_drag_gap_bounds_data_projection(true, true, true, 10.0, 2.0, 30.0, 20.0, 0.5)
+    assert rooted is .Some(projection) && projection.origin_y == 17.0 && projection.root_adjustment == 5.0
+    assert file_drag_gap_bounds_data_projection(false, true, true, 10.0, 2.0, 30.0, 20.0, 0.5).is_none()
+    assert file_drag_gap_bounds_data_projection(true, false, true, 10.0, 2.0, 30.0, 20.0, 0.5).is_none()
+}
+
+test "ports file move open-tab retention and path rewriting data" {
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/sections/paper.tex")
+    let projected = file_move_open_tab_paths_projection(
+        ["chapters/paper.tex", "notes.md"], true, "chapters/paper.tex", remapped
+    )
+    assert projected.len() == 2 && projected[0] == "draft/sections/paper.tex" && projected[1] == "notes.md"
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/sections/paper.tex")
+    let projected = file_move_open_tab_paths_projection(
+        ["chapters/paper.tex", "draft/sections/paper.tex"], false, "", remapped
+    )
+    assert projected.len() == 1 && projected[0] == "draft/sections/paper.tex"
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/a.tex", "draft/a.tex")
+    remapped.insert("chapters/b.tex", "draft/a.tex")
+    let projected = file_move_open_tab_paths_projection(
+        ["chapters/a.tex", "chapters/b.tex", "notes.md"], false, "", remapped
+    )
+    assert projected.len() == 2 && projected[0] == "draft/a.tex" && projected[1] == "notes.md"
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/active.tex", "draft/shared.tex")
+    remapped.insert("chapters/alias.tex", "draft/shared.tex")
+    let projected = file_move_open_tab_paths_projection(
+        ["chapters/alias.tex", "chapters/active.tex"], true, "chapters/active.tex", remapped
+    )
+    assert projected.len() == 1 && projected[0] == "draft/shared.tex"
+    let projected = file_move_open_tab_paths_projection(
+        ["a.tex", "b.tex"], false, "", std.Map<str, str>.new()
+    )
+    assert projected.len() == 2 && projected[0] == "a.tex" && projected[1] == "b.tex"
+}
+
+test "ports file row geometry traversal data" {
+    let descendant = file_move_row_geometry_data_projection(
+        file_tree_test_tree(), std.Set<str>.new(), "sections/drafts/paper.tex"
+    )
+    assert descendant is .Some(projection) && projection.top == 98.5 && projection.height == 35.5
+    let folder = file_move_row_geometry_data_projection(
+        file_tree_test_tree(), std.Set<str>.new(), "sections/drafts"
+    )
+    assert folder is .Some(projection) && projection.top == 67.0 && projection.height == 31.5
+    let intro = file_move_row_geometry_data_projection(
+        file_tree_test_tree(), std.Set<str>.new(), "sections/intro.tex"
+    )
+    assert intro is .Some(projection) && projection.top == 31.5 && projection.height == 35.5
+    let collapsed = file_move_row_geometry_data_projection(
+        file_tree_test_tree(), std.Set<str>.new(), "main.tex"
+    )
+    assert collapsed is .Some(projection) && projection.top == 31.5 && projection.height == 35.5
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("sections")
+    let one_level = file_move_row_geometry_data_projection(
+        file_tree_test_tree(), expanded, "main.tex"
+    )
+    assert one_level is .Some(projection) && projection.top == 98.5 && projection.height == 35.5
+    let both = std.Set<str>.new()
+    both.insert_str_view("sections")
+    both.insert_str_view("sections/drafts")
+    let all = file_move_row_geometry_data_projection(
+        file_tree_test_tree(), both, "main.tex"
+    )
+    assert all is .Some(projection) && projection.top == 134.0 && projection.height == 35.5
+    assert file_move_row_geometry_data_projection(
+        file_tree_test_tree(), std.Set<str>.new(), "missing.tex"
+    ).is_none()
+}
+
+test "ports file move comment reference path data" {
+    let references = std.Map<str, str>.new()
+    references.insert("chapters/paper.tex", "draft/paper.tex")
+    references.insert(".hidden", "valid.tex")
+    let projected = file_move_comment_reference_paths_projection(
+        ["chapters\\paper.tex", ".hidden", "notes.md"], references
+    )
+    assert projected.len() == 3 && projected[0] == "draft/paper.tex"
+        && projected[1] == "valid.tex" && projected[2] == "notes.md"
+    let projected = file_move_comment_reference_paths_projection(
+        ["a.tex", "b.tex"], std.Map<str, str>.new()
+    )
+    assert projected.len() == 2 && projected[0] == "a.tex" && projected[1] == "b.tex"
+}
+
+test "ports file move expanded-folder remap data" {
+    let entry = ProjectEntryMoveProjection { source: "chapters", destination: "draft/sections", kind: .Folder }
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("chapters")
+    expanded.insert_str_view("chapters/paper.tex")
+    expanded.insert_str_view("other")
+    let projected = file_move_expanded_folder_remap_projection(entry, expanded)
+    assert projected.len() == 3 && projected.contains_str("draft/sections")
+        && projected.contains_str("draft/sections/paper.tex") && projected.contains_str("other")
+    let entry = ProjectEntryMoveProjection { source: "main.tex", destination: "paper.tex", kind: .File }
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("main.tex")
+    expanded.insert_str_view("other")
+    let projected = file_move_expanded_folder_remap_projection(entry, expanded)
+    assert projected.len() == 2 && projected.contains_str("paper.tex") && projected.contains_str("other")
+}
+
+test "ports file move animated-destination data and gates" {
+    let projected = file_move_animated_destination_data_projection(
+        true, true, "sections", false, true, 10.0, 35.5, 200.0, 5.0
+    )
+    assert projected is .Some(value) && value.bottom == 50.5 && value.parent == "sections"
+    let fallback = file_move_animated_destination_data_projection(
+        true, true, "sections", false, false, 10.0, 35.5, 200.0, 5.0
+    )
+    assert fallback is .Some(value) && value.bottom == 200.0 && value.parent == "sections"
+    assert file_move_animated_destination_data_projection(
+        true, true, "sections", true, true, 10.0, 35.5, 200.0, 5.0
+    ).is_none()
+    assert file_move_animated_destination_data_projection(
+        false, true, "sections", false, true, 10.0, 35.5, 200.0, 5.0
+    ).is_none()
+    assert file_move_animated_destination_data_projection(
+        true, false, "sections", false, true, 10.0, 35.5, 200.0, 5.0
+    ).is_none()
+}
+
+test "ports file move landing numeric data and gates" {
+    let landed = file_move_landing_data_projection(
+        true, true, true, 90.0, 50.0, 5.0, 200.0, 20.0, 10.0, 100.0, 40.0
+    )
+    assert landed is .Some(projection) && projection.left == 5.0 && projection.top == 60.0
+        && projection.width == 200.0 && projection.height == 40.0
+        && projection.restart && projection.landed
+    let lower = file_move_landing_data_projection(
+        true, true, true, 0.0, 35.5, 5.0, 200.0, 5.0, 10.0, 100.0, 40.0
+    )
+    assert lower is .Some(projection) && projection.top == 10.0 && projection.height == 35.5
+    assert file_move_landing_data_projection(
+        false, true, true, 90.0, 50.0, 5.0, 200.0, 20.0, 10.0, 100.0, 40.0
+    ).is_none()
+    assert file_move_landing_data_projection(
+        true, false, true, 90.0, 50.0, 5.0, 200.0, 20.0, 10.0, 100.0, 40.0
+    ).is_none()
+    assert file_move_landing_data_projection(
+        true, true, false, 90.0, 50.0, 5.0, 200.0, 20.0, 10.0, 100.0, 40.0
+    ).is_none()
+}
+
+test "ports file move start preflight errors and draft reset data" {
+    let busy = file_move_start_preflight_projection(true, true, false, true, true)
+    assert busy.error is .Some(message) && message == "Wait for the current project operation to finish."
+        && !busy.operation_started && !busy.draft_busy && !busy.draft_error_cleared
+    let no_selection = file_move_start_preflight_projection(false, false, false, true, true)
+    assert no_selection.error is .Some(message) && message == "Open a project before moving a folder."
+        && !no_selection.operation_started && !no_selection.draft_busy
+    let conflicting = file_move_start_preflight_projection(false, true, true, false, true)
+    assert conflicting.error is .Some(message) && message == "Save pending changes before moving this item."
+        && !conflicting.operation_started && !conflicting.draft_busy
+    let dialog = file_move_start_preflight_projection(false, true, false, false, true)
+    assert dialog.error.is_none() && dialog.from_dialog && dialog.draft_busy
+        && dialog.draft_error_cleared && dialog.operation_started
+    let drag = file_move_start_preflight_projection(false, true, false, true, true)
+    assert drag.error.is_none() && !drag.from_dialog && !drag.draft_busy
+        && !drag.draft_error_cleared && drag.operation_started
+    let no_draft = file_move_start_preflight_projection(false, true, false, false, false)
+    assert no_draft.error.is_none() && no_draft.from_dialog && !no_draft.draft_busy
+        && !no_draft.draft_error_cleared && no_draft.operation_started
+}
+
+test "ports file move conflicting-tab decisions" {
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let conflict = file_move_start_conflicting_projection(
+        [FileMoveStartTabProjection { path: "chapters/paper.tex", editor_present: true, editor_matches_saved: false }],
+        remapped
+    )
+    assert conflict
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let destination = file_move_start_conflicting_projection(
+        [FileMoveStartTabProjection { path: "draft/paper.tex", editor_present: true, editor_matches_saved: false }],
+        remapped
+    )
+    assert destination
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let unrelated = file_move_start_conflicting_projection(
+        [FileMoveStartTabProjection { path: "notes.md", editor_present: true, editor_matches_saved: false }],
+        remapped
+    )
+    assert !unrelated
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let no_editor = file_move_start_conflicting_projection(
+        [FileMoveStartTabProjection { path: "chapters/paper.tex", editor_present: false, editor_matches_saved: false }],
+        remapped
+    )
+    assert !no_editor
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let saved = file_move_start_conflicting_projection(
+        [FileMoveStartTabProjection { path: "chapters/paper.tex", editor_present: true, editor_matches_saved: true }],
+        remapped
+    )
+    assert !saved
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let any = file_move_start_conflicting_projection(
+        [
+            FileMoveStartTabProjection { path: "notes.md", editor_present: true, editor_matches_saved: false },
+            FileMoveStartTabProjection { path: "draft/paper.tex", editor_present: true, editor_matches_saved: false }
+        ],
+        remapped
+    )
+    assert any
+}
+
+test "ports file move deferred-focus decisions" {
+    let inactive = file_move_deferred_focus_decision_projection(false, true, true, true)
+    assert inactive.return_early && !inactive.clear && !inactive.focus_newer
+        && !inactive.reveal_destination && !inactive.focus_destination
+    let changed = file_move_deferred_focus_decision_projection(true, false, true, true)
+    assert changed.return_early && !changed.clear && !changed.reveal_destination
+    let newer = file_move_deferred_focus_decision_projection(true, true, true, true)
+    assert !newer.return_early && newer.clear && newer.focus_newer
+        && !newer.reveal_destination && !newer.focus_destination
+    let not_contained = file_move_deferred_focus_decision_projection(true, true, true, false)
+    assert !not_contained.return_early && not_contained.clear && !not_contained.focus_newer
+        && not_contained.reveal_destination && not_contained.focus_destination
+    let no_newer = file_move_deferred_focus_decision_projection(true, true, false, false)
+    assert !no_newer.return_early && no_newer.clear && !no_newer.focus_newer
+        && no_newer.reveal_destination && no_newer.focus_destination
+}
+
+test "ports file move newer-focus selection data" {
+    assert file_move_newer_focus_projection(false, "ignored", true, "ignored").is_none()
+    let newer = file_move_newer_focus_projection(true, "new", false, "ignored")
+    assert newer is .Some(id) && id == "new"
+    assert file_move_newer_focus_projection(true, "same", true, "same").is_none()
+    let different = file_move_newer_focus_projection(true, "new", true, "old")
+    assert different is .Some(id) && id == "new"
+}
+
+test "ports file move pending-comment restore data" {
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let restored = file_move_pending_comment_restore_projection(
+        true, "chapters/paper.tex", remapped, true, "chapters/paper.tex"
+    )
+    assert restored.source is .Some(path) && path == "draft/paper.tex"
+        && restored.pending_taken && restored.pending_restored
+        && restored.restored_file is .Some(file) && file == "draft/paper.tex"
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let mismatch = file_move_pending_comment_restore_projection(
+        true, "chapters/paper.tex", remapped, true, "other.tex"
+    )
+    assert mismatch.source.is_some() && mismatch.pending_taken
+        && !mismatch.pending_restored && mismatch.restored_file.is_none()
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let no_source = file_move_pending_comment_restore_projection(
+        false, "chapters/paper.tex", remapped, true, "chapters/paper.tex"
+    )
+    assert no_source.source.is_none() && !no_source.pending_taken && !no_source.pending_restored
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let no_pending = file_move_pending_comment_restore_projection(
+        true, "chapters/paper.tex", remapped, false, "chapters/paper.tex"
+    )
+    assert no_pending.source.is_some() && !no_pending.pending_taken && !no_pending.pending_restored
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let invalid = file_move_pending_comment_restore_projection(
+        true, "chapters/paper.tex", remapped, true, ".hidden"
+    )
+    assert invalid.pending_taken && !invalid.pending_restored && invalid.restored_file.is_none()
+}
+
+test "ports file move pending-comment activation branches" {
+    let active = file_move_pending_comment_activation_projection(true, true, true, true)
+    assert active.open_file && active.jump_comment && !active.restore_pending && active.editor_selected
+    let inactive = file_move_pending_comment_activation_projection(true, true, false, true)
+    assert inactive.open_file && !inactive.jump_comment && inactive.restore_pending
+        && !inactive.editor_selected
+    let no_editor = file_move_pending_comment_activation_projection(true, true, true, false)
+    assert no_editor.open_file && !no_editor.jump_comment && no_editor.restore_pending
+        && !no_editor.editor_selected
+    let no_pending = file_move_pending_comment_activation_projection(true, false, true, true)
+    assert no_pending.open_file && !no_pending.jump_comment && !no_pending.restore_pending
+        && !no_pending.editor_selected
+    let no_source = file_move_pending_comment_activation_projection(false, true, true, true)
+    assert !no_source.open_file && !no_source.jump_comment && !no_source.restore_pending
+        && !no_source.editor_selected
+}
+
+test "ports file move open-tab editor invalidation and autosave data" {
+    let watch = file_move_open_tab_editor_projection(true, true, true, true)
+    assert !watch.editor_cleared && watch.autosave_watch
+    let invalid = file_move_open_tab_editor_projection(true, true, true, false)
+    assert invalid.editor_cleared && !invalid.autosave_watch
+    let error = file_move_open_tab_editor_projection(true, true, false, true)
+    assert error.editor_cleared && !error.autosave_watch
+    let unremapped = file_move_open_tab_editor_projection(false, true, true, false)
+    assert !unremapped.editor_cleared && !unremapped.autosave_watch
+    let no_editor = file_move_open_tab_editor_projection(true, false, false, false)
+    assert !no_editor.editor_cleared && !no_editor.autosave_watch
+}
+
+test "ports file move finish refresh gates" {
+    let all = file_move_finish_refresh_gates_projection(true, true, true)
+    assert all.reload_comments_gate && all.landing_expiry_gate && all.tree_notify_gate
+    let no_comments = file_move_finish_refresh_gates_projection(false, true, true)
+    assert !no_comments.reload_comments_gate && no_comments.landing_expiry_gate
+        && no_comments.tree_notify_gate
+    let no_landing = file_move_finish_refresh_gates_projection(true, false, true)
+    assert no_landing.reload_comments_gate && !no_landing.landing_expiry_gate
+        && no_landing.tree_notify_gate
+    let no_selection = file_move_finish_refresh_gates_projection(true, true, false)
+    assert no_selection.reload_comments_gate && no_selection.landing_expiry_gate
+        && !no_selection.tree_notify_gate
+    let none = file_move_finish_refresh_gates_projection(false, false, false)
+    assert !none.reload_comments_gate && !none.landing_expiry_gate && !none.tree_notify_gate
+}

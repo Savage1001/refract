@@ -1,0 +1,118 @@
+namespace refract
+
+// Pure in-memory projections of native/src/project_info_view.rs and tex/toolchain.rs; no setting writes or persistence effects.
+@derive(Copy, std.Eq)
+priv enum LatexEngine {
+    PdfLatex,
+    XeLatex,
+    LuaLatex,
+}
+
+@derive(Copy, std.Eq)
+priv enum ProjectSetting {
+    Engine(LatexEngine),
+    DraftMode(bool),
+}
+
+@derive(std.Eq)
+priv struct ProjectSettingsState {
+    pending: Vec<ProjectSetting>,
+    writing: Option<ProjectSetting>,
+    error: Option<str>,
+}
+
+priv fn project_info_engine_title(engine: LatexEngine) -> str {
+    match engine {
+        .PdfLatex => "pdfLaTeX",
+        .XeLatex => "XeLaTeX",
+        .LuaLatex => "LuaLaTeX",
+    }
+}
+
+priv fn latex_engine_name(engine: LatexEngine) -> str {
+    match engine {
+        .PdfLatex => "pdflatex",
+        .XeLatex => "xelatex",
+        .LuaLatex => "lualatex",
+    }
+}
+
+priv fn latex_engine_parse(value: str) -> Option<LatexEngine> {
+    if value.is_empty() || value == "pdflatex" { return .Some(.PdfLatex) }
+    if value == "xelatex" { return .Some(.XeLatex) }
+    if value == "lualatex" { return .Some(.LuaLatex) }
+    .None
+}
+
+priv fn project_settings_draft_mode(state: ProjectSettingsState, saved: bool) -> bool {
+    let index: u64 = state.pending.len()
+    while index > 0 {
+        index = index - 1
+        let setting = state.pending[index]
+        if setting is .DraftMode(enabled) { return enabled }
+    }
+    if state.writing is .Some(setting) {
+        if setting is .DraftMode(enabled) { return enabled }
+    }
+    saved
+}
+
+priv fn project_settings_draft_pending(state: ProjectSettingsState) -> bool {
+    let index: u64 = 0
+    while index < state.pending.len() {
+        let setting = state.pending[index]
+        if setting is .DraftMode(_) { return true }
+        index += 1
+    }
+    if state.writing is .Some(setting) && setting is .DraftMode(_) { return true }
+    false
+}
+
+priv fn project_settings_engine_pending(state: ProjectSettingsState) -> bool {
+    let index: u64 = 0
+    while index < state.pending.len() {
+        let setting = state.pending[index]
+        if setting is .Engine(_) { return true }
+        index += 1
+    }
+    if state.writing is .Some(setting) && setting is .Engine(_) { return true }
+    false
+}
+
+priv fn project_settings_same_kind(left: ProjectSetting, right: ProjectSetting) -> bool {
+    if left is .Engine(_) { return right is .Engine(_) }
+    if left is .DraftMode(_) { return right is .DraftMode(_) }
+    false
+}
+
+priv fn project_settings_queue(
+    move state: ProjectSettingsState,
+    saved: bool,
+    setting: ProjectSetting,
+) -> ProjectSettingsState {
+    if saved && state.writing.is_none() && state.pending.is_empty() { return state }
+    let index: u64 = 0
+    while index < state.pending.len() {
+        let queued = state.pending[index]
+        if project_settings_same_kind(queued, setting) {
+            let _removed = state.pending.try_remove(index)
+        } else {
+            index += 1
+        }
+    }
+    state.pending.push(setting)
+    state.error = .None
+    state
+}
+
+priv fn project_settings_begin(
+    move state: ProjectSettingsState,
+    busy: bool,
+    selected: bool,
+) -> ProjectSettingsState {
+    if busy || !selected || state.pending.is_empty() { return state }
+    let setting = state.pending[0]
+    let _removed = state.pending.try_remove(0)
+    state.writing = .Some(setting)
+    state
+}

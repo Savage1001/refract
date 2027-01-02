@@ -1,0 +1,332 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum CodexMode {
+    Account,
+    Cli,
+}
+
+@derive(std.Eq)
+priv struct AccountDisplay {
+    mode: CodexMode,
+    installed: bool,
+    signed_in: bool,
+    email: Option<str>,
+    has_registration: bool,
+    remembered: Option<str>,
+}
+
+@derive(Copy, std.Eq)
+priv struct AccountBusyState {
+    local: bool,
+    shared: bool,
+}
+
+@derive(std.Eq)
+priv struct AccountConnectionStatus {
+    status: str,
+    subtitle: str,
+    connected: bool,
+}
+
+priv fn account_mode_title(mode: CodexMode) -> str {
+    match mode {
+        .Account => "ChatGPT account",
+        .Cli => "Codex CLI",
+    }
+}
+
+priv fn account_display_empty(mode: CodexMode) -> AccountDisplay {
+    AccountDisplay {
+        mode: mode,
+        installed: false,
+        signed_in: false,
+        email: .None,
+        has_registration: false,
+        remembered: .None,
+    }
+}
+
+priv fn account_busy_displayed(state: AccountBusyState) -> bool {
+    state.local || state.shared
+}
+
+priv fn account_busy_blocks_exit(state: AccountBusyState) -> bool {
+    state.local
+}
+
+priv fn account_connection_status(display: AccountDisplay) -> AccountConnectionStatus {
+    if display.mode is .Cli {
+        return AccountConnectionStatus {
+            status: "CLI",
+            subtitle: "Using local Codex CLI",
+            connected: true,
+        }
+    }
+    if !display.installed {
+        return AccountConnectionStatus {
+            status: "Setup needed",
+            subtitle: "Download the Codex runtime to continue.",
+            connected: false,
+        }
+    }
+    if display.signed_in {
+        let subtitle: str = "Signed in to ChatGPT."
+        if display.email is .Some(email) {
+            subtitle = "Signed in as "
+            subtitle.push(email)
+        }
+        return AccountConnectionStatus {
+            status: "Connected",
+            subtitle: subtitle,
+            connected: true,
+        }
+    }
+    AccountConnectionStatus {
+        status: "Not signed in",
+        subtitle: "Connect your ChatGPT account to use Codex.",
+        connected: false,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum AccountAction {
+    Select(CodexMode),
+    SignIn { new_registration: bool },
+    SignOut,
+}
+
+@derive(std.Eq)
+priv struct AccountActionProjection {
+    accepted: bool,
+    mode: Option<CodexMode>,
+    message: str,
+    can_cancel: bool,
+    work_pending: bool,
+    percent_cleared: bool,
+}
+
+priv fn account_select_confirmation(
+    current_mode: CodexMode,
+    selected: Option<CodexMode>
+) -> Option<AccountAction> {
+    if selected is .Some(mode) {
+        if current_mode != mode { return .Some(.Select(mode)) }
+    }
+    .None
+}
+
+priv fn account_action_projection(
+    preparing_exit: bool,
+    work_present: bool,
+    busy_claimed: bool,
+    action: AccountAction
+) -> AccountActionProjection {
+    if preparing_exit || work_present || !busy_claimed {
+        return AccountActionProjection {
+            accepted: false,
+            mode: .None,
+            message: "",
+            can_cancel: false,
+            work_pending: false,
+            percent_cleared: false,
+        }
+    }
+    let mode: Option<CodexMode> = .None
+    let message: str = ""
+    let can_cancel = false
+    if action is .Select(selected) { mode = .Some(selected) }
+    if action is .SignOut {
+        message = "Signing out of ChatGPT…"
+    } else if action is .SignIn { .. } {
+        message = "Preparing ChatGPT sign-in…"
+        can_cancel = true
+    } else {
+        message = "Updating Codex settings…"
+    }
+    AccountActionProjection {
+        accepted: true,
+        mode: mode,
+        message: message,
+        can_cancel: can_cancel,
+        work_pending: true,
+        percent_cleared: true,
+    }
+}
+
+// Pure projections of account cancellation and event gates. Actual task
+// cancellation, browser opening, provider refreshes, and I/O are not implied.
+priv fn account_cancel_requested(can_cancel: bool, work_present: bool) -> bool {
+    can_cancel && work_present
+}
+
+@derive(std.Eq)
+priv struct AccountStatusEventProjection {
+    message: str,
+    percent: Option<u8>,
+}
+
+priv fn account_status_event(message: str, percent: Option<u8>) -> AccountStatusEventProjection {
+    AccountStatusEventProjection {
+        message: message.clone(),
+        percent: percent,
+    }
+}
+
+priv fn account_browser_gate(work_present: bool, cancelled: bool) -> bool {
+    work_present && !cancelled
+}
+
+@derive(std.Eq)
+priv enum AccountRunOutcome {
+    Ok(Option<str>),
+    Interrupted,
+    Error(str),
+}
+
+priv fn account_run_message(outcome: AccountRunOutcome) -> Option<str> {
+    if outcome is .Ok(notice) { return notice.clone() }
+    if outcome is .Interrupted { return .None }
+    if outcome is .Error(error) { return .Some(error.clone()) }
+    .None
+}
+
+@derive(std.Eq)
+priv enum AccountStatusResult {
+    Ok(AccountDisplay),
+    Err,
+}
+
+@derive(std.Eq)
+priv struct AccountStatusProjection {
+    display: Option<AccountDisplay>,
+    selected_mode: Option<CodexMode>,
+    error_message: Option<str>,
+}
+
+priv fn account_apply_status_projection(
+    status: AccountStatusResult,
+    message_present: bool
+) -> AccountStatusProjection {
+    if status is .Ok(display) {
+        let mode = display.mode
+        return AccountStatusProjection {
+            display: .Some(display.clone()),
+            selected_mode: .Some(mode),
+            error_message: .None,
+        }
+    }
+    if !message_present {
+        return AccountStatusProjection {
+            display: .None,
+            selected_mode: .None,
+            error_message: .Some("Could not read Codex settings."),
+        }
+    }
+    AccountStatusProjection {
+        display: .None,
+        selected_mode: .None,
+        error_message: .None,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct AccountCompletionProjection {
+    work_cleared: bool,
+    can_cancel: bool,
+    percent_cleared: bool,
+    refresh_provider: bool,
+    resume_navigation: bool,
+}
+
+priv fn account_completion_projection(preparing_exit: bool) -> AccountCompletionProjection {
+    AccountCompletionProjection {
+        work_cleared: true,
+        can_cancel: false,
+        percent_cleared: true,
+        refresh_provider: !preparing_exit,
+        resume_navigation: true,
+    }
+}
+
+// Pure readiness projection; status reads and background tasks are not implied.
+priv fn account_refresh_gate(refresh_present: bool, work_present: bool) -> bool {
+    !refresh_present && !work_present
+}
+
+// Pure shared-busy transitions; atomic operations and guard drops are not implied.
+@derive(Copy, std.Eq)
+priv struct AccountBusyTransitionProjection {
+    busy: bool,
+    claimed: bool,
+    released: bool,
+}
+
+priv fn account_try_claim_busy_projection(busy: bool) -> AccountBusyTransitionProjection {
+    AccountBusyTransitionProjection {
+        busy: true,
+        claimed: !busy,
+        released: false,
+    }
+}
+
+priv fn account_release_busy_projection() -> AccountBusyTransitionProjection {
+    AccountBusyTransitionProjection {
+        busy: false,
+        claimed: false,
+        released: true,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum AccountRuntimeProgress {
+    Downloading(u8),
+    Installing,
+}
+
+@derive(std.Eq)
+priv struct AccountRuntimeEventProjection {
+    message: str,
+    percent: Option<u8>,
+}
+
+priv fn account_runtime_progress_projection(
+    progress: AccountRuntimeProgress
+) -> AccountRuntimeEventProjection {
+    if progress is .Downloading(percent) {
+        return AccountRuntimeEventProjection {
+            message: "Downloading the Codex runtime…",
+            percent: .Some(percent),
+        }
+    }
+    AccountRuntimeEventProjection {
+        message: "Installing the Codex runtime…",
+        percent: .None,
+    }
+}
+
+priv fn account_sign_in_status_message() -> str {
+    "Finish signing in in your browser."
+}
+
+@derive(std.Eq)
+priv struct AccountBrowserEventProjection {
+    url: str,
+    allowed: bool,
+}
+
+priv fn account_browser_event_projection(
+    url: str,
+    work_present: bool,
+    cancelled: bool
+) -> AccountBrowserEventProjection {
+    AccountBrowserEventProjection {
+        url: url.clone(),
+        allowed: account_browser_gate(work_present, cancelled),
+    }
+}
+
+priv fn account_sign_out_notice(disconnected: bool) -> Option<str> {
+    if disconnected { return .None }
+    .Some("Signed out on this device. You can also disconnect Refract in ChatGPT Settings.")
+}

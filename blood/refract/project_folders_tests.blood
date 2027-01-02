@@ -1,0 +1,944 @@
+namespace refract
+
+priv fn project_folder_test_value(value: Option<f32>) -> f32 {
+    if value is .Some(sample) { return sample }
+    -1.0
+}
+
+priv fn project_folder_test_close(actual: f32, expected: f32) -> bool {
+    std.f32.abs(actual - expected) < 0.0001
+}
+
+test "ports project folder slide openness and paused sampling" {
+    let expanding = project_folder_slide_openness(ProjectFolderSlideProjection { start: 0.0, from: 0.0, expanded: true, paused_at: .None }, 0.0)
+    assert expanding is .Some(value) && value == 0.0
+    let closing = project_folder_slide_openness(ProjectFolderSlideProjection { start: 0.0, from: 1.0, expanded: false, paused_at: .None }, 0.0)
+    assert closing is .Some(value) && value == 1.0
+    let expired = project_folder_slide_openness(ProjectFolderSlideProjection { start: 0.0, from: 0.0, expanded: true, paused_at: .None }, WORKSPACE_LAYOUT_DURATION)
+    assert expired.is_none()
+    let active = project_folder_slide_openness(ProjectFolderSlideProjection { start: 0.0, from: 0.0, expanded: true, paused_at: .None }, 0.1)
+    let paused = project_folder_slide_openness(ProjectFolderSlideProjection { start: 0.0, from: 0.0, expanded: true, paused_at: .Some(0.1) }, 1.0)
+    assert active.is_some() && paused.is_some()
+    assert project_folder_test_close(project_folder_test_value(active), project_folder_test_value(paused))
+}
+
+test "ports project folder slide hold and resume decisions" {
+    let held = project_folder_slide_hold(.None, 0.1)
+    assert held is .Some(paused) && paused == 0.1
+    let existing = project_folder_slide_hold(.Some(0.2), 0.1)
+    assert existing is .Some(paused) && paused == 0.2
+    let idle = project_folder_slide_resume(1.0, .None, 0.5)
+    assert !idle.resumed && idle.start == 1.0 && idle.paused_at.is_none()
+    let resumed = project_folder_slide_resume(1.0, .Some(0.2), 0.5)
+    assert resumed.resumed && resumed.start == 1.3 && resumed.paused_at.is_none()
+    let reversed = project_folder_slide_resume(1.0, .Some(0.2), 0.1)
+    assert reversed.resumed && reversed.start == 1.0 && reversed.paused_at.is_none()
+}
+
+test "ports project folder reorder gates and order preservation" {
+    let rows: Vec<str> = ["a", "b", "c"]
+    let moved = project_folder_reorder_projection(rows, "a", "c", true)
+    assert moved is .Some(current) && current.len() == 3 && current[0] == "b" && current[1] == "c" && current[2] == "a"
+    let reverse = project_folder_reorder_projection(rows, "c", "a", true)
+    assert reverse is .Some(current) && current.len() == 3 && current[0] == "c" && current[1] == "a" && current[2] == "b"
+    assert project_folder_reorder_projection(rows, "a", "c", false).is_none()
+    assert project_folder_reorder_projection(rows, "missing", "c", true).is_none()
+    assert project_folder_reorder_projection(rows, "a", "missing", true).is_none()
+}
+
+test "ports project folder path traversal, missing ids, and cycle cutoff" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("research", "Research")
+    names.insert_str_view("drafts", "Drafts")
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("drafts", "research")
+    let path = project_folder_path(names, parents, "drafts")
+    assert path.len() == 2 && path[0] == "research" && path[1] == "drafts"
+    assert project_folder_path(names, parents, "missing").len() == 0
+    parents.insert_str_view("drafts", "drafts")
+    let self_cycle = project_folder_path(names, parents, "drafts")
+    assert self_cycle.len() == 1 && self_cycle[0] == "drafts"
+}
+
+test "ports project folder display path labels and separators" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("research", "Research")
+    names.insert_str_view("drafts", "Drafts")
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("drafts", "research")
+    let displayed = project_folder_display_path(names, parents, "drafts")
+    assert displayed is .Some(text) && text == "Research / Drafts"
+    let missing = project_folder_display_path(names, parents, "missing")
+    assert missing is .Some(text) && text.is_empty()
+    parents.insert_str_view("drafts", "missing")
+    assert project_folder_display_path(names, parents, "drafts").is_none()
+}
+
+test "ports project folder nesting gates and sibling conflicts" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("gamma", "Gamma")
+    names.insert_str_view("child", "Child")
+    names.insert_str_view("delta", "gamma")
+    let parents = std.Map<str, str>.new()
+    assert project_folder_can_nest(names, parents, "gamma", "child")
+    assert !project_folder_can_nest(names, parents, "missing", "child")
+    assert !project_folder_can_nest(names, parents, "gamma", "missing")
+    parents.insert_str_view("delta", "child")
+    assert !project_folder_can_nest(names, parents, "gamma", "child")
+    let cycle_names = std.Map<str, str>.new()
+    cycle_names.insert_str_view("gamma", "Gamma")
+    cycle_names.insert_str_view("child", "Child")
+    let cycle_parents = std.Map<str, str>.new()
+    cycle_parents.insert_str_view("child", "gamma")
+    assert !project_folder_can_nest(cycle_names, cycle_parents, "gamma", "child")
+}
+
+test "ports project folder rendered order searching and expanded sections" {
+    let ordered: Vec<str> = ["alpha", "child", "hiddensub", "hidden"]
+    let visible: Vec<str> = ["collapsed", "root", "collapsed-sub", "sub", "expanded"]
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("child", "alpha")
+    parents.insert_str_view("hiddensub", "alpha")
+    let members = std.Map<str, str>.new()
+    members.insert_str_view("expanded", "alpha")
+    members.insert_str_view("sub", "child")
+    members.insert_str_view("collapsed-sub", "hiddensub")
+    members.insert_str_view("collapsed", "hidden")
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("alpha")
+    expanded.insert_str_view("child")
+    let rendered = project_folder_rendered_order_projection(ordered, parents, members, visible, expanded, false)
+    assert rendered.len() == 3 && rendered[0] == "sub" && rendered[1] == "expanded" && rendered[2] == "root"
+    let searching = project_folder_rendered_order_projection(ordered, parents, members, visible, expanded, true)
+    assert searching.len() == 5 && searching[0] == "collapsed" && searching[1] == "root" && searching[2] == "collapsed-sub" && searching[3] == "sub" && searching[4] == "expanded"
+}
+
+test "ports project folder ordered folder sorting" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("b", "Zebra")
+    names.insert_str_view("a", "apple")
+    names.insert_str_view("c", "Apple")
+    let no_order: Vec<str> = []
+    let folded = project_folder_ordered_ids(names, no_order)
+    assert folded.len() == 3 && folded[0] == "a" && folded[1] == "c" && folded[2] == "b"
+    let ranked = project_folder_ordered_ids(names, ["c", "a"])
+    assert ranked.len() == 3 && ranked[0] == "c" && ranked[1] == "a" && ranked[2] == "b"
+}
+
+test "ports project folder rendered order catalog integration" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("alpha", "Alpha")
+    names.insert_str_view("child", "Child")
+    names.insert_str_view("hiddensub", "Hidden subfolder")
+    names.insert_str_view("hidden", "Hidden")
+    let saved_order: Vec<str> = ["alpha", "child", "hiddensub", "hidden"]
+    let visible: Vec<str> = ["collapsed", "root", "collapsed-sub", "sub", "expanded"]
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("child", "alpha")
+    parents.insert_str_view("hiddensub", "alpha")
+    let members = std.Map<str, str>.new()
+    members.insert_str_view("expanded", "alpha")
+    members.insert_str_view("sub", "child")
+    members.insert_str_view("collapsed-sub", "hiddensub")
+    members.insert_str_view("collapsed", "hidden")
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("alpha")
+    expanded.insert_str_view("child")
+    let rendered = project_folder_rendered_order_from_catalog(names, saved_order, parents, members, visible, expanded, false)
+    assert rendered.len() == 3 && rendered[0] == "sub" && rendered[1] == "expanded" && rendered[2] == "root"
+    let searching = project_folder_rendered_order_from_catalog(names, saved_order, parents, members, visible, expanded, true)
+    assert searching.len() == 5 && searching[0] == "collapsed" && searching[1] == "root" && searching[2] == "collapsed-sub" && searching[3] == "sub" && searching[4] == "expanded"
+}
+
+test "ports pure project folder catalog recovery and cycle repair" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("a", "Alpha")
+    names.insert_str_view("b", "Beta")
+    names.insert_str_view("c", "Child")
+    names.insert_str_view("d", "Detached")
+    let members = std.Map<str, str>.new()
+    members.insert_str_view("visible", "c")
+    members.insert_str_view("orphan", "missing")
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("a", "b")
+    parents.insert_str_view("b", "a")
+    parents.insert_str_view("c", "a")
+    parents.insert_str_view("d", "missing")
+    parents.insert_str_view("missing", "a")
+    let recovered = project_folder_catalog_recovery(names, members, parents)
+    assert recovered.members.len() == 1 && recovered.members.contains_str("visible") && !recovered.members.contains_str("orphan")
+    assert recovered.parents.len() == 2
+    assert recovered.parents.lookup_str("a") is .Some(parent) && parent == "b"
+    assert recovered.parents.lookup_str("c") is .Some(parent) && parent == "a"
+    assert recovered.parents.lookup_str("b").is_none()
+    assert recovered.parents.lookup_str("d").is_none()
+    assert recovered.parents.lookup_str("missing").is_none()
+    let displayed = project_folder_display_path(names, recovered.parents, "c")
+    assert displayed is .Some(text) && text == "Beta / Alpha / Child"
+    let detached = project_folder_display_path(names, recovered.parents, "d")
+    assert detached is .Some(text) && text == "Detached"
+}
+
+test "ports pure project drop target membership changes" {
+    assert !project_folder_target_changes_membership(.None, .Library)
+    assert project_folder_target_changes_membership(.Some("alpha"), .Library)
+    assert project_folder_target_changes_membership(.None, .Folder("alpha"))
+    assert !project_folder_target_changes_membership(.Some("alpha"), .Folder("alpha"))
+    assert project_folder_target_changes_membership(.Some("beta"), .Folder("alpha"))
+    assert project_folder_target_changes_membership(.Some("alpha"), .Folder("beta"))
+}
+
+test "ports pure project drop path visibility and bounds gates" {
+    let root_bounds = ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 20.0, bottom: 30.0 }
+    let sub_bounds = ProjectFolderBoundsProjection { left: 15.0, top: 25.0, right: 25.0, bottom: 35.0 }
+    let pointer = ProjectFolderPointProjection { x: 15.0, y: 25.0 }
+    assert project_folder_bounds_contains(root_bounds, pointer)
+    assert project_folder_bounds_contains(sub_bounds, pointer)
+    let outside = ProjectFolderPointProjection { x: 20.0, y: 25.0 }
+    assert !project_folder_bounds_contains(root_bounds, outside)
+    let bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    bounds.insert_str_view("root", root_bounds)
+    bounds.insert_str_view("sub", sub_bounds)
+    let expanded: std.Set<str> = std.Set<str>.new()
+    expanded.insert_str_view("root")
+    expanded.insert_str_view("sub")
+    let path: Vec<str> = []
+    path.push("root")
+    path.push("sub")
+    path.push("leaf")
+    assert project_folder_drop_path_visible("search", path, expanded, pointer, bounds)
+    assert project_folder_drop_path_visible("", path, expanded, pointer, bounds)
+    let collapsed: std.Set<str> = std.Set<str>.new()
+    collapsed.insert_str_view("root")
+    assert !project_folder_drop_path_visible("", path, collapsed, pointer, bounds)
+    let missing_bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    missing_bounds.insert_str_view("root", root_bounds)
+    assert !project_folder_drop_path_visible("", path, expanded, pointer, missing_bounds)
+    assert !project_folder_drop_path_visible("", path, expanded, outside, bounds)
+    let single: Vec<str> = []
+    single.push("leaf")
+    let no_expanded: std.Set<str> = std.Set<str>.new()
+    let no_bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    assert project_folder_drop_path_visible("", single, no_expanded, pointer, no_bounds)
+    let no_path: Vec<str> = []
+    assert project_folder_drop_path_visible("", no_path, no_expanded, pointer, no_bounds)
+}
+
+test "ports pure project drop target depth selection" {
+    let names: std.Map<str, str> = std.Map<str, str>.new()
+    names.insert_str_view("root", "Root")
+    names.insert_str_view("sub", "Sub")
+    names.insert_str_view("leaf", "Leaf")
+    names.insert_str_view("other", "Other")
+    let parents: std.Map<str, str> = std.Map<str, str>.new()
+    parents.insert_str_view("sub", "root")
+    parents.insert_str_view("leaf", "sub")
+    let pointer = ProjectFolderPointProjection { x: 15.0, y: 25.0 }
+    let bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    bounds.insert_str_view("root", ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 20.0, bottom: 30.0 })
+    bounds.insert_str_view("sub", ProjectFolderBoundsProjection { left: 15.0, top: 25.0, right: 25.0, bottom: 35.0 })
+    bounds.insert_str_view("leaf", ProjectFolderBoundsProjection { left: 15.0, top: 25.0, right: 25.0, bottom: 35.0 })
+    bounds.insert_str_view("other", ProjectFolderBoundsProjection { left: 15.0, top: 25.0, right: 25.0, bottom: 35.0 })
+    let expanded: std.Set<str> = std.Set<str>.new()
+    expanded.insert_str_view("root")
+    expanded.insert_str_view("sub")
+    let deepest = project_folder_drop_target_from_bounds(names, parents, expanded, "", pointer, bounds)
+    assert deepest is .Folder(folder) && folder == "leaf"
+    let no_expanded: std.Set<str> = std.Set<str>.new()
+    let searching = project_folder_drop_target_from_bounds(names, parents, no_expanded, "search", pointer, bounds)
+    assert searching is .Folder(folder) && folder == "leaf"
+    let outside = ProjectFolderPointProjection { x: 30.0, y: 40.0 }
+    let library = project_folder_drop_target_from_bounds(names, parents, expanded, "", outside, bounds)
+    assert library is .Library
+    let tied_names: std.Map<str, str> = std.Map<str, str>.new()
+    tied_names.insert_str_view("alpha", "Alpha")
+    tied_names.insert_str_view("beta", "Beta")
+    let tied_parents: std.Map<str, str> = std.Map<str, str>.new()
+    let tied_bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    tied_bounds.insert_str_view("alpha", ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 20.0, bottom: 30.0 })
+    tied_bounds.insert_str_view("beta", ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 20.0, bottom: 30.0 })
+    let tied = project_folder_drop_target_from_bounds(tied_names, tied_parents, no_expanded, "", pointer, tied_bounds)
+    assert tied is .Folder(folder) && folder == "beta"
+}
+
+test "ports pure project drop area gate" {
+    let area = ProjectFolderBoundsProjection { left: 10.0, top: 30.0, right: 100.0, bottom: 200.0 }
+    assert project_folder_drop_area_contains(area, ProjectFolderPointProjection { x: 10.0, y: 50.0 }, 600.0)
+    assert !project_folder_drop_area_contains(area, ProjectFolderPointProjection { x: 9.0, y: 50.0 }, 600.0)
+    assert !project_folder_drop_area_contains(area, ProjectFolderPointProjection { x: 100.0, y: 50.0 }, 600.0)
+    assert !project_folder_drop_area_contains(area, ProjectFolderPointProjection { x: 15.0, y: 41.0 }, 600.0)
+    assert !project_folder_drop_area_contains(area, ProjectFolderPointProjection { x: 15.0, y: 600.0 }, 600.0)
+    assert project_folder_drop_area_contains(area, ProjectFolderPointProjection { x: 15.0, y: 599.0 }, 600.0)
+    let deep_area = ProjectFolderBoundsProjection { left: 10.0, top: 50.0, right: 100.0, bottom: 200.0 }
+    assert project_folder_drop_area_contains(deep_area, ProjectFolderPointProjection { x: 15.0, y: 50.0 }, 600.0)
+}
+
+test "ports pure project previous-hover retention" {
+    let names: std.Map<str, str> = std.Map<str, str>.new()
+    names.insert_str_view("root", "Root")
+    names.insert_str_view("sub", "Sub")
+    let parents: std.Map<str, str> = std.Map<str, str>.new()
+    parents.insert_str_view("sub", "root")
+    let pointer = ProjectFolderPointProjection { x: 15.0, y: 25.0 }
+    let bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    bounds.insert_str_view("root", ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 20.0, bottom: 30.0 })
+    let expanded: std.Set<str> = std.Set<str>.new()
+    expanded.insert_str_view("root")
+    let no_expanded: std.Set<str> = std.Set<str>.new()
+    let previous_entry = ProjectFolderPointProjection { x: 0.0, y: 0.0 }
+    assert project_folder_hover_retention(names, parents, expanded, "", pointer, bounds, true, pointer, previous_entry, .Some(.Folder("sub")), .None)
+    assert !project_folder_hover_retention(names, parents, expanded, "", pointer, bounds, false, pointer, previous_entry, .Some(.Folder("sub")), .None)
+    assert !project_folder_hover_retention(names, parents, no_expanded, "", pointer, bounds, true, pointer, previous_entry, .Some(.Folder("sub")), .None)
+    assert project_folder_hover_retention(names, parents, expanded, "", pointer, bounds, true, pointer, previous_entry, .Some(.Library), .None)
+    assert project_folder_hover_retention(names, parents, expanded, "", pointer, bounds, true, pointer, previous_entry, .None, .None)
+    let near = ProjectFolderPointProjection { x: 3.0, y: 4.0 }
+    let far_slot = ProjectFolderBoundsProjection { left: 100.0, top: 100.0, right: 200.0, bottom: 200.0 }
+    assert project_folder_hover_retention(names, parents, expanded, "search", near, bounds, true, pointer, previous_entry, .Some(.Folder("sub")), .Some(far_slot))
+    let far = ProjectFolderPointProjection { x: 20.0, y: 25.0 }
+    assert !project_folder_hover_retention(names, parents, expanded, "search", far, bounds, true, pointer, previous_entry, .Some(.Folder("sub")), .Some(far_slot))
+    let near_slot = ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 30.0, bottom: 30.0 }
+    assert project_folder_hover_retention(names, parents, expanded, "search", far, bounds, true, pointer, previous_entry, .Some(.Folder("sub")), .Some(near_slot))
+}
+
+test "ports pure project hover data update" {
+    let pointer = ProjectFolderPointProjection { x: 15.0, y: 25.0 }
+    let scroll = ProjectFolderPointProjection { x: 2.0, y: 3.0 }
+    let previous_entry = ProjectFolderPointProjection { x: 7.0, y: 8.0 }
+    let same = project_folder_hover_update(pointer, scroll, previous_entry, .Some(.Folder("alpha")), .Some(.Folder("alpha")))
+    assert !same.clear_slot
+    assert same.entry.x == previous_entry.x && same.entry.y == previous_entry.y
+    assert same.target is .Some(.Folder(folder)) && folder == "alpha"
+    assert same.pointer.x == pointer.x && same.pointer.y == pointer.y
+    assert same.scroll.x == scroll.x && same.scroll.y == scroll.y
+    let changed = project_folder_hover_update(pointer, scroll, previous_entry, .Some(.Folder("alpha")), .Some(.Folder("beta")))
+    assert changed.clear_slot
+    assert changed.entry.x == pointer.x && changed.entry.y == pointer.y
+    assert changed.target is .Some(.Folder(folder)) && folder == "beta"
+    let none = project_folder_hover_update(pointer, scroll, previous_entry, .None, .None)
+    assert !none.clear_slot && none.target.is_none()
+    assert none.entry.x == previous_entry.x && none.entry.y == previous_entry.y
+    let library = project_folder_hover_update(pointer, scroll, previous_entry, .Some(.Library), .Some(.Folder("alpha")))
+    assert library.clear_slot && library.entry.x == pointer.x && library.entry.y == pointer.y
+}
+
+test "ports pure project drop target decision" {
+    let names: std.Map<str, str> = std.Map<str, str>.new()
+    names.insert_str_view("root", "Root")
+    names.insert_str_view("sub", "Sub")
+    names.insert_str_view("leaf", "Leaf")
+    let parents: std.Map<str, str> = std.Map<str, str>.new()
+    parents.insert_str_view("sub", "root")
+    parents.insert_str_view("leaf", "sub")
+    let pointer = ProjectFolderPointProjection { x: 15.0, y: 50.0 }
+    let bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    bounds.insert_str_view("root", ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 20.0, bottom: 60.0 })
+    bounds.insert_str_view("sub", ProjectFolderBoundsProjection { left: 15.0, top: 25.0, right: 25.0, bottom: 60.0 })
+    bounds.insert_str_view("leaf", ProjectFolderBoundsProjection { left: 15.0, top: 25.0, right: 25.0, bottom: 60.0 })
+    let expanded: std.Set<str> = std.Set<str>.new()
+    expanded.insert_str_view("root")
+    expanded.insert_str_view("sub")
+    let area = ProjectFolderBoundsProjection { left: 10.0, top: 30.0, right: 100.0, bottom: 200.0 }
+    let previous_entry = ProjectFolderPointProjection { x: 0.0, y: 0.0 }
+    let outside = ProjectFolderPointProjection { x: 5.0, y: 50.0 }
+    let rejected = project_folder_drop_target_projection(names, parents, expanded, "", outside, bounds, area, 600.0, false, pointer, previous_entry, .Some(.Folder("sub")), .None)
+    assert rejected.is_none()
+    let retained = project_folder_drop_target_projection(names, parents, expanded, "", pointer, bounds, area, 600.0, true, pointer, previous_entry, .Some(.Folder("sub")), .None)
+    assert retained is .Some(.Folder(folder)) && folder == "sub"
+    let selected = project_folder_drop_target_projection(names, parents, expanded, "", pointer, bounds, area, 600.0, false, pointer, previous_entry, .None, .None)
+    assert selected is .Some(.Folder(folder)) && folder == "leaf"
+    let empty_bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    let library = project_folder_drop_target_projection(names, parents, expanded, "", pointer, empty_bounds, area, 600.0, false, pointer, previous_entry, .None, .None)
+    assert library is .Some(.Library)
+}
+
+test "ports pure project drop preview selection" {
+    let landing = project_drop_preview_projection("landed", true, "sections")
+    let landed = project_folder_drop_preview_projection(true, landing, false, false, false, "id", .None, .Library)
+    assert landed is .Some(preview) && preview.id == "landed" && preview.target.folder is .Some(folder) && folder == "sections"
+    assert project_folder_drop_preview_projection(false, landing, false, true, true, "id", .None, .Library).is_none()
+    assert project_folder_drop_preview_projection(false, landing, true, false, true, "id", .None, .Library).is_none()
+    assert project_folder_drop_preview_projection(false, landing, true, true, false, "id", .None, .Library).is_none()
+    let library = project_folder_drop_preview_projection(false, landing, true, true, true, "id", .Some("alpha"), .Library)
+    assert library is .Some(preview) && preview.id == "id" && preview.target.folder.is_none()
+    assert project_folder_drop_preview_projection(false, landing, true, true, true, "id", .None, .Library).is_none()
+    let folder = project_folder_drop_preview_projection(false, landing, true, true, true, "id", .Some("alpha"), .Folder("beta"))
+    assert folder is .Some(preview) && preview.id == "id" && preview.target.folder is .Some(target) && target == "beta"
+    assert project_folder_drop_preview_projection(false, landing, true, true, true, "id", .Some("beta"), .Folder("beta")).is_none()
+    let inserted = project_folder_drop_preview_projection(false, landing, true, true, true, "id", .None, .Folder("beta"))
+    assert inserted is .Some(preview) && preview.id == "id" && preview.target.folder is .Some(target) && target == "beta"
+}
+
+test "ports pure project finish drag decision" {
+    assert project_folder_finish_drag_projection(false, "drag", "drag", true, .Library, .Some("alpha"), true, false).is_none()
+    assert project_folder_finish_drag_projection(true, "drag", "other", true, .Library, .Some("alpha"), true, false).is_none()
+    assert project_folder_finish_drag_projection(true, "drag", "drag", false, .Library, .Some("alpha"), true, false).is_none()
+    assert project_folder_finish_drag_projection(true, "drag", "drag", true, .Library, .None, true, false).is_none()
+    let library = project_folder_finish_drag_projection(true, "drag", "drag", true, .Library, .Some("alpha"), true, false)
+    assert library is .Some(current) && current.folder.is_none() && current.create_landing
+    let failed_move = project_folder_finish_drag_projection(true, "drag", "drag", true, .Library, .Some("alpha"), false, false)
+    assert failed_move is .Some(current) && current.folder.is_none() && !current.create_landing
+    let reduced = project_folder_finish_drag_projection(true, "drag", "drag", true, .Library, .Some("alpha"), true, true)
+    assert reduced is .Some(current) && current.folder.is_none() && !current.create_landing
+    let folder = project_folder_finish_drag_projection(true, "drag", "drag", true, .Folder("beta"), .Some("alpha"), true, false)
+    assert folder is .Some(current) && current.folder is .Some(target) && target == "beta" && current.create_landing
+    let unchanged = project_folder_finish_drag_projection(true, "drag", "drag", true, .Folder("beta"), .Some("beta"), true, false)
+    assert unchanged is .Some(current) && current.folder is .Some(target) && target == "beta" && !current.create_landing
+}
+
+test "ports pure project scope row decisions" {
+    let library_preview = project_drop_preview_projection("project", false, "")
+    let folder_preview = project_drop_preview_projection("project", true, "beta")
+    let other_preview = project_drop_preview_projection("other", true, "beta")
+    let root: Option<str> = .None
+    let alpha: Option<str> = .Some("alpha")
+    let beta: Option<str> = .Some("beta")
+    let alpha_member: Option<str> = .Some("alpha")
+    let beta_member: Option<str> = .Some("beta")
+    let library_row = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(library_preview.clone()), "project", root, .None, false, false, 0.0, 0.0)
+    assert library_row.kind is .DropSlot && library_row.reveal == 0.0
+    let wrong_library = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(library_preview.clone()), "project", alpha, alpha_member, false, false, 0.0, 0.0)
+    assert wrong_library.kind is .Hidden
+    let folder_row = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(folder_preview.clone()), "project", beta, beta_member, false, true, 0.0, 0.192)
+    assert folder_row.kind is .DropSlot && project_folder_test_close(folder_row.reveal, 0.5)
+    let wrong_folder = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(folder_preview.clone()), "project", alpha, alpha_member, false, false, 0.0, 0.0)
+    assert wrong_folder.kind is .Hidden
+    let ordinary = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(other_preview.clone()), "project", alpha, alpha_member, false, false, 0.0, 0.0)
+    assert ordinary.kind is .ProjectRow
+    let searching_root = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(other_preview.clone()), "project", root, alpha_member, true, false, 0.0, 0.0)
+    assert searching_root.kind is .ProjectRow
+    let searching_folder = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(other_preview.clone()), "project", alpha, alpha_member, true, false, 0.0, 0.0)
+    assert searching_folder.kind is .Hidden
+    let hidden = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(other_preview.clone()), "project", beta, alpha_member, false, false, 0.0, 0.0)
+    assert hidden.kind is .Hidden
+    let no_preview = project_folder_scope_row_projection(.None, "project", root, .None, false, false, 0.0, 0.0)
+    assert no_preview.kind is .ProjectRow
+}
+
+test "ports pure project folder drop decision" {
+    let searching = project_folder_drop_decision_projection(true, true, .Some("beta"), .Some("alpha"))
+    assert !searching.root_drop && searching.nesting_target.is_none()
+    let root_drop = project_folder_drop_decision_projection(false, true, .Some("beta"), .Some("alpha"))
+    assert root_drop.root_drop && root_drop.nesting_target.is_none()
+    let nested = project_folder_drop_decision_projection(false, false, .Some("beta"), .None)
+    assert !nested.root_drop && nested.nesting_target is .Some(target) && target == "beta"
+    let same_parent = project_folder_drop_decision_projection(false, false, .Some("beta"), .Some("beta"))
+    assert !same_parent.root_drop && same_parent.nesting_target.is_none()
+    let different_parent = project_folder_drop_decision_projection(false, false, .Some("beta"), .Some("alpha"))
+    assert !different_parent.root_drop && different_parent.nesting_target is .Some(target) && target == "beta"
+    let missing = project_folder_drop_decision_projection(false, false, .None, .None)
+    assert !missing.root_drop && missing.nesting_target.is_none()
+}
+
+test "ports pure project folder drag state" {
+    let missing_lift = project_folder_drag_state_projection(false, true, false, false, .None, .None, .None, .None, 50.0, 10.0, 5.0)
+    assert missing_lift.is_none()
+    let inactive = project_folder_drag_state_projection(true, false, false, false, .None, .None, .None, .None, 50.0, 10.0, 5.0)
+    assert inactive.is_none()
+    let root = project_folder_drag_state_projection(true, true, false, true, .Some("beta"), .None, .Some("gap"), .Some("land"), 50.0, 10.0, 5.0)
+    assert root is .Some(state) && state.root_drop && state.nesting_target.is_none() && state.reorder_target.is_none() && state.lift_top == 40.0 && state.scroll_y == 5.0
+    let nested = project_folder_drag_state_projection(true, true, false, false, .Some("beta"), .None, .Some("gap"), .Some("land"), 50.0, 10.0, 5.0)
+    assert nested is .Some(state) && !state.root_drop && state.nesting_target is .Some(target) && target == "beta" && state.reorder_target is .Some(reorder) && reorder == "gap" && state.lift_top == 40.0
+    let same_parent = project_folder_drag_state_projection(true, true, false, false, .Some("beta"), .Some("beta"), .Some("gap"), .Some("land"), 50.0, 10.0, 5.0)
+    assert same_parent is .Some(state) && !state.root_drop && state.nesting_target.is_none() && state.reorder_target is .Some(reorder) && reorder == "land"
+    let searching = project_folder_drag_state_projection(true, true, true, true, .Some("beta"), .None, .Some("gap"), .Some("land"), 50.0, 10.0, 5.0)
+    assert searching is .Some(state) && !state.root_drop && state.nesting_target.is_none() && state.reorder_target is .Some(reorder) && reorder == "land"
+}
+
+test "ports pure project folder preview selection and slide creation gate" {
+    let expanded: std.Set<str> = std.Set<str>.new()
+    expanded.insert_str_view("beta")
+    let selected = project_folder_preview_folder_projection(.Some(.Folder("alpha")), expanded)
+    assert selected is .Some(folder) && folder == "alpha"
+    assert project_folder_preview_folder_projection(.Some(.Folder("beta")), expanded).is_none()
+    assert project_folder_preview_folder_projection(.Some(.Library), expanded).is_none()
+    assert project_folder_preview_folder_projection(.None, expanded).is_none()
+    assert project_folder_slide_create_gate_projection(.Some("alpha"), "", false, true, false, false)
+    assert project_folder_slide_create_gate_projection(.Some("alpha"), "", false, true, true, false)
+    assert !project_folder_slide_create_gate_projection(.Some("alpha"), "", false, true, true, true)
+    assert !project_folder_slide_create_gate_projection(.Some("alpha"), "search", false, true, false, false)
+    assert !project_folder_slide_create_gate_projection(.Some("alpha"), "", true, true, false, false)
+    assert !project_folder_slide_create_gate_projection(.Some("alpha"), "", false, false, false, false)
+    assert !project_folder_slide_create_gate_projection(.None, "", false, true, false, false)
+}
+
+test "ports pure project folder level visible filtering" {
+    let folders: Vec<ProjectFolderOrderedRow> = [
+        ProjectFolderOrderedRow { id: "root", name: "Root" },
+        ProjectFolderOrderedRow { id: "child", name: "Child" },
+        ProjectFolderOrderedRow { id: "other", name: "Other" },
+    ]
+    let parents: std.Map<str, str> = std.Map<str, str>.new()
+    parents.insert_str_view("child", "root")
+    parents.insert_str_view("other", "root")
+    let nested = project_folder_level_visible_projection(folders, parents, "", .Some("root"), false, "root")
+    assert nested.len() == 2 && nested[0].id == "child" && nested[1].id == "other"
+    let root_slot = project_folder_level_visible_projection(folders, parents, "", .Some("root"), true, "root")
+    assert root_slot.len() == 3 && root_slot[0].id == "root" && root_slot[1].id == "child" && root_slot[2].id == "other"
+    let searching = project_folder_level_visible_projection(folders, parents, "chi", .None, false, "root")
+    assert searching.len() == 1 && searching[0].id == "child"
+    let missing = project_folder_level_visible_projection(folders, parents, "missing", .None, false, "root")
+    assert missing.len() == 0
+    let root = project_folder_level_visible_projection(folders, parents, "", .None, false, "root")
+    assert root.len() == 1 && root[0].id == "root"
+}
+
+test "ports pure project folder level reorder gap" {
+    let visible: Vec<ProjectFolderOrderedRow> = [
+        ProjectFolderOrderedRow { id: "a", name: "A" },
+        ProjectFolderOrderedRow { id: "b", name: "B" },
+        ProjectFolderOrderedRow { id: "c", name: "C" },
+    ]
+    let forward = project_folder_level_reorder_projection(visible, "a", .Some("c"), true)
+    assert forward.show_gap && forward.visible.len() == 3 && forward.visible[0].id == "b" && forward.visible[1].id == "c" && forward.visible[2].id == "a"
+    let reverse = project_folder_level_reorder_projection(visible, "c", .Some("a"), true)
+    assert reverse.show_gap && reverse.visible.len() == 3 && reverse.visible[0].id == "c" && reverse.visible[1].id == "a" && reverse.visible[2].id == "b"
+    let missing_source = project_folder_level_reorder_projection(visible, "missing", .Some("c"), true)
+    assert !missing_source.show_gap && missing_source.visible.len() == 3 && missing_source.visible[0].id == "a"
+    let missing_target = project_folder_level_reorder_projection(visible, "a", .Some("missing"), true)
+    assert !missing_target.show_gap && missing_target.visible.len() == 3 && missing_target.visible[0].id == "a"
+    let no_target = project_folder_level_reorder_projection(visible, "a", .None, true)
+    assert !no_target.show_gap && no_target.visible.len() == 3 && no_target.visible[0].id == "a"
+    let inactive = project_folder_level_reorder_projection(visible, "a", .Some("c"), false)
+    assert !inactive.show_gap && inactive.visible.len() == 3 && inactive.visible[0].id == "a"
+}
+
+test "ports pure project folder level animation gate" {
+    assert project_folder_level_animate_projection(true, false, "", .Some("root"), .Some("root"), false)
+    assert !project_folder_level_animate_projection(false, false, "", .Some("root"), .Some("root"), false)
+    assert !project_folder_level_animate_projection(true, true, "", .Some("root"), .Some("root"), false)
+    assert !project_folder_level_animate_projection(true, false, "search", .None, .None, true)
+    assert project_folder_level_animate_projection(true, false, "search", .None, .Some("other"), false)
+    assert project_folder_level_animate_projection(true, false, "", .None, .Some("other"), true)
+    assert !project_folder_level_animate_projection(true, false, "", .None, .Some("other"), false)
+    assert !project_folder_level_animate_projection(true, false, "", .Some("root"), .Some("other"), true)
+    assert !project_folder_level_animate_projection(true, false, "", .None, .None, true)
+}
+
+test "ports pure project folder slide retention and animation sampling" {
+    let active: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 0.0, expanded: true, preview: false, frame_time: 0.0, paused_at: .None,
+    }
+    let preview: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 0.0, expanded: true, preview: true, frame_time: 0.0, paused_at: .None,
+    }
+    let expired: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 0.0, expanded: true, preview: false, frame_time: 0.0, paused_at: .None,
+    }
+    let paused: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 0.0, expanded: true, preview: false, frame_time: 0.0, paused_at: .Some(0.1),
+    }
+    let searching = project_folder_slide_retention_projection("alpha", .None, "search", true, false, true, false, active, 0.1)
+    assert !searching.keep
+    let unknown = project_folder_slide_retention_projection("alpha", .None, "", true, false, true, false, active, 0.1)
+    assert unknown.keep
+    let unknown_folder = project_folder_slide_retention_projection("alpha", .None, "", false, false, true, false, active, 0.1)
+    assert !unknown_folder.keep
+    let reduced = project_folder_slide_retention_projection("alpha", .None, "", true, true, true, false, active, 0.1)
+    assert !reduced.keep
+    let hidden = project_folder_slide_retention_projection("alpha", .None, "", true, false, false, false, active, 0.1)
+    assert !hidden.keep
+    let matching = project_folder_slide_retention_projection("alpha", .Some("alpha"), "", true, false, true, false, preview, 0.1)
+    assert matching.keep && matching.slide.preview && matching.slide.frame_time == 0.1
+    let reversed = project_folder_slide_retention_projection("alpha", .Some("beta"), "", true, false, true, false, preview, 0.1)
+    assert reversed.keep && !reversed.slide.preview && !reversed.slide.expanded && reversed.slide.paused_at.is_none() && reversed.slide.start == 0.1 && reversed.slide.frame_time == 0.1
+    let expired_result = project_folder_slide_retention_projection("alpha", .None, "", true, false, true, false, expired, WORKSPACE_LAYOUT_DURATION)
+    assert !expired_result.keep
+    let focused = project_folder_slide_retention_projection("alpha", .None, "", true, false, true, true, active, 0.1)
+    assert !focused.keep && focused.slide.frame_time == 0.1
+    assert project_folder_slide_animation_request(active, 0.1)
+    assert !project_folder_slide_animation_request(paused, 1.0)
+    assert !project_folder_slide_animation_request(expired, WORKSPACE_LAYOUT_DURATION)
+}
+
+test "ports pure project folder slide creation" {
+    let previous: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 1.0, expanded: false, preview: false, frame_time: 0.0, paused_at: .None,
+    }
+    let expanded: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 0.0, expanded: true, preview: false, frame_time: 0.0, paused_at: .None,
+    }
+    let expired: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 0.0, expanded: false, preview: false, frame_time: 0.0, paused_at: .None,
+    }
+    let created = project_folder_slide_create_projection(.Some("alpha"), "", false, true, .None, 0.1)
+    assert created is .Some(slide) && slide.start == 0.1 && slide.from == 0.0 && slide.expanded && slide.preview && slide.frame_time == 0.1 && slide.paused_at.is_none()
+    let expected = project_folder_slide_state_sample(previous, 0.1)
+    let with_previous = project_folder_slide_create_projection(.Some("alpha"), "", false, true, .Some(previous), 0.1)
+    assert with_previous is .Some(slide) && expected is .Some(value) && slide.from == value && slide.start == 0.1 && slide.expanded && slide.preview
+    assert project_folder_slide_create_projection(.Some("alpha"), "", false, true, .Some(expanded), 0.1).is_none()
+    assert project_folder_slide_create_projection(.Some("alpha"), "search", false, true, .None, 0.1).is_none()
+    assert project_folder_slide_create_projection(.Some("alpha"), "", true, true, .None, 0.1).is_none()
+    assert project_folder_slide_create_projection(.Some("alpha"), "", false, false, .None, 0.1).is_none()
+    assert project_folder_slide_create_projection(.None, "", false, true, .None, 0.1).is_none()
+    let fallback = project_folder_slide_create_projection(.Some("alpha"), "", false, true, .Some(expired), WORKSPACE_LAYOUT_DURATION)
+    assert fallback is .Some(slide) && slide.from == 0.0 && slide.start == WORKSPACE_LAYOUT_DURATION && slide.expanded && slide.preview
+}
+
+test "ports pure project folder finish branch" {
+    assert project_folder_finish_branch_projection(false, "drag", "drag", false, .None, .None) is .Missing
+    assert project_folder_finish_branch_projection(true, "drag", "other", false, .None, .None) is .Missing
+    let root = project_folder_finish_branch_projection(true, "drag", "drag", true, .Some("beta"), .Some("land"))
+    assert root is .Root
+    let nested = project_folder_finish_branch_projection(true, "drag", "drag", false, .Some("beta"), .Some("land"))
+    assert nested is .Nest(target) && target == "beta"
+    let reordered = project_folder_finish_branch_projection(true, "drag", "drag", false, .None, .Some("land"))
+    assert reordered is .Reorder(target) && target == "land"
+    let missing = project_folder_finish_branch_projection(true, "drag", "drag", false, .None, .None)
+    assert missing is .Missing
+}
+
+test "ports pure project folder finish landing" {
+    let root = project_folder_finish_landing_projection(.Root, true, false, false, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert root.create_landing && root.top == 35.0 && project_folder_test_close(root.width_delta, 20.0) && root.from_x == 8.0 && root.from_y == 35.0 && root.landing_start == 1.0
+    let failed = project_folder_finish_landing_projection(.Root, false, false, false, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert !failed.create_landing
+    let nested = project_folder_finish_landing_projection(.Nest("beta"), true, true, false, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert nested.create_landing
+    let no_nest = project_folder_finish_landing_projection(.Nest("beta"), true, false, false, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert !no_nest.create_landing
+    let reordered = project_folder_finish_landing_projection(.Reorder("land"), true, true, false, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert !reordered.create_landing
+    let missing = project_folder_finish_landing_projection(.Missing, true, true, false, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert !missing.create_landing
+    let reduced = project_folder_finish_landing_projection(.Root, true, false, true, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert !reduced.create_landing
+    let no_width = project_folder_finish_landing_projection(.Root, true, false, false, .None, .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert !no_width.create_landing
+}
+
+test "ports pure project folder landing render data" {
+    let expected = workspace_layout_progress(0.0, 0.1)
+    let landed = project_folder_landing_render_projection("alpha", "alpha", false, false, 0.0, 0.1, 20.0, true)
+    assert landed.active && expected is .Some(progress) && project_folder_test_close(landed.progress, progress) && project_folder_test_close(landed.width_delta, 20.0 * (1.0 - progress)) && landed.request_animation && landed.landing_position && landed.folder_motion && !landed.fallback_motion
+    let wrong_id = project_folder_landing_render_projection("alpha", "beta", false, false, 0.0, 0.1, 20.0, true)
+    assert !wrong_id.active && wrong_id.width_delta == 0.0 && !wrong_id.request_animation && !wrong_id.landing_position && !wrong_id.folder_motion && wrong_id.fallback_motion
+    let reduced = project_folder_landing_render_projection("alpha", "alpha", true, false, 0.0, 0.1, 20.0, true)
+    assert !reduced.active && reduced.fallback_motion
+    let searching = project_folder_landing_render_projection("alpha", "alpha", false, true, 0.0, 0.1, 20.0, false)
+    assert searching.active && searching.width_delta == 0.0 && searching.folder_motion && !searching.fallback_motion
+    let expired = project_folder_landing_render_projection("alpha", "alpha", false, false, 0.0, WORKSPACE_LAYOUT_DURATION, 20.0, true)
+    assert !expired.active && expired.fallback_motion
+    let no_fallback = project_folder_landing_render_projection("alpha", "beta", false, false, 0.0, 0.1, 20.0, false)
+    assert !no_fallback.active && !no_fallback.fallback_motion
+}
+
+test "ports pure project folder body data" {
+    let expanded = project_folder_body_projection(true, .None, false, .None)
+    assert expanded.visible && expanded.openness == 1.0 && expanded.height.is_none()
+    let measured = project_folder_body_projection(false, .Some(0.25), false, .Some(40.0))
+    assert measured.visible && measured.openness == 0.25 && measured.height is .Some(height) && project_folder_test_close(height, 10.0)
+    let expanded_frame = project_folder_body_projection(true, .Some(0.25), false, .None)
+    assert expanded_frame.visible && expanded_frame.height is .Some(height) && height == 0.0
+    let hovered_frame = project_folder_body_projection(false, .Some(0.25), true, .None)
+    assert hovered_frame.visible && hovered_frame.height is .Some(height) && height == 0.0
+    let no_extent = project_folder_body_projection(false, .Some(0.25), false, .None)
+    assert no_extent.visible && no_extent.openness == 0.25 && no_extent.height.is_none()
+    let hovered = project_folder_body_projection(false, .None, true, .Some(40.0))
+    assert hovered.visible && hovered.openness == 1.0 && hovered.height.is_none()
+    let hidden = project_folder_body_projection(false, .None, false, .None)
+    assert !hidden.visible && hidden.openness == 0.0 && hidden.height.is_none()
+}
+
+test "ports pure project folder toggle decisions" {
+    let inactive = project_folder_toggle_projection(false, false, false)
+    assert !inactive.handled && !inactive.clear_search && !inactive.reveal && !inactive.toggle_expanded && !inactive.opening
+    let searching = project_folder_toggle_projection(true, true, false)
+    assert searching.handled && searching.clear_search && searching.reveal && !searching.toggle_expanded && !searching.opening
+    let opening = project_folder_toggle_projection(true, false, false)
+    assert opening.handled && !opening.clear_search && !opening.reveal && opening.toggle_expanded && opening.opening
+    let closing = project_folder_toggle_projection(true, false, true)
+    assert closing.handled && !closing.clear_search && !closing.reveal && closing.toggle_expanded && !closing.opening
+}
+
+test "ports pure project folder row live decisions" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("research", "Research")
+    names.insert_str_view("drafts", "Drafts")
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("drafts", "research")
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("research")
+    assert project_folder_row_live_projection(true, "drafts", names, parents, expanded)
+    assert project_folder_row_live_projection(false, "drafts", names, parents, expanded)
+    let collapsed = std.Set<str>.new()
+    assert !project_folder_row_live_projection(false, "drafts", names, parents, collapsed)
+    assert project_folder_row_live_projection(true, "drafts", names, parents, collapsed)
+    parents.insert_str_view("drafts", "drafts")
+    assert project_folder_row_live_projection(false, "drafts", names, parents, collapsed)
+}
+
+test "ports pure project folder row state" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("alpha", "Alpha")
+    names.insert_str_view("beta", "Beta")
+    let parents = std.Map<str, str>.new()
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("beta")
+    let expanded_state = project_folder_row_state_projection("beta", true, expanded, .None, false, "alpha", names, parents, false, .None)
+    assert expanded_state.expanded && !expanded_state.highlighted && expanded_state.root_lift_width.is_none()
+    let searching_state = project_folder_row_state_projection("beta", false, expanded, .None, false, "alpha", names, parents, false, .None)
+    assert !searching_state.expanded
+    let highlighted = project_folder_row_state_projection("beta", true, expanded, .Some("beta"), true, "alpha", names, parents, false, .None)
+    assert highlighted.highlighted
+    let no_lift = project_folder_row_state_projection("beta", true, expanded, .Some("beta"), false, "alpha", names, parents, false, .None)
+    assert !no_lift.highlighted
+    let wrong_target = project_folder_row_state_projection("beta", true, expanded, .Some("alpha"), true, "alpha", names, parents, false, .None)
+    assert !wrong_target.highlighted
+    let unknown_lift = project_folder_row_state_projection("beta", true, expanded, .Some("beta"), true, "missing", names, parents, false, .None)
+    assert !unknown_lift.highlighted
+    let root_width = project_folder_row_state_projection("beta", true, expanded, .None, true, "beta", names, parents, true, .Some(80.0))
+    assert root_width.root_lift_width is .Some(width) && width == 80.0
+    let no_root = project_folder_row_state_projection("beta", true, expanded, .None, true, "beta", names, parents, false, .Some(80.0))
+    assert no_root.root_lift_width.is_none()
+    let wrong_lift = project_folder_row_state_projection("beta", true, expanded, .None, true, "alpha", names, parents, true, .Some(80.0))
+    assert wrong_lift.root_lift_width.is_none()
+}
+
+test "ports pure project folder root slot selection" {
+    let selected = project_folder_root_slot_projection(true, true, true, "alpha", "alpha", true, 48.0)
+    assert selected.selected && selected.height == 48.0
+    assert !project_folder_root_slot_projection(false, true, true, "alpha", "alpha", true, 48.0).selected
+    assert !project_folder_root_slot_projection(true, false, true, "alpha", "alpha", true, 48.0).selected
+    assert !project_folder_root_slot_projection(true, true, false, "alpha", "alpha", true, 48.0).selected
+    assert !project_folder_root_slot_projection(true, true, true, "beta", "alpha", true, 48.0).selected
+    let no_bounds = project_folder_root_slot_projection(true, true, true, "alpha", "alpha", false, 48.0)
+    assert !no_bounds.selected && no_bounds.height == 0.0
+}
+
+test "ports pure project folder held card data" {
+    let held = project_folder_held_card_projection(true, "alpha", "alpha", 50.0, 10.0, 5.0, false, true)
+    assert held.held && held.top == 35.0 && held.position_present && held.gap_visible && held.gap_opacity == 1.0
+    let nested = project_folder_held_card_projection(true, "alpha", "alpha", 50.0, 10.0, 5.0, true, true)
+    assert nested.gap_opacity == 0.0
+    let no_gap = project_folder_held_card_projection(true, "alpha", "alpha", 50.0, 10.0, 5.0, false, false)
+    assert !no_gap.gap_visible
+    let no_lift = project_folder_held_card_projection(false, "alpha", "alpha", 50.0, 10.0, 5.0, false, true)
+    assert !no_lift.held && no_lift.top == 0.0 && !no_lift.position_present && !no_lift.gap_visible && no_lift.gap_opacity == 0.0
+    let wrong_lift = project_folder_held_card_projection(true, "beta", "alpha", 50.0, 10.0, 5.0, false, true)
+    assert !wrong_lift.held && !wrong_lift.position_present && !wrong_lift.gap_visible
+}
+
+test "ports pure project folder remove gate" {
+    let active = project_folder_remove_gate_projection(true, false)
+    assert !active.open_dialog && !active.confirm_remove && !active.conflict_toast
+    let active_conflict = project_folder_remove_gate_projection(true, true)
+    assert !active_conflict.open_dialog && !active_conflict.confirm_remove && !active_conflict.conflict_toast
+    let confirmed = project_folder_remove_gate_projection(false, false)
+    assert confirmed.open_dialog && confirmed.confirm_remove && !confirmed.conflict_toast
+    let conflict = project_folder_remove_gate_projection(false, true)
+    assert conflict.open_dialog && !conflict.confirm_remove && conflict.conflict_toast
+}
+
+test "ports pure project folder promotion conflict" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("alpha", "Alpha")
+    names.insert_str_view("beta", "Beta")
+    names.insert_str_view("gamma", "Beta")
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("beta", "alpha")
+    assert project_folder_promotion_conflict_projection(names, parents, "alpha")
+    let no_conflict_names = std.Map<str, str>.new()
+    no_conflict_names.insert_str_view("alpha", "Alpha")
+    no_conflict_names.insert_str_view("beta", "Beta")
+    no_conflict_names.insert_str_view("gamma", "Gamma")
+    let no_conflict_parents = std.Map<str, str>.new()
+    no_conflict_parents.insert_str_view("beta", "alpha")
+    assert !project_folder_promotion_conflict_projection(no_conflict_names, no_conflict_parents, "alpha")
+    let rooted_names = std.Map<str, str>.new()
+    rooted_names.insert_str_view("root", "Root")
+    rooted_names.insert_str_view("child", "Child")
+    rooted_names.insert_str_view("sibling", "Child")
+    let rooted_parents = std.Map<str, str>.new()
+    rooted_parents.insert_str_view("child", "root")
+    rooted_parents.insert_str_view("root", "parent")
+    rooted_parents.insert_str_view("sibling", "parent")
+    assert project_folder_promotion_conflict_projection(rooted_names, rooted_parents, "root")
+    let excluded_names = std.Map<str, str>.new()
+    excluded_names.insert_str_view("root", "Root")
+    excluded_names.insert_str_view("child", "Child")
+    let excluded_parents = std.Map<str, str>.new()
+    excluded_parents.insert_str_view("child", "root")
+    excluded_parents.insert_str_view("root", "parent")
+    assert !project_folder_promotion_conflict_projection(excluded_names, excluded_parents, "root")
+    let missing_names = std.Map<str, str>.new()
+    missing_names.insert_str_view("root", "Root")
+    let missing_parents = std.Map<str, str>.new()
+    missing_parents.insert_str_view("child", "root")
+    missing_parents.insert_str_view("root", "parent")
+    assert !project_folder_promotion_conflict_projection(missing_names, missing_parents, "root")
+}
+
+test "ports pure project folder action selection" {
+    let renamed = project_folder_action_projection("rename", "alpha", "root")
+    assert renamed is .Some(action) && action is .Rename(id) && id == "alpha"
+    let deleted = project_folder_action_projection("delete", "alpha", "root")
+    assert deleted is .Some(action) && action is .Delete(id) && id == "alpha"
+    let nested = project_folder_action_projection("new-subfolder", "alpha", "root")
+    assert nested is .Some(action) && action is .NewSubfolder(parent) && parent == "root"
+    assert project_folder_action_projection("missing", "alpha", "root").is_none()
+}
+
+test "ports pure project folder move decisions" {
+    let missing = project_folder_move_projection(true, false, false, true)
+    assert missing.destination_missing && !missing.reveal && !missing.notify && !missing.update_membership && !missing.saved
+    let same = project_folder_move_projection(true, true, true, false)
+    assert !same.destination_missing && same.reveal && same.notify && !same.update_membership && same.saved
+    let same_root = project_folder_move_projection(false, true, true, false)
+    assert !same_root.reveal && !same_root.notify && !same_root.update_membership && same_root.saved
+    let changed = project_folder_move_projection(true, true, false, true)
+    assert !changed.destination_missing && changed.reveal && !changed.notify && changed.update_membership && changed.saved
+    let unsaved = project_folder_move_projection(true, true, false, false)
+    assert !unsaved.reveal && unsaved.update_membership && !unsaved.saved
+    let changed_root = project_folder_move_projection(false, true, false, true)
+    assert !changed_root.reveal && changed_root.update_membership && changed_root.saved
+}
+
+test "ports pure project folder edit decisions" {
+    let active = project_folder_edit_projection(true, false, false, true, "Alpha", true, false, true)
+    assert !active.open_dialog && !active.confirm && !active.saved && !active.reveal_parent
+    let missing = project_folder_edit_projection(false, true, true, false, "Alpha", true, false, true)
+    assert missing.open_dialog && missing.message is .ParentMissing && !missing.confirm && !missing.saved && !missing.reveal_parent
+    let empty = project_folder_edit_projection(false, false, false, true, "", true, false, true)
+    assert empty.message is .EmptyName && !empty.confirm
+    let invalid = project_folder_edit_projection(false, false, false, true, "bad", false, false, true)
+    assert invalid.message is .InvalidName && !invalid.confirm
+    let duplicate = project_folder_edit_projection(false, true, true, true, "Alpha", true, true, true)
+    assert duplicate.message is .DuplicateName && !duplicate.confirm
+    let renamed = project_folder_edit_projection(false, true, true, true, "Alpha", true, false, true)
+    assert renamed.message is .Valid && renamed.confirm && renamed.saved && !renamed.reveal_parent
+    let created = project_folder_edit_projection(false, false, true, true, "Beta", true, false, true)
+    assert created.message is .Valid && created.confirm && created.saved && created.reveal_parent
+    let unsaved = project_folder_edit_projection(false, false, true, true, "Beta", true, false, false)
+    assert unsaved.confirm && !unsaved.saved && !unsaved.reveal_parent
+}
+
+test "ports pure project folder choose decisions" {
+    let choices: Vec<ProjectFolderChoiceProjection> = [
+        ProjectFolderChoiceProjection { label: "zebra", folder: .Some("z") },
+        ProjectFolderChoiceProjection { label: "apple", folder: .Some("a") },
+    ]
+    let chosen = project_folder_choose_projection(false, choices, .Some("a"), .Some("a"))
+    assert chosen.open_dialog && chosen.choices.len() == 3 && chosen.choices[0].label == "Your projects" && chosen.choices[0].folder.is_none() && chosen.choices[1].label == "apple" && chosen.choices[2].label == "zebra" && chosen.current is .Some(id) && id == "a" && chosen.selected_present && chosen.selected_folder is .Some(selected) && selected == "a"
+    let active = project_folder_choose_projection(true, choices, .None, .None)
+    assert !active.open_dialog && active.choices.len() == 0 && active.current.is_none() && !active.selected_present && active.selected_folder.is_none()
+    let no_selection = project_folder_choose_projection(false, choices, .None, .None)
+    assert no_selection.open_dialog && !no_selection.selected_present && no_selection.selected_folder.is_none() && no_selection.choices.len() == 3
+}
+
+test "ports pure project folder menu visibility" {
+    let empty = project_folder_menu_visibility_projection(0, false)
+    assert !empty.move_to_folder && !empty.move_out_of_folder
+    let populated = project_folder_menu_visibility_projection(2, true)
+    assert populated.move_to_folder && populated.move_out_of_folder
+    let no_member = project_folder_menu_visibility_projection(1, false)
+    assert no_member.move_to_folder && !no_member.move_out_of_folder
+    let only_member = project_folder_menu_visibility_projection(0, true)
+    assert !only_member.move_to_folder && only_member.move_out_of_folder
+}
+
+test "ports pure project folder action menu data" {
+    let menu = project_folder_action_menu_projection("alpha", true)
+    assert menu.enabled && menu.dismiss_on_open && menu.actions.len() == 3
+    assert menu.actions[0] is .Rename(id) && id == "alpha"
+    assert menu.actions[1] is .Delete(id) && id == "alpha"
+    assert menu.actions[2] is .NewSubfolder(parent) && parent == "alpha"
+    let disabled = project_folder_action_menu_projection("beta", false)
+    assert !disabled.enabled && disabled.dismiss_on_open && disabled.actions.len() == 3
+}
+
+test "ports pure project folder remove update plans" {
+    let nested = project_folder_remove_update_projection(true)
+    assert nested.remove_name && nested.remove_order && nested.retarget_members && nested.retarget_parents && !nested.remove_members && !nested.remove_parents
+    let rooted = project_folder_remove_update_projection(false)
+    assert rooted.remove_name && rooted.remove_order && !rooted.retarget_members && !rooted.retarget_parents && rooted.remove_members && rooted.remove_parents
+}
+
+test "ports pure project folder reveal decisions" {
+    let path: Vec<str> = ["root", "child"]
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("root")
+    let revealed = project_folder_reveal_projection(path, expanded, true)
+    assert revealed.opened.len() == 1 && revealed.opened[0] == "child" && revealed.first_opened is .Some(folder) && folder == "child" && revealed.start_slide is .Some(slide) && slide == "child"
+    let all_expanded = std.Set<str>.new()
+    all_expanded.insert_str_view("root")
+    all_expanded.insert_str_view("child")
+    let none = project_folder_reveal_projection(path, all_expanded, true)
+    assert none.opened.len() == 0 && none.first_opened.is_none() && none.start_slide.is_none()
+    let searching = project_folder_reveal_projection(path, expanded, false)
+    assert searching.opened.len() == 1 && searching.first_opened is .Some(folder) && folder == "child" && searching.start_slide.is_none()
+}
+
+test "ports pure project folder start slide branches" {
+    let clear = project_folder_start_slide_projection(true, true, true, false, false, .None, .None)
+    assert clear is .Clear
+    let hidden = project_folder_start_slide_projection(false, false, true, false, false, .None, .None)
+    assert hidden is .Clear
+    let preview = project_folder_start_slide_projection(false, true, true, true, true, .None, .None)
+    assert preview is .PreviewOff
+    let zero: f32 = 0.0
+    let expanded_new = project_folder_start_slide_projection(false, true, true, false, false, .None, .None)
+    assert expanded_new is .Create { from, extent } && from == zero && extent.is_none()
+    let quarter: f32 = 0.25
+    let twelve: f32 = 12.0
+    let collapsed_previous = project_folder_start_slide_projection(false, true, false, true, false, .Some(quarter), .Some(twelve))
+    assert collapsed_previous is .Create { from, extent } && from == quarter && extent is .Some(value) && value == twelve
+    let three_quarters: f32 = 0.75
+    let expanded_previous = project_folder_start_slide_projection(false, true, true, true, false, .Some(three_quarters), .None)
+    assert expanded_previous is .Create { from, extent } && from == three_quarters && extent.is_none()
+}
+
+test "ports pure project folder over library gate" {
+    let scroll = ProjectFolderBoundsProjection { left: 0.0, top: 0.0, right: 100.0, bottom: 100.0 }
+    let pointer = ProjectFolderPointProjection { x: 50.0, y: 50.0 }
+    let original = ProjectFolderPointProjection { x: 50.0, y: 50.0 }
+    let empty_bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    assert project_folder_over_library_projection(scroll, pointer, original, empty_bounds)
+    let hit_bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    hit_bounds.insert_str_view("folder", scroll)
+    assert !project_folder_over_library_projection(scroll, pointer, original, hit_bounds)
+    assert !project_folder_over_library_projection(scroll, ProjectFolderPointProjection { x: 150.0, y: 50.0 }, original, empty_bounds)
+}
+
+test "ports pure project folder root landing gate" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("root", "Root")
+    names.insert_str_view("child", "Child")
+    names.insert_str_view("sibling", "Sibling")
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("root", "parent")
+    parents.insert_str_view("child", "root")
+    assert project_folder_can_land_at_root_projection(names, parents, "root", true, false, false)
+    assert project_folder_can_land_at_root_projection(names, parents, "root", false, true, true)
+    assert !project_folder_can_land_at_root_projection(names, parents, "root", false, true, false)
+    let conflict_names = std.Map<str, str>.new()
+    conflict_names.insert_str_view("root", "Root")
+    conflict_names.insert_str_view("sibling", "root")
+    let conflict_parents = std.Map<str, str>.new()
+    conflict_parents.insert_str_view("root", "parent")
+    assert !project_folder_can_land_at_root_projection(conflict_names, conflict_parents, "root", true, false, false)
+    let no_parents = std.Map<str, str>.new()
+    assert !project_folder_can_land_at_root_projection(names, no_parents, "root", true, false, false)
+    let missing_names = std.Map<str, str>.new()
+    assert !project_folder_can_land_at_root_projection(missing_names, parents, "root", true, false, false)
+}
+
+test "ports pure project folder nesting target selection" {
+    let candidates: Vec<ProjectFolderNestingCandidateProjection> = [
+        ProjectFolderNestingCandidateProjection { id: "root", depth: 1, hit_header: true, hit_body: false, path_visible: true, expanded: true },
+        ProjectFolderNestingCandidateProjection { id: "child", depth: 2, hit_header: false, hit_body: true, path_visible: true, expanded: true },
+    ]
+    let selected = project_folder_nesting_target_projection(true, candidates)
+    assert selected is .Some(id) && id == "child"
+    assert project_folder_nesting_target_projection(false, candidates).is_none()
+    let hidden_candidates: Vec<ProjectFolderNestingCandidateProjection> = [
+        ProjectFolderNestingCandidateProjection { id: "root", depth: 1, hit_header: true, hit_body: false, path_visible: true, expanded: true },
+        ProjectFolderNestingCandidateProjection { id: "child", depth: 2, hit_header: false, hit_body: true, path_visible: true, expanded: false },
+    ]
+    assert project_folder_nesting_target_projection(true, hidden_candidates).is_none()
+    let invisible_candidates: Vec<ProjectFolderNestingCandidateProjection> = [
+        ProjectFolderNestingCandidateProjection { id: "root", depth: 1, hit_header: true, hit_body: false, path_visible: true, expanded: true },
+        ProjectFolderNestingCandidateProjection { id: "child", depth: 2, hit_header: true, hit_body: false, path_visible: false, expanded: true },
+    ]
+    let visible = project_folder_nesting_target_projection(true, invisible_candidates)
+    assert visible is .Some(id) && id == "root"
+}

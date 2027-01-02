@@ -1,0 +1,24 @@
+namespace refract
+
+priv fn settings_effort_advertised(efforts: Vec<str>, name: str) -> Option<str> {
+    for effort in efforts {
+        if effort == name { return .Some(effort.clone()) }
+    }
+    .None
+}
+
+priv fn settings_preferred_effort(efforts: Vec<str>, default: Option<str>) -> Option<str> {
+    let low = settings_effort_advertised(efforts, "low")
+    if low is .Some(low) { return .Some(low) }
+    if default is .Some(name) {
+        let advertised = settings_effort_advertised(efforts, name)
+        if advertised is .Some(advertised) { return .Some(advertised) }
+    }
+    let reference: Vec<str> = ["none", "minimal", "medium", "high", "xhigh", "max", "ultra"]
+    for name in reference {
+        let advertised = settings_effort_advertised(efforts, name)
+        if advertised is .Some(advertised) { return .Some(advertised) }
+    }
+    if efforts.len() > 0 { return .Some(efforts[0].clone()) }
+    .None
+}

@@ -1,0 +1,88 @@
+namespace refract
+
+@derive(std.Json, std.Eq)
+priv struct TitleSettings {
+    provider: str,
+    model: str,
+    effort: Option<str> = .None,
+}
+
+@derive(Copy, std.Eq)
+priv enum TitleProvider {
+    Codex,
+    OpenCode,
+    Antigravity,
+}
+
+@derive(std.Eq)
+priv struct TitleModelSelection {
+    model: str,
+    effort: Option<str>,
+    fast_mode: Option<bool>,
+}
+
+@derive(std.Eq)
+priv struct TitleModel {
+    provider: TitleProvider,
+    selection: TitleModelSelection,
+}
+
+priv fn title_provider_name(provider: TitleProvider) -> str {
+    match provider {
+        .Codex => "codex",
+        .OpenCode => "opencode",
+        .Antigravity => "antigravity",
+    }
+}
+
+priv fn title_provider_parse(value: str) -> Option<TitleProvider> {
+    if value == "codex" { .Some(.Codex) }
+    else if value == "opencode" { .Some(.OpenCode) }
+    else if value == "antigravity" { .Some(.Antigravity) }
+    else { .None }
+}
+
+priv fn title_provider_available(provider: TitleProvider, providers: Vec<TitleProvider>) -> bool {
+    for candidate in providers {
+        if candidate == provider { return true }
+    }
+    false
+}
+
+priv fn title_select(
+    configured: Option<TitleSettings>,
+    fallback: Option<TitleProvider>,
+    providers: Vec<TitleProvider>,
+    chat: Option<TitleModelSelection>,
+    preferences: AssistantPreferences,
+) -> Option<TitleModel> {
+    let provider: Option<TitleProvider> = .None
+    let selection: Option<TitleModelSelection> = .None
+    if configured is .Some(settings) {
+        let parsed = title_provider_parse(settings.provider)
+        if parsed is .Some(parsed) && title_provider_available(parsed, providers) {
+            provider = .Some(parsed)
+            selection = .Some(TitleModelSelection {
+                model: settings.model.clone(),
+                effort: settings.effort.clone(),
+                fast_mode: .None,
+            })
+        }
+    } else if fallback is .Some(fallback_provider) && title_provider_available(fallback_provider, providers) {
+        provider = .Some(fallback_provider)
+        if chat is .Some(chat_selection) {
+            selection = .Some(chat_selection.clone())
+        } else if preferences.model is .Some(model) {
+            selection = .Some(TitleModelSelection {
+                model: model.clone(),
+                effort: preferences.reasoning_effort.clone(),
+                fast_mode: .None,
+            })
+        }
+    }
+    if provider is .Some(provider) && selection is .Some(selection) {
+        .Some(TitleModel { provider: provider, selection: selection })
+    } else {
+        .None
+    }
+}

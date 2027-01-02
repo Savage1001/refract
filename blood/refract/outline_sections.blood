@@ -1,0 +1,292 @@
+namespace refract
+
+@derive(std.Eq)
+priv struct OutlineSection {
+    title: str,
+    offset: u64,
+}
+
+@derive(Copy, std.Eq)
+priv enum OutlineTokenKind {
+    Heading,
+    Verb,
+    BeginVerbatim,
+    Other,
+}
+
+priv struct OutlineToken {
+    kind: OutlineTokenKind,
+    start: u64,
+    end: u64,
+    env: str,
+    delimiter: u32,
+}
+
+@derive(Copy, std.Eq)
+priv struct OutlineOpen {
+    depth: u64,
+    command: u64,
+    title_start: u64,
+}
+
+@derive(Copy, std.Eq)
+priv struct OutlineHeading {
+    command: u64,
+    title_start: u64,
+    close: u64,
+}
+
+priv fn outline_heading_end(source: str, index: u64) -> Option<u64> {
+    let commands: Vec<str> = [
+        r#"\part"#, r#"\chapter"#, r#"\section"#, r#"\subsection"#,
+        r#"\subsubsection"#, r#"\paragraph"#, r#"\subparagraph"#,
+    ]
+    for command in commands {
+        if outline_starts_with_at(source, index, command) {
+            let end = index + command.len()
+            if outline_starts_with_at(source, end, r#"*"#) { return .Some(end + 1) }
+            return .Some(end)
+        }
+    }
+    .None
+}
+
+priv fn outline_verb_end(source: str, index: u64) -> Option<(u64, u32)> {
+    if !outline_starts_with_at(source, index, r#"\verb"#) { return .None }
+    let rest = index + r#"\verb"#.len()
+    if rest >= source.len() { return .None }
+    let c = std.text.scalar_at(source, rest)
+    if c == 42 {
+        let delimiter_at = rest + 1
+        if delimiter_at >= source.len() { return .None }
+        let delimiter = std.text.scalar_at(source, delimiter_at)
+        if delimiter == 10 || delimiter == 13 { return .None }
+        return .Some((delimiter_at + pdf_text_char_bytes(delimiter), delimiter))
+    }
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 42 || c == 10 || c == 13 {
+        return .None
+    }
+    .Some((rest + pdf_text_char_bytes(c), c))
+}
+
+priv fn outline_begin_end(source: str, index: u64) -> Option<(u64, str)> {
+    if !outline_starts_with_at(source, index, r#"\begin"#) { return .None }
+    let cursor = index + r#"\begin"#.len()
+    while cursor < source.len() {
+        let c = std.text.scalar_at(source, cursor)
+        if std.text.is_whitespace(std.text.Char(c)) { cursor += pdf_text_char_bytes(c) } else { break }
+    }
+    if cursor >= source.len() || std.text.byte(source, cursor) != 123 { return .None }
+    let env_start = cursor + 1
+    let environments: Vec<str> = [r#"verbatim"#, r#"lstlisting"#, r#"minted"#, r#"comment"#]
+    for env in environments {
+        if outline_starts_with_at(source, env_start, env) {
+            let end = env_start + env.len()
+            let starred = env == r#"verbatim"# && outline_starts_with_at(source, end, r#"*"#)
+            let env_end = if starred { end + 1 } else { end }
+            if outline_starts_with_at(source, env_end, r#"}"#) {
+                if starred { return .Some((env_end + 1, r#"verbatim*"#)) }
+                return .Some((env_end + 1, env.clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn outline_next_token(source: str, offset: u64) -> Option<OutlineToken> {
+    let index: u64 = offset
+    while index < source.len() {
+        let c = std.text.scalar_at(source, index)
+        if c == 92 {
+            let heading = outline_heading_end(source, index)
+            if heading is .Some(end) {
+                return .Some(OutlineToken { kind: .Heading, start: index, end: end, env: "", delimiter: 0 })
+            }
+            let verb = outline_verb_end(source, index)
+            if verb is .Some(bound) {
+                return .Some(OutlineToken { kind: .Verb, start: index, end: bound.0, env: "", delimiter: bound.1 })
+            }
+            let begin = outline_begin_end(source, index)
+            if begin is .Some(bound) {
+                return .Some(OutlineToken { kind: .BeginVerbatim, start: index, end: bound.0, env: bound.1.clone(), delimiter: 0 })
+            }
+            let next = index + 1
+            if next < source.len() {
+                let escaped = std.text.scalar_at(source, next)
+                return .Some(OutlineToken { kind: .Other, start: index, end: next + pdf_text_char_bytes(escaped), env: "", delimiter: 0 })
+            }
+            return .None
+        } else if c == 37 {
+            let end = index + 1
+            while end < source.len() {
+                let next = std.text.scalar_at(source, end)
+                if next == 10 || next == 13 { break }
+                end += pdf_text_char_bytes(next)
+            }
+            return .Some(OutlineToken { kind: .Other, start: index, end: end, env: "", delimiter: 0 })
+        } else if c == 123 || c == 125 {
+            return .Some(OutlineToken { kind: .Other, start: index, end: index + 1, env: "", delimiter: 0 })
+        }
+        index += pdf_text_char_bytes(c)
+    }
+    .None
+}
+
+priv fn outline_skip_space_and_comments(source: str, index: u64) -> u64 {
+    let cursor: u64 = index
+    while cursor < source.len() {
+        let c = std.text.scalar_at(source, cursor)
+        if std.text.is_whitespace(std.text.Char(c)) {
+            cursor += pdf_text_char_bytes(c)
+        } else if c == 37 {
+            while cursor < source.len() {
+                let next = std.text.scalar_at(source, cursor)
+                if next == 10 || next == 13 { break }
+                cursor += pdf_text_char_bytes(next)
+            }
+        } else {
+            break
+        }
+    }
+    cursor
+}
+
+priv fn outline_skip_bracketed(source: str, index: u64) -> Option<u64> {
+    let cursor: u64 = index
+    let depth: u64 = 0
+    let brace_depth: u64 = 0
+    while cursor < source.len() {
+        let c = std.text.scalar_at(source, cursor)
+        if c == 92 {
+            cursor += 1
+            if cursor < source.len() {
+                let escaped = std.text.scalar_at(source, cursor)
+                cursor += pdf_text_char_bytes(escaped)
+            }
+        } else if c == 37 {
+            while cursor < source.len() {
+                let next = std.text.scalar_at(source, cursor)
+                if next == 10 || next == 13 { break }
+                cursor += pdf_text_char_bytes(next)
+            }
+        } else if c == 123 {
+            brace_depth += 1
+            cursor += 1
+        } else if c == 125 {
+            if brace_depth > 0 { brace_depth -= 1 }
+            cursor += 1
+        } else if c == 91 && brace_depth == 0 {
+            depth += 1
+            cursor += 1
+        } else if c == 93 && brace_depth == 0 {
+            if depth == 0 { return .None }
+            depth -= 1
+            cursor += 1
+            if depth == 0 { return .Some(cursor) }
+        } else {
+            cursor += pdf_text_char_bytes(c)
+        }
+    }
+    .None
+}
+
+priv fn outline_title_open(source: str, index: u64) -> Option<u64> {
+    let after_space = outline_skip_space_and_comments(source, index)
+    if outline_starts_with_at(source, after_space, r#"["#) {
+        let bracketed = outline_skip_bracketed(source, after_space)
+        if bracketed is .Some(end) {
+            let after_bracket = outline_skip_space_and_comments(source, end)
+            if outline_starts_with_at(source, after_bracket, r#"{"#) { return .Some(after_bracket) }
+        }
+        return .None
+    }
+    if outline_starts_with_at(source, after_space, r#"{"#) { return .Some(after_space) }
+    .None
+}
+
+priv fn outline_find_text(source: str, start: u64, needle: str) -> Option<u64> {
+    let index: u64 = start
+    while index < source.len() {
+        if outline_starts_with_at(source, index, needle) { return .Some(index) }
+        let c = std.text.scalar_at(source, index)
+        index += pdf_text_char_bytes(c)
+    }
+    .None
+}
+
+priv fn outline_verb_delimiter_end(source: str, start: u64, delimiter: u32) -> Option<u64> {
+    let index: u64 = start
+    while index < source.len() {
+        let c = std.text.scalar_at(source, index)
+        if c == delimiter || c == 10 || c == 13 { return .Some(index + pdf_text_char_bytes(c)) }
+        index += pdf_text_char_bytes(c)
+    }
+    .None
+}
+
+priv fn outline_compare_headings(left: OutlineHeading, right: OutlineHeading) -> std.Ordering {
+    if left.command < right.command { return .Less }
+    if left.command > right.command { return .Greater }
+    if left.title_start < right.title_start { return .Less }
+    if left.title_start > right.title_start { return .Greater }
+    if left.close < right.close { return .Less }
+    if left.close > right.close { return .Greater }
+    .Equal
+}
+
+priv fn outline_sections(source: str) -> Vec<OutlineSection> {
+    let openings: Vec<OutlineOpen> = []
+    let headings: Vec<OutlineHeading> = []
+    let depth: u64 = 0
+    let offset: u64 = 0
+    while offset < source.len() {
+        let found = outline_next_token(source, offset)
+        if found is .Some(token) {
+            offset = token.end
+            if token.kind is .Heading {
+                let open = outline_title_open(source, token.end)
+                if open is .Some(open) {
+                    depth += 1
+                    openings.push(OutlineOpen { depth: depth, command: token.start, title_start: open + 1 })
+                    offset = open + 1
+                    continue
+                }
+            } else if token.kind is .BeginVerbatim {
+                let closing = std.text.concat(r#"\end{"#, std.text.concat(token.env, r#"}"#))
+                let close = outline_find_text(source, offset, closing)
+                if close is .Some(end) { offset = end + closing.len() } else { offset = source.len() }
+                continue
+            } else if token.kind is .Verb {
+                let delimiter = outline_verb_delimiter_end(source, offset, token.delimiter)
+                if delimiter is .Some(end) { offset = end } else { break }
+                continue
+            }
+            let brace = std.text.byte(source, token.start)
+            if brace == 123 {
+                depth += 1
+            } else if brace == 125 {
+                if openings.len() > 0 && openings[openings.len() - 1].depth == depth {
+                    let open = openings.pop()?? OutlineOpen { depth: 0, command: 0, title_start: 0 }
+                    headings.push(OutlineHeading { command: open.command, title_start: open.title_start, close: token.start })
+                }
+                if depth > 0 { depth -= 1 }
+            }
+        } else {
+            break
+        }
+    }
+    headings.sort_by({ (left: OutlineHeading, right: OutlineHeading) -> std.Ordering => outline_compare_headings(left, right) })
+    let sections: Vec<OutlineSection> = []
+    let previous_end: u64 = 0
+    for heading in headings {
+        if heading.command < previous_end { continue }
+        previous_end = heading.close + 1
+        if heading.title_start < heading.close {
+            let view = std.text.get_view(source, heading.title_start, heading.close)
+            if view is .Some(view) {
+                sections.push(OutlineSection { title: view.to_owned(), offset: heading.command })
+            }
+        }
+    }
+    sections
+}

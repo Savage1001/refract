@@ -1,0 +1,143 @@
+namespace refract
+
+priv fn project_tab_search_test_open() -> Vec<ProjectTabSearchPair> {
+    let pairs: Vec<ProjectTabSearchPair> = []
+    pairs.push(project_tab_search_pair("1", "Alpha"))
+    pairs.push(project_tab_search_pair("2", "Beta"))
+    pairs
+}
+
+priv fn project_tab_search_test_library() -> Vec<ProjectTabSearchPair> {
+    let pairs: Vec<ProjectTabSearchPair> = []
+    pairs.push(project_tab_search_pair("1", "Alpha"))
+    pairs.push(project_tab_search_pair("2", "Beta"))
+    pairs.push(project_tab_search_pair("3", "Gamma"))
+    pairs
+}
+
+test "project tab search empty and whitespace queries list only open tabs" {
+    let rows = project_tab_search_rows("", project_tab_search_test_open(), project_tab_search_test_library())
+    assert rows.len() == 2 && rows[0].id == "1" && rows[0].name == "Alpha" && rows[0].open && rows[1].id == "2" && rows[1].name == "Beta" && rows[1].open
+    let whitespace = project_tab_search_rows("  ", project_tab_search_test_open(), project_tab_search_test_library())
+    assert whitespace.len() == 2
+}
+
+test "project tab search typed query searches open then closed without duplicate ids" {
+    let rows = project_tab_search_rows("A", project_tab_search_test_open(), project_tab_search_test_library())
+    assert rows.len() == 3 && rows[0].id == "1" && rows[0].open && rows[1].id == "2" && rows[1].open && rows[2].id == "3" && rows[2].name == "Gamma" && !rows[2].open
+    let closed = project_tab_search_rows("amm", project_tab_search_test_open(), project_tab_search_test_library())
+    assert closed.len() == 1 && closed[0].id == "3" && closed[0].name == "Gamma" && !closed[0].open
+    assert project_tab_search_rows("zzz", project_tab_search_test_open(), project_tab_search_test_library()).is_empty()
+}
+
+test "project tab search never relists open projects or duplicate ids" {
+    let open: Vec<ProjectTabSearchPair> = [project_tab_search_pair("1", "Alpha")]
+    let library: Vec<ProjectTabSearchPair> = [project_tab_search_pair("1", "Alpine"), project_tab_search_pair("2", "Alpine")]
+    let rows = project_tab_search_rows("Alpine", open, library)
+    assert rows.len() == 1 && rows[0].id == "2" && rows[0].name == "Alpine" && !rows[0].open
+    let duplicate_open: Vec<ProjectTabSearchPair> = [project_tab_search_pair("1", "Alpha"), project_tab_search_pair("1", "Beta")]
+    assert project_tab_search_rows("", duplicate_open, []).len() == 1
+    assert project_tab_search_rows("a", duplicate_open, []).len() == 1
+    let duplicate_library: Vec<ProjectTabSearchPair> = [project_tab_search_pair("3", "Beta"), project_tab_search_pair("3", "Gamma"), project_tab_search_pair("3", "Gamma")]
+    let closed = project_tab_search_rows("amm", [], duplicate_library)
+    assert closed.len() == 1 && closed[0].id == "3" && closed[0].name == "Gamma"
+}
+
+test "project tab search folds Greek sigma per character" {
+    assert project_tab_search_folded_lowercase("ΟΣΑ") == "οσα"
+    assert project_tab_search_folded_lowercase("ΟΔΟΣ") == "οδοσ"
+    let sigma_open: Vec<ProjectTabSearchPair> = [project_tab_search_pair("1", "ΟΣΑ")]
+    assert project_tab_search_rows("ΟΣ", sigma_open, []).len() == 1
+    let sigma_open2: Vec<ProjectTabSearchPair> = [project_tab_search_pair("1", "ΟΣΑ")]
+    assert project_tab_search_rows("οσ", sigma_open2, []).len() == 1
+    let final_sigma_open: Vec<ProjectTabSearchPair> = [project_tab_search_pair("1", "ΟΔΟΣ")]
+    assert project_tab_search_rows("οδος", final_sigma_open, []).len() == 1
+}
+
+test "project tab search match ranges are case-insensitive and trimmed" {
+    assert project_tab_search_match_range("Alpha Paper", "paper") is .Some(range) && range.start == 6 && range.end == 11
+    assert project_tab_search_match_range("Alpha Paper", "ALP") is .Some(range) && range.start == 0 && range.end == 3
+    assert project_tab_search_match_range("Alpha Paper", "  pha  ") is .Some(range) && range.start == 2 && range.end == 5
+    assert project_tab_search_match_range("Alpha Paper", "").is_none()
+    assert project_tab_search_match_range("Alpha Paper", "zzz").is_none()
+}
+
+test "project tab search match ranges map lowercase expansions and sigma variants" {
+    let dotted_i = std.text.concat(std.text.concat("i", std.text.from_scalar(0x0307)), "stanbul")
+    assert project_tab_search_folded_lowercase("İstanbul") == dotted_i
+    assert project_tab_search_match_range("İstanbul", "tan") is .Some(range) && range.start == 3 && range.end == 6
+    assert project_tab_search_match_range("ΟΔΟΣ", "οδος") is .Some(range) && range.start == 0 && range.end == 8
+    assert project_tab_search_match_range("ΟΣΑ", "ΟΣ") is .Some(range) && range.start == 0 && range.end == 4
+    assert project_tab_search_match_range("ΟΔΟΣΑ", "οδος") is .Some(range) && range.start == 0 && range.end == 8
+    assert project_tab_search_match_range("ΣΣ", "σς") is .Some(range) && range.start == 0 && range.end == 4
+}
+
+test "project tab search section headers follow the match mix" {
+    let empty: Vec<ProjectTabSearchRowProjection> = []
+    let empty_headers = project_tab_search_section_headers(empty, true)
+    assert !empty_headers.open && !empty_headers.closed
+    let open: Vec<ProjectTabSearchRowProjection> = [ProjectTabSearchRowProjection { id: "1", name: "1", open: true }]
+    let open_headers = project_tab_search_section_headers(open, true)
+    assert !open_headers.open && !open_headers.closed
+    let closed: Vec<ProjectTabSearchRowProjection> = [ProjectTabSearchRowProjection { id: "1", name: "1", open: false }]
+    let closed_headers = project_tab_search_section_headers(closed, true)
+    assert !closed_headers.open && closed_headers.closed
+    let mixed: Vec<ProjectTabSearchRowProjection> = [
+        ProjectTabSearchRowProjection { id: "1", name: "1", open: true },
+        ProjectTabSearchRowProjection { id: "2", name: "2", open: false },
+    ]
+    let mixed_headers = project_tab_search_section_headers(mixed, true)
+    assert mixed_headers.open && mixed_headers.closed
+    let not_searching = project_tab_search_section_headers(mixed, false)
+    assert !not_searching.open && !not_searching.closed
+}
+
+test "project tab search list position counts header rows" {
+    let rows: Vec<ProjectTabSearchRowProjection> = [
+        ProjectTabSearchRowProjection { id: "1", name: "Alpha", open: true },
+        ProjectTabSearchRowProjection { id: "2", name: "Beta", open: true },
+        ProjectTabSearchRowProjection { id: "3", name: "Gamma", open: false },
+    ]
+    assert project_tab_search_list_position(rows, true, 0) == 1
+    assert project_tab_search_list_position(rows, true, 1) == 2
+    assert project_tab_search_list_position(rows, true, 2) == 4
+    assert project_tab_search_list_position(rows, false, 2) == 2
+}
+
+test "project tab search wrap selection wraps and clamps" {
+    assert project_tab_search_wrap_selection(0, 3, true) is .Some(selected) && selected == 1
+    assert project_tab_search_wrap_selection(2, 3, true) is .Some(selected) && selected == 0
+    assert project_tab_search_wrap_selection(0, 3, false) is .Some(selected) && selected == 2
+    assert project_tab_search_wrap_selection(9, 3, true) is .Some(selected) && selected == 0
+    assert project_tab_search_wrap_selection(9, 3, false) is .Some(selected) && selected == 1
+    assert project_tab_search_wrap_selection(0, 0, true).is_none()
+}
+
+test "project tab search selection tracks ids and clamps missing rows" {
+    let rows: Vec<ProjectTabSearchRowProjection> = [
+        ProjectTabSearchRowProjection { id: "b", name: "b", open: true },
+        ProjectTabSearchRowProjection { id: "c", name: "c", open: true },
+    ]
+    assert project_tab_search_selection_for_rows(2, .Some("c"), rows) == 1
+    let inserted: Vec<ProjectTabSearchRowProjection> = [
+        ProjectTabSearchRowProjection { id: "a", name: "a", open: true },
+        ProjectTabSearchRowProjection { id: "b", name: "b", open: true },
+        ProjectTabSearchRowProjection { id: "c", name: "c", open: true },
+    ]
+    assert project_tab_search_selection_for_rows(0, .Some("c"), inserted) == 2
+    let removed: Vec<ProjectTabSearchRowProjection> = [ProjectTabSearchRowProjection { id: "b", name: "b", open: true }]
+    assert project_tab_search_selection_for_rows(2, .Some("c"), removed) == 0
+    let missing: Vec<ProjectTabSearchRowProjection> = [
+        ProjectTabSearchRowProjection { id: "a", name: "a", open: true },
+        ProjectTabSearchRowProjection { id: "c", name: "c", open: true },
+    ]
+    assert project_tab_search_selection_for_rows(1, .Some("b"), missing) == 1
+    let numeric: Vec<ProjectTabSearchRowProjection> = [
+        ProjectTabSearchRowProjection { id: "a", name: "a", open: true },
+        ProjectTabSearchRowProjection { id: "b", name: "b", open: true },
+        ProjectTabSearchRowProjection { id: "c", name: "c", open: true },
+    ]
+    assert project_tab_search_selection_for_rows(9, .None, numeric) == 2
+    let empty: Vec<ProjectTabSearchRowProjection> = []
+    assert project_tab_search_selection_for_rows(5, .Some("gone"), empty) == 0
+}

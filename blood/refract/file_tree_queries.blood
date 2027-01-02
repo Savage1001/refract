@@ -1,0 +1,20 @@
+namespace refract
+
+priv fn file_tree_descendant(path: str, ancestor: str) -> bool {
+    let rest = project_path_strip_prefix(path, ancestor)
+    if rest is .Some(tail) { return !tail.is_empty() }
+    false
+}
+
+priv fn file_tree_folder_children(entries: Vec<ProjectTreeNode>, path: str) -> Option<Vec<ProjectTreeNode>> {
+    for entry in entries {
+        let children = entry.children.clone()
+        if children is .None { continue }
+        if entry.path == path { return children }
+        if file_tree_descendant(path, entry.path) && children is .Some(child_nodes) {
+            let found = file_tree_folder_children(child_nodes, path)
+            if found.is_some() { return found }
+        }
+    }
+    .None
+}

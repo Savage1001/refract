@@ -1,0 +1,34 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum UpdateTrack {
+    Stable,
+    Beta,
+}
+
+priv fn update_track_label(track: UpdateTrack) -> str {
+    match track {
+        .Stable => "Stable",
+        .Beta => "Pre-release",
+    }
+}
+
+priv fn startup_choice_label(restore_tabs: bool) -> str {
+    if restore_tabs { "Remember open tabs" } else { "Close all tabs" }
+}
+
+priv fn settings_update_track_description() -> str {
+    "Pre-release gets early builds; Stable gets tested releases."
+}
+
+priv fn settings_update_install_label(macos: bool) -> str {
+    if macos { "Install update" } else { "Restart to update" }
+}
+
+priv fn settings_update_initial_message(installed: bool) -> str {
+    if installed {
+        "Checked automatically every 10 min"
+    } else {
+        "Automatic updates are available in the installed Windows and Apple Silicon macOS apps."
+    }
+}

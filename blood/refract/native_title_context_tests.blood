@@ -1,0 +1,32 @@
+namespace refract
+
+priv fn native_context_message(role: NativeRole, text: str, attachments: Vec<str>) -> NativeMessage {
+    NativeMessage {
+        role: role,
+        text: text.clone(),
+        attachments: attachments.clone(),
+    }
+}
+
+test "limits title messages by UTF16 budget with head and tail excerpts" {
+    assert native_limit_title_message("abcdef", 4) == "\n[Content truncated]\n"
+    assert native_limit_title_message("abcdefghijklmnopqrstuvwxyz", 25) == "ab\n[Content truncated]\nyz"
+    assert native_limit_title_message("short", 30) == "short"
+}
+
+test "builds automatic context from the first user message and attachments" {
+    let messages: Vec<NativeMessage> = [
+        native_context_message(.User, "Original request", []),
+        native_context_message(.User, "Old tangent", []),
+        native_context_message(.Assistant, "answer", []),
+    ]
+    assert native_title_context_automatic(messages) == "Original request"
+    let attached: Vec<NativeMessage> = [
+        native_context_message(.User, "  hello  ", ["a.tex", "b.tex"]),
+    ]
+    assert native_title_context_automatic(attached) == "hello\n[Attachments: a.tex, b.tex]"
+    let assistant_only: Vec<NativeMessage> = [
+        native_context_message(.Assistant, "answer", []),
+    ]
+    assert native_title_context_automatic(assistant_only) == ""
+}

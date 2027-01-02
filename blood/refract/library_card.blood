@@ -1,0 +1,60 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv struct LibraryProjectDate {
+    month: u8,
+    day: u8,
+    year: i32,
+}
+
+@derive(std.Eq)
+priv struct LibraryProjectCardProjection {
+    name: str,
+    open_accessibility: str,
+    show_open_hint: bool,
+    open_hint: str,
+    date: Option<str>,
+    date_selector: str,
+    icon_fallback: str,
+    title_selector: str,
+    footer_selector: str,
+}
+
+priv fn library_project_date(date: LibraryProjectDate) -> str {
+    let result: str = ""
+    std.text.push_u64(mut result, date.month.to_u64())
+    result.push("/")
+    std.text.push_u64(mut result, date.day.to_u64())
+    result.push("/")
+    std.text.push_i64(mut result, date.year.to_i64())
+    result
+}
+
+priv fn library_project_icon_height(has_thumbnail: bool, vertical: f32) -> f32 {
+    if has_thumbnail { 48.0 + 12.0 * vertical } else { 50.0 }
+}
+
+priv fn library_project_card_projection(project_name: str, project_id: str, grid: bool, transition_present: bool, has_thumbnail: bool, date: Option<LibraryProjectDate>) -> LibraryProjectCardProjection {
+    let open_accessibility: str = "Open "
+    open_accessibility.push(project_name)
+    let date_text: Option<str> = .None
+    if date is .Some(found) { date_text = .Some(library_project_date(found)) }
+    let icon_fallback: str = if has_thumbnail { "" } else { "TEX" }
+    let title_selector: str = "project-title/"
+    title_selector.push(project_id)
+    let footer_selector: str = "project-footer/"
+    footer_selector.push(project_id)
+    let date_selector: str = "project-created-"
+    date_selector.push(project_id)
+    LibraryProjectCardProjection {
+        name: project_name.clone(),
+        open_accessibility: open_accessibility,
+        show_open_hint: grid || transition_present,
+        open_hint: "Open project →",
+        date: date_text,
+        date_selector: date_selector,
+        icon_fallback: icon_fallback,
+        title_selector: title_selector,
+        footer_selector: footer_selector,
+    }
+}

@@ -1,0 +1,31 @@
+namespace refract
+
+test "asset PDF page labels and button gates match native" {
+    let first = asset_pdf_projection(0, 3, .None)
+    assert first.visible_page == 1 && !first.previous_enabled && first.next_enabled
+    assert first.page_text == "Page 1 of 3" && first.loading_text.is_none()
+    let middle = asset_pdf_projection(1, 3, .None)
+    assert middle.visible_page == 2 && middle.previous_enabled && middle.next_enabled
+    assert middle.page_text == "Page 2 of 3"
+    let last = asset_pdf_projection(2, 3, .None)
+    assert last.visible_page == 3 && last.previous_enabled && !last.next_enabled
+    assert last.page_text == "Page 3 of 3"
+    let pending = asset_pdf_projection(0, 3, .Some(1))
+    assert pending.visible_page == 2 && !pending.previous_enabled && !pending.next_enabled
+    assert pending.page_text == "Page 2 of 3" && pending.loading_text is .Some(text) && text == "Loading page 2…"
+}
+
+test "asset PDF step requests clamp and suppress native no-op states" {
+    assert asset_pdf_step_request(.None, 0, 3, -1).is_none()
+    assert asset_pdf_step_request(.None, 1, 3, -1) is .Some(target) && target == 0
+    assert asset_pdf_step_request(.None, 1, 3, 1) is .Some(target) && target == 2
+    assert asset_pdf_step_request(.None, 2, 3, 1).is_none()
+    assert asset_pdf_step_request(.Some(0), 1, 3, 1).is_none()
+    assert asset_pdf_step_request(.None, 1, 3, 10) is .Some(target) && target == 2
+    assert asset_pdf_step_request(.None, 1, 3, -10) is .Some(target) && target == 0
+    assert asset_pdf_target(0, 3, -1) == 0
+    assert asset_pdf_target(2, 3, 1) == 2
+    assert asset_preview_image_error_message() == "Could not preview this image."
+    assert asset_preview_pdf_error_message("bad pdf") == "Could not preview PDF: bad pdf"
+    assert asset_preview_render_error_message("bad page") == "Could not render this page: bad page"
+}

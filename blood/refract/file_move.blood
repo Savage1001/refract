@@ -1,0 +1,1168 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum EntryMoveKind {
+    File,
+    Folder,
+}
+
+@derive(std.Eq)
+priv struct ProjectEntryMoveProjection {
+    source: str,
+    destination: str,
+    kind: EntryMoveKind,
+}
+
+priv fn file_move_error(source: str, destination: str, kind: EntryMoveKind) -> Option<str> {
+    let source_path = normalize_project_path(source)
+    let destination_path = normalize_project_path(destination)
+    if source_path.is_none() || destination_path.is_none() {
+        return .Some("Invalid file or folder path")
+    }
+    let source_text: str = source_path?? ""
+    let destination_text: str = destination_path?? ""
+    if source_text.is_empty() || destination_text.is_empty() {
+        return .Some("Invalid file or folder path")
+    }
+    if source_text == destination_text {
+        return .Some("Choose a destination outside the original path")
+    }
+    if kind is .Folder {
+        let remaining = project_path_strip_prefix(destination_text, source_text)
+        if remaining is .Some(tail) && !tail.is_empty() {
+            return .Some("Choose a destination outside the original path")
+        }
+    }
+    .None
+}
+
+priv fn file_move_projection(source: str, destination: str, kind: EntryMoveKind) -> Option<ProjectEntryMoveProjection> {
+    if file_move_error(source, destination, kind).is_some() { return .None }
+    let source_text: str = normalize_project_path(source)?? ""
+    let destination_text: str = normalize_project_path(destination)?? ""
+    .Some(ProjectEntryMoveProjection {
+        source: source_text,
+        destination: destination_text,
+        kind: kind,
+    })
+}
+
+priv fn file_move_remap_path(entry: ProjectEntryMoveProjection, path: str) -> Option<str> {
+    let path_value = normalize_project_path(path)
+    if path_value.is_none() { return .None }
+    let path_text: str = path_value?? ""
+    if path_text == entry.source { return .Some(entry.destination.clone()) }
+    if entry.kind is .File { return .None }
+    let remaining = project_path_strip_prefix(path_text, entry.source)
+    if remaining is .None { return .None }
+    let remaining_text: str = remaining?? ""
+    if remaining_text.is_empty() { return .None }
+    project_path_join(entry.destination, remaining_text)
+}
+
+priv fn file_tree_drag_destination(source: str, target: str) -> Option<str> {
+    let source_path = normalize_project_path(source)
+    let target_path = normalize_project_path(target)
+    if source_path.is_none() || target_path.is_none() { return .None }
+    let source_text: str = source_path?? ""
+    let target_text: str = target_path?? ""
+    let parent = project_path_parent_str(source_text)
+    if parent == target_text || target_text == source_text { return .None }
+    let remaining = project_path_strip_prefix(target_text, source_text)
+    if remaining is .Some(tail) && !tail.is_empty() { return .None }
+    project_path_join_component(target_text, project_path_name(source_text))
+}
+
+priv fn file_tree_can_move_into(
+    source: str,
+    target: str,
+    child_names: Vec<str>,
+    destination_not_found: bool,
+) -> bool {
+    let destination = file_tree_drag_destination(source, target)
+    if destination is .None { return false }
+    let destination_text: str = destination?? ""
+    let name = project_path_name(destination_text)
+    for child in child_names {
+        if child == name { return false }
+    }
+    let folded = name.lower()
+    for child in child_names {
+        if child.lower() == folded { return destination_not_found }
+    }
+    true
+}
+
+// Pure projection of native/src/file_move_view.rs EntryDragMotion::rearm_rows and
+// native/src/main.rs set_tree measured-row clearing. Caller-supplied drag presence
+// keeps drag geometry, GPUI painting, filesystem operations, and App/window effects
+// out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileDragSetTreeRowsProjection {
+    rows_rearmed: bool,
+    rows_pending: bool,
+    target_cleared: bool,
+    last_hit_cleared: bool,
+    gap_cleared: bool,
+    before_cleared: bool,
+    after_cleared: bool,
+    measured_rows_cleared: bool,
+}
+
+priv fn file_drag_set_tree_rows_projection(
+    drag_present: bool
+) -> Option<FileDragSetTreeRowsProjection> {
+    if !drag_present { return .None }
+    return .Some(FileDragSetTreeRowsProjection {
+        rows_rearmed: true,
+        rows_pending: true,
+        target_cleared: true,
+        last_hit_cleared: true,
+        gap_cleared: true,
+        before_cleared: true,
+        after_cleared: true,
+        measured_rows_cleared: true,
+    })
+}
+
+// Pure projection of native/src/file_move_view.rs sync_pending_file_drag_rows and
+// EntryDragMotion::take_row_snapshot. Boolean geometry and scroll fields are data only;
+// GPUI hit-testing, painting, filesystem operations, and App/window effects are not implied.
+@derive(Copy, std.Eq)
+priv struct FileDragPendingRowSnapshotProjection {
+    source_geometry_updated: bool,
+    snapshot_accepted: bool,
+    rows_replaced: bool,
+    rows_pending_cleared: bool,
+    scroll_updated: bool,
+    last_hit_cleared: bool,
+}
+
+priv fn file_drag_pending_row_snapshot_projection(
+    drag_present: bool,
+    rows_pending: bool,
+    source_row_present: bool,
+    source_geometry_present: bool,
+    measured_rows_present: bool
+) -> Option<FileDragPendingRowSnapshotProjection> {
+    if !drag_present || !rows_pending { return .None }
+    let source_geometry_updated = source_row_present
+    let snapshot_accepted = (source_row_present || source_geometry_present) && measured_rows_present
+    return .Some(FileDragPendingRowSnapshotProjection {
+        source_geometry_updated: source_geometry_updated,
+        snapshot_accepted: snapshot_accepted,
+        rows_replaced: snapshot_accepted,
+        rows_pending_cleared: snapshot_accepted,
+        scroll_updated: snapshot_accepted,
+        last_hit_cleared: snapshot_accepted,
+    })
+}
+
+// Pure projection of native/src/file_move_view.rs preview_file_drop selection and motion
+// match gates. Caller-supplied pointer, target, update, and notification data keep GPUI
+// hit-testing, painting, window, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileDragPreviewMatchProjection {
+    matched: bool,
+    last_hit_updated: bool,
+    notify_file_tree: bool,
+}
+
+priv fn file_drag_preview_match_projection(
+    selection_present: bool,
+    project_match: bool,
+    motion_present: bool,
+    source_match: bool,
+    submitted: bool
+) -> FileDragPreviewMatchProjection {
+    let matched = selection_present && project_match && motion_present && source_match && !submitted
+    return FileDragPreviewMatchProjection {
+        matched: matched,
+        last_hit_updated: matched,
+        notify_file_tree: matched,
+    }
+}
+
+// Pure projection of native/src/file_move_view.rs finish_file_drop selection, motion,
+// target, and dispatch gates. Boolean dispatch fields are data only; filesystem moves
+// and reorders, window defer, painting, and App/window effects are not implied.
+@derive(Copy, std.Eq)
+priv struct FileDragFinishDropProjection {
+    sync_pending_gate: bool,
+    motion_matched: bool,
+    target_accepted: bool,
+    drop_dispatched: bool,
+    into_drop_dispatched: bool,
+    reorder_drop_dispatched: bool,
+}
+
+priv fn file_drag_finish_drop_projection(
+    selection_present: bool,
+    project_match: bool,
+    motion_present: bool,
+    source_match: bool,
+    submitted: bool,
+    target_present: bool,
+    zone_into: bool
+) -> FileDragFinishDropProjection {
+    let sync_pending_gate = selection_present && project_match
+    let motion_matched = sync_pending_gate && motion_present && source_match && !submitted
+    let target_accepted = motion_matched && target_present
+    let drop_dispatched = target_accepted
+    return FileDragFinishDropProjection {
+        sync_pending_gate: sync_pending_gate,
+        motion_matched: motion_matched,
+        target_accepted: target_accepted,
+        drop_dispatched: drop_dispatched,
+        into_drop_dispatched: drop_dispatched && zone_into,
+        reorder_drop_dispatched: drop_dispatched && !zone_into,
+    }
+}
+
+// Pure projection of native/src/file_move_view.rs return_file_drag data decisions.
+// Caller-supplied motion, visibility, geometry, and intersection data keep DragLanding
+// creation, expiry scheduling, notification, window defer, painting, and App effects
+// out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileDragReturnProjection {
+    drag_taken: bool,
+    landing_candidate: bool,
+    reorder_data_present: bool,
+    expiry_gate: bool,
+}
+
+priv fn file_drag_return_projection(
+    selection_present: bool,
+    motion_present: bool,
+    submitted: bool,
+    reduce_motion: bool,
+    window_visible: bool,
+    source_geometry_present: bool,
+    scroll_intersects: bool
+) -> FileDragReturnProjection {
+    let drag_taken = selection_present && motion_present && !submitted
+    let active_motion = !reduce_motion && window_visible
+    let landing_candidate = drag_taken && active_motion && source_geometry_present && scroll_intersects
+    let reorder_data_present = drag_taken && active_motion
+    return FileDragReturnProjection {
+        drag_taken: drag_taken,
+        landing_candidate: landing_candidate,
+        reorder_data_present: reorder_data_present,
+        expiry_gate: reorder_data_present,
+    }
+}
+
+// Pure projection of native/src/file_move_view.rs reorder_file_tree_entry gates, order
+// construction, and no-op name comparison. Caller-supplied entries and names keep parent
+// lookup, motion geometry, filesystem order saving, notification, painting, and App/window
+// effects out of this projection.
+@derive(std.Eq)
+priv struct FileDragReorderOrderProjection {
+    order: Vec<str>,
+}
+
+priv fn file_drag_reorder_names_equal(left: Vec<str>, right: Vec<str>) -> bool {
+    if left.len() != right.len() { return false }
+    let index: u64 = 0
+    while index < left.len() {
+        if left[index] != right[index] { return false }
+        index += 1
+    }
+    true
+}
+
+priv fn file_drag_reorder_order_projection(
+    busy: bool,
+    selection_present: bool,
+    project_match: bool,
+    tree_ok: bool,
+    parent_root: bool,
+    root_entries_present: bool,
+    folder_entries_present: bool,
+    source_present: bool,
+    target_present: bool,
+    entries: Vec<ProjectTreeNode>,
+    source_path: str,
+    target_path: str,
+    source_name: str,
+    before: bool
+) -> Option<FileDragReorderOrderProjection> {
+    if busy || !selection_present || !project_match || !tree_ok { return .None }
+    let entries_present = if parent_root { root_entries_present } else { folder_entries_present }
+    if !entries_present || !source_present || !target_present { return .None }
+    let original: Vec<str> = []
+    let order: Vec<str> = []
+    let index: u64 = 0
+    while index < entries.len() {
+        original.push(entries[index].name.clone())
+        if entries[index].path != source_path {
+            if entries[index].path == target_path && before { order.push(source_name.clone()) }
+            order.push(entries[index].name.clone())
+            if entries[index].path == target_path && !before { order.push(source_name.clone()) }
+        }
+        index += 1
+    }
+    if file_drag_reorder_names_equal(original, order) { return .None }
+    return .Some(FileDragReorderOrderProjection {
+        order: order,
+    })
+}
+
+priv const FILE_ORDER_MAX_BYTES: u64 = 2097152
+
+priv fn file_order_path(projects: str, id: str) -> str {
+    let folder = std.path.join(projects, ".file-order")
+    return std.path.join(folder, std.text.concat(id, ".json"))
+}
+
+priv fn file_order_load(
+    projects: str,
+    id: str
+) -> std.Map<str, Vec<str>> needs { std.sys.Fs } {
+    let path = file_order_path(projects, id)
+    let bytes = std.sys.Fs.read_regular_bounded(path, FILE_ORDER_MAX_BYTES)?? std.bytes.Bytes.new()
+    let decoded: Option<std.Map<str, Vec<str>>> = try {
+        .Some(std.json.decode_bytes<std.Map<str, Vec<str>>>(bytes.view_of())?)
+    } catch { std.json.Bad { .. } => .None }
+    if decoded is .Some(siblings) { return siblings.clone() }
+    return std.Map<str, Vec<str>>.new()
+}
+
+priv fn file_order_save(
+    projects: str,
+    id: str,
+    siblings: std.Map<str, Vec<str>>
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(projects, ".file-order")
+    if !(std.sys.Fs.exists(root)?) { std.sys.Fs.make_dir_all(root)? }
+    let path = file_order_path(projects, id)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.json.encode<std.Map<str, Vec<str>>>(siblings))
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+@derive(std.Eq)
+priv struct FileOrderRemapParentProjection {
+    destination: str,
+    order: Vec<str>,
+}
+
+priv fn file_order_remap_parent(
+    entry: ProjectEntryMoveProjection,
+    parent: str,
+    order: Vec<str>
+) -> Option<FileOrderRemapParentProjection> {
+    if parent == entry.destination { return .None }
+    let suffix = project_path_strip_prefix(parent, entry.destination)
+    if suffix is .Some(tail) && !tail.is_empty() { return .None }
+    let remapped_parent = file_move_remap_path(entry, parent)
+    let destination = if remapped_parent is .Some(path) { path } else { parent.clone() }
+    let mapped: Vec<str> = []
+    let index: u64 = 0
+    while index < order.len() {
+        let name = order[index].clone()
+        let child = project_path_join_component(parent, name)
+        let child_path = if child is .Some(path) { path } else { name.clone() }
+        let remapped = file_move_remap_path(entry, child_path)
+        if remapped is .Some(path) {
+            if project_path_parent_str(path) == destination { mapped.push(project_path_name(path)) }
+        } else {
+            mapped.push(name.clone())
+        }
+        index += 1
+    }
+    return .Some(FileOrderRemapParentProjection {
+        destination: destination,
+        order: mapped,
+    })
+}
+
+priv fn file_order_remap_siblings(
+    entry: ProjectEntryMoveProjection,
+    siblings: std.Map<str, Vec<str>>,
+    root_order: Option<Vec<str>>
+) -> std.Map<str, Vec<str>> {
+    let remapped = std.Map<str, Vec<str>>.new()
+    let keys = siblings.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let parent = keys[index].clone()
+        let found = siblings.lookup_str(parent)
+        if found is .Some(order) {
+            let projected = file_order_remap_parent(entry, parent, order)
+            if projected is .Some(value) {
+                remapped.insert_str_view(value.destination, value.order)
+            }
+        }
+        index += 1
+    }
+    if root_order is .Some(order) { remapped.insert("", order.clone()) }
+    return remapped
+}
+
+priv fn file_order_remap(
+    projects: str,
+    id: str,
+    entry: ProjectEntryMoveProjection,
+    siblings: std.Map<str, Vec<str>>,
+    root_order: Option<Vec<str>>
+) -> std.Map<str, Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let remapped = file_order_remap_siblings(entry, siblings, root_order)
+    if remapped != siblings { file_order_save(projects, id, remapped)? }
+    remapped
+}
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move order retry and
+// pending-file-order decisions. Caller-supplied remap/retry outcomes keep window/toast,
+// notification, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileOrderRetryDecisionProjection {
+    retry_attempted: bool,
+    order_error: bool,
+    pending_insert: bool,
+    pending_remove: bool,
+}
+
+priv fn file_order_retry_decision(
+    remap_succeeded: bool,
+    pending_present: bool,
+    retry_succeeded: bool
+) -> FileOrderRetryDecisionProjection {
+    let retry_attempted = remap_succeeded && pending_present
+    let order_error = !remap_succeeded || (retry_attempted && !retry_succeeded)
+    return FileOrderRetryDecisionProjection {
+        retry_attempted: retry_attempted,
+        order_error: order_error,
+        pending_insert: order_error,
+        pending_remove: !order_error,
+    }
+}
+
+priv fn file_order_retry(
+    projects: str,
+    id: str,
+    siblings: std.Map<str, Vec<str>>
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    file_order_save(projects, id, siblings)?
+}
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move root_order construction.
+// Caller-supplied drop, tree, and destination data keep tree loading, filesystem order saving,
+// notification, painting, and App/window effects out of this projection.
+priv fn file_order_root_order_projection(
+    drop_present: bool,
+    destination_parent_root: bool,
+    tree_ok: bool,
+    entries: Vec<ProjectTreeNode>,
+    destination_path: str,
+    destination_name: str
+) -> Option<Vec<str>> {
+    if !drop_present || !destination_parent_root || !tree_ok { return .None }
+    let order: Vec<str> = []
+    let index: u64 = 0
+    while index < entries.len() {
+        if entries[index].path != destination_path {
+            order.push(entries[index].name.clone())
+        }
+        index += 1
+    }
+    order.push(destination_name.clone())
+    return .Some(order)
+}
+
+// Pure projection of native/src/main.rs project-open pending_file_orders selection.
+// Caller-supplied pending/retry outcomes keep pending-map and App/window effects out;
+// persisted retry/load remain in file_order_retry and file_order_load.
+@derive(Copy, std.Eq)
+priv struct FileOrderPendingRestoreProjection {
+    use_pending: bool,
+    retry_attempted: bool,
+    pending_remove_attempted: bool,
+    pending_reinserted: bool,
+    load_from_disk: bool,
+}
+
+priv fn file_order_pending_restore_decision(
+    pending_present: bool,
+    retry_succeeded: bool
+) -> FileOrderPendingRestoreProjection {
+    let retry_attempted = pending_present
+    let retry_failed = pending_present && !retry_succeeded
+    return FileOrderPendingRestoreProjection {
+        use_pending: pending_present,
+        retry_attempted: retry_attempted,
+        pending_remove_attempted: pending_present,
+        pending_reinserted: retry_failed,
+        load_from_disk: !pending_present,
+    }
+}
+
+// Pure projection of native/src/file_move_view.rs reorder save and pending/tree updates.
+// Caller-supplied save/tree outcomes keep toast, window, notification, painting, motion
+// geometry, landing expiry, and App effects out; persisted save/apply/revision remain separate.
+@derive(Copy, std.Eq)
+priv struct FileOrderReorderSaveProjection {
+    save_failed: bool,
+    reorder_aborted: bool,
+    drag_cleared: bool,
+    siblings_committed: bool,
+    pending_remove_attempted: bool,
+    tree_applied: bool,
+    name_cache_refreshed: bool,
+    tree_revision_incremented: bool,
+}
+
+priv fn file_order_reorder_save_projection(
+    save_succeeded: bool,
+    tree_ok: bool
+) -> FileOrderReorderSaveProjection {
+    let tree_changed = save_succeeded && tree_ok
+    return FileOrderReorderSaveProjection {
+        save_failed: !save_succeeded,
+        reorder_aborted: !save_succeeded,
+        drag_cleared: save_succeeded,
+        siblings_committed: save_succeeded,
+        pending_remove_attempted: save_succeeded,
+        tree_applied: tree_changed,
+        name_cache_refreshed: tree_changed,
+        tree_revision_incremented: tree_changed,
+    }
+}
+
+// Pure projection of native/src/file_move_view.rs file-order save error messages.
+// Caller-supplied error text keeps toast delivery, window, notification, painting, and App
+// effects out of this projection.
+priv fn file_order_save_error_message(error: str) -> str {
+    return std.text.concat("Couldn’t save file order: ", error)
+}
+
+priv fn file_order_save_error_projection(error: Option<str>) -> Option<str> {
+    if error is .Some(message) {
+        return .Some(file_order_save_error_message(message))
+    }
+    .None
+}
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move pending_file_orders update.
+// Caller-supplied current order and order_error keep filesystem retry/save, toast, window,
+// notification, painting, and App effects out of this projection.
+priv fn file_order_pending_finish_update(
+    mut pending: std.Map<str, std.Map<str, Vec<str>>>,
+    id: str,
+    current: std.Map<str, Vec<str>>,
+    order_error: bool
+) -> std.Map<str, std.Map<str, Vec<str>>> {
+    if order_error {
+        let _inserted = pending.insert(id.clone(), current.clone())
+    } else {
+        let _removed = pending.remove(id)
+    }
+    return pending.clone()
+}
+
+// Pure projection of native/src/main.rs project-open pending_file_orders map update.
+// Caller-supplied retry outcome keeps persisted retry/load and App/window effects separate.
+priv fn file_order_pending_restore_update(
+    mut pending: std.Map<str, std.Map<str, Vec<str>>>,
+    id: str,
+    retry_succeeded: bool
+) -> std.Map<str, std.Map<str, Vec<str>>> {
+    let removed = pending.remove(id)
+    if removed is .Some(current) {
+        if !retry_succeeded {
+            let _inserted = pending.insert(id.clone(), current.clone())
+        }
+    }
+    return pending.clone()
+}
+
+// Pure projection of native/src/file_move_view.rs EntryReorder::offset data.
+// Caller-supplied timing and offset data keep GPUI pixels, painting, window, and App effects out.
+priv fn file_entry_reorder_offset_projection(
+    start: f32,
+    now: f32,
+    offsets: std.Map<str, f32>,
+    path: str
+) -> Option<f32> {
+    let progress = workspace_layout_progress(start, now)
+    if progress is .Some(value) {
+        let found = offsets.lookup_str(path)
+        if found is .Some(offset) {
+            return .Some(offset * (1.0 - value))
+        }
+    }
+    .None
+}
+
+// Pure projections of native/src/file_move_view.rs EntryDragMotion progress, offset,
+// highlight_opacity, and source_opacity data. Caller-supplied numeric timing, map, target,
+// and gap data keep GPUI pixels/bounds, painting, window animation requests, and App effects out.
+priv fn file_drag_motion_progress_projection(
+    animate: bool,
+    start: f32,
+    now: f32
+) -> f32 {
+    if !animate { return 1.0 }
+    let progress = workspace_layout_progress(start, now)
+    return progress?? 1.0
+}
+
+priv fn file_drag_motion_offset_projection(
+    animate: bool,
+    start: f32,
+    now: f32,
+    before: std.Map<str, f32>,
+    after: std.Map<str, f32>,
+    path: str
+) -> Option<f32> {
+    let before_found = before.lookup_str(path)
+    let after_found = after.lookup_str(path)
+    if before_found.is_none() && after_found.is_none() { return .None }
+    let before_value = before_found?? 0.0
+    let after_value = after_found?? 0.0
+    let progress = file_drag_motion_progress_projection(animate, start, now)
+    return .Some(before_value + (after_value - before_value) * progress)
+}
+
+priv fn file_drag_motion_highlight_opacity_projection(
+    animate: bool,
+    start: f32,
+    now: f32,
+    target_into_match: bool
+) -> Option<f32> {
+    if !target_into_match { return .None }
+    let progress = file_drag_motion_progress_projection(animate, start, now)
+    return .Some(0.04 + 0.12 * progress)
+}
+
+priv fn file_drag_motion_source_opacity_projection(
+    animate: bool,
+    start: f32,
+    now: f32,
+    gap_present: bool
+) -> f32 {
+    let progress = file_drag_motion_progress_projection(animate, start, now)
+    if gap_present { return 0.18 * (1.0 - progress) }
+    0.18
+}
+
+// Pure projection of native/src/file_move_view.rs EntryDragMotion::gap data.
+// Caller-supplied progress, bounds-presence, and target data keep GPUI bounds, window
+// animation requests, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileDragGapDataProjection {
+    animation_requested: bool,
+    target_root: bool,
+    opacity: f32,
+}
+
+priv fn file_drag_gap_data_projection(
+    progress: f32,
+    gap_bounds_present: bool,
+    target_present: bool,
+    target_root: bool
+) -> Option<FileDragGapDataProjection> {
+    if !gap_bounds_present || !target_present { return .None }
+    return .Some(FileDragGapDataProjection {
+        animation_requested: progress < 1.0,
+        target_root: target_root,
+        opacity: 0.25 + 0.75 * progress,
+    })
+}
+
+// Pure projection of native/src/file_move_view.rs EntryDragMotion::gap_bounds numeric data.
+// Caller-supplied geometry and progress keep GPUI Bounds, window, painting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct FileDragGapBoundsDataProjection {
+    origin_y: f32,
+    root_adjustment: f32,
+}
+
+priv fn file_drag_gap_bounds_data_projection(
+    gap_present: bool,
+    target_present: bool,
+    target_root: bool,
+    gap_origin_y: f32,
+    scroll_delta: f32,
+    root_top: f32,
+    gap_top: f32,
+    progress: f32
+) -> Option<FileDragGapBoundsDataProjection> {
+    if !gap_present || !target_present { return .None }
+    let root_adjustment = if target_root { (root_top - gap_top) * (1.0 - progress) } else { 0.0 }
+    return .Some(FileDragGapBoundsDataProjection {
+        origin_y: gap_origin_y + scroll_delta + root_adjustment,
+        root_adjustment: root_adjustment,
+    })
+}
+
+// Pure projection of native/src/file_move_view.rs remap_open_tabs data.
+// Caller-supplied tab paths, active path, and remap map keep editor invalidation,
+// autosave watching, window, painting, and App effects out of this projection.
+priv fn file_move_open_tab_paths_projection(
+    tabs: Vec<str>,
+    active_present: bool,
+    active_path: str,
+    remapped: std.Map<str, str>
+) -> Vec<str> {
+    let destinations = std.Set<str>.new()
+    let keys = remapped.keys_view()
+    let key_index: u64 = 0
+    while key_index < keys.len() {
+        let source = keys[key_index].clone()
+        let found = remapped.lookup_str(source)
+        if found is .Some(destination) {
+            let _inserted = destinations.insert(destination.clone())
+        }
+        key_index += 1
+    }
+    let active_destination: Option<str> = .None
+    if active_present {
+        let found = remapped.lookup_str(active_path)
+        if found is .Some(destination) { active_destination = .Some(destination) }
+    }
+    let retained = std.Set<str>.new()
+    let projected: Vec<str> = []
+    let tab_index: u64 = 0
+    while tab_index < tabs.len() {
+        let path = tabs[tab_index].clone()
+        let found = remapped.lookup_str(path)
+        if found is .Some(destination) {
+            let destination_differs = if active_destination is .Some(active) {
+                destination != active
+            } else {
+                true
+            }
+            let active_tab = active_present && path == active_path
+            if destination_differs || active_tab {
+                let unique = retained.insert(destination.clone())
+                if unique { projected.push(destination) }
+            }
+        } else {
+            if !destinations.contains_str(path) { projected.push(path) }
+        }
+        tab_index += 1
+    }
+    return projected
+}
+
+// Pure projection of native/src/file_move_view.rs file_row_geometry numeric data.
+// Caller-supplied tree rows and expanded folders keep GPUI bounds, pixel snapping,
+// window, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileRowGeometryDataProjection {
+    top: f32,
+    height: f32,
+}
+
+priv fn file_move_row_geometry_index(
+    rows: Vec<ProjectTreeNode>,
+    path: str
+) -> Option<u64> {
+    for index in 0..rows.len() {
+        let row_path = rows[index].path.clone()
+        if path == row_path { return .Some(index) }
+        let rest = project_path_strip_prefix(path, row_path)
+        if rest is .Some(tail) && !project_path_is_root(tail) { return .Some(index) }
+    }
+    .None
+}
+
+priv fn file_move_row_geometry_data_into(
+    rows: Vec<ProjectTreeNode>,
+    expanded: std.Set<str>,
+    path: str,
+    mut top: f32
+) -> Option<FileRowGeometryDataProjection> {
+    let index = file_move_row_geometry_index(rows, path)
+    if index is .Some(current) {
+        let preceding: Vec<ProjectTreeNode> = rows.slice(0, current)
+        top += file_tree_visible_folder_extent(preceding, expanded, 1e35)
+        let row = rows[current].clone()
+        let height = file_tree_row_height(row.children.is_some(), row.has_thumbnail)
+        if path == row.path {
+            return .Some(FileRowGeometryDataProjection {
+                top: top,
+                height: height,
+            })
+        }
+        top += height
+        let children = row.children.clone()
+        if children is .Some(child_nodes) {
+            return file_move_row_geometry_data_into(child_nodes, expanded, path, mut top)
+        }
+    }
+    .None
+}
+
+priv fn file_move_row_geometry_data_projection(
+    rows: Vec<ProjectTreeNode>,
+    expanded: std.Set<str>,
+    path: str
+) -> Option<FileRowGeometryDataProjection> {
+    let top: f32 = 0.0
+    return file_move_row_geometry_data_into(rows, expanded, path, mut top)
+}
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move comment reference
+// paths. Caller-supplied comment paths and references keep comment loading, window,
+// painting, and App effects out of this projection.
+priv fn file_move_comment_reference_paths_projection(
+    comments: Vec<str>,
+    references: std.Map<str, str>
+) -> Vec<str> {
+    let projected: Vec<str> = []
+    for comment in comments {
+        let normalized = normalize_project_path(comment)
+        let key = if normalized is .Some(path) { path } else { comment.clone() }
+        let found = references.lookup_str(key)
+        if found is .Some(path) {
+            projected.push(path)
+        } else {
+            projected.push(comment.clone())
+        }
+    }
+    return projected
+}
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move expanded-folder
+// remapping. Caller-supplied move and folder paths keep disclosure, window, painting,
+// and App effects out of this projection.
+priv fn file_move_expanded_folder_remap_projection(
+    entry: ProjectEntryMoveProjection,
+    expanded: std.Set<str>
+) -> std.Set<str> {
+    let projected = std.Set<str>.new()
+    for path in expanded.items_view() {
+        let remapped = file_move_remap_path(entry, path)
+        if remapped is .Some(mapped) {
+            let _inserted = projected.insert(mapped)
+        } else {
+            let _inserted = projected.insert_str_view(path)
+        }
+    }
+    return projected
+}
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move animated destination
+// data. Caller-supplied geometry and presence gates keep GPUI bounds, window, painting,
+// and App effects out of this projection.
+@derive(std.Eq)
+priv struct FileAnimatedDestinationDataProjection {
+    bottom: f32,
+    parent: str,
+}
+
+priv fn file_move_animated_destination_data_projection(
+    drop_present: bool,
+    parent_present: bool,
+    parent_path: str,
+    parent_expanded: bool,
+    geometry_present: bool,
+    geometry_top: f32,
+    geometry_height: f32,
+    drop_bottom: f32,
+    row_top: f32
+) -> Option<FileAnimatedDestinationDataProjection> {
+    if !drop_present || !parent_present || parent_expanded { return .None }
+    let bottom = if geometry_present {
+        row_top + geometry_top + geometry_height
+    } else {
+        drop_bottom
+    }
+    return .Some(FileAnimatedDestinationDataProjection {
+        bottom: bottom,
+        parent: parent_path.clone(),
+    })
+}
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move landing numeric data.
+// Caller-supplied geometry and viewport values keep GPUI bounds construction, motion
+// restart, window, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileLandingDataProjection {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    restart: bool,
+    landed: bool,
+}
+
+priv fn file_move_landing_data_projection(
+    drop_present: bool,
+    landing_present: bool,
+    geometry_present: bool,
+    geometry_top: f32,
+    geometry_height: f32,
+    drop_left: f32,
+    drop_width: f32,
+    row_top: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+    viewport_height: f32
+) -> Option<FileLandingDataProjection> {
+    if !drop_present || !landing_present || !geometry_present { return .None }
+    let height = std.f32.min(geometry_height, viewport_height)
+    let top = std.f32.clamp(row_top + geometry_top, viewport_top, viewport_bottom - height)
+    return .Some(FileLandingDataProjection {
+        left: drop_left,
+        top: top,
+        width: drop_width,
+        height: height,
+        restart: true,
+        landed: true,
+    })
+}
+
+// Pure projection of native/src/file_move_view.rs start_entry_move preflight errors and
+// draft reset data. Caller-supplied gates keep tab/editor inspection, filesystem moves,
+// background execution, window, painting, and App effects out of this projection.
+@derive(std.Eq)
+priv struct FileMoveStartPreflightProjection {
+    error: Option<str>,
+    from_dialog: bool,
+    draft_busy: bool,
+    draft_error_cleared: bool,
+    operation_started: bool,
+}
+
+priv fn file_move_start_preflight_projection(
+    busy: bool,
+    selection_present: bool,
+    conflicting: bool,
+    drop_present: bool,
+    draft_present: bool
+) -> FileMoveStartPreflightProjection {
+    let error: Option<str> = .None
+    if busy {
+        error = .Some("Wait for the current project operation to finish.")
+    } else if !selection_present {
+        error = .Some("Open a project before moving a folder.")
+    } else if conflicting {
+        error = .Some("Save pending changes before moving this item.")
+    }
+    let succeeded = error.is_none()
+    let from_dialog = succeeded && !drop_present
+    let reset = from_dialog && draft_present
+    return FileMoveStartPreflightProjection {
+        error: error,
+        from_dialog: from_dialog,
+        draft_busy: reset,
+        draft_error_cleared: reset,
+        operation_started: succeeded,
+    }
+}
+
+// Pure projection of native/src/file_move_view.rs start_entry_move conflicting-tab
+// decisions. Caller-supplied tab paths, remap values, and editor-saved states keep
+// editor inspection, window, painting, and App effects out of this projection.
+@derive(std.Eq)
+priv struct FileMoveStartTabProjection {
+    path: str,
+    editor_present: bool,
+    editor_matches_saved: bool,
+}
+
+priv fn file_move_start_conflicting_projection(
+    tabs: Vec<FileMoveStartTabProjection>,
+    remapped: std.Map<str, str>
+) -> bool {
+    let destinations = std.Set<str>.new()
+    let keys = remapped.keys_view()
+    let key_index: u64 = 0
+    while key_index < keys.len() {
+        let source = keys[key_index].clone()
+        let found = remapped.lookup_str(source)
+        if found is .Some(destination) {
+            let _inserted = destinations.insert(destination.clone())
+        }
+        key_index += 1
+    }
+    for tab in tabs {
+        let path_conflict = remapped.contains_str(tab.path) || destinations.contains_str(tab.path)
+        if path_conflict && tab.editor_present && !tab.editor_matches_saved { return true }
+    }
+    return false
+}
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move deferred-focus
+// decisions. Caller-supplied active-tab, focus, and containment gates keep App reads,
+// pane updates, drawing, focusing, window, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileDeferredFocusDecisionProjection {
+    return_early: bool,
+    clear: bool,
+    focus_newer: bool,
+    reveal_destination: bool,
+    focus_destination: bool,
+}
+
+priv fn file_move_deferred_focus_decision_projection(
+    active_tab: bool,
+    focus_matches_restored: bool,
+    newer_focus_present: bool,
+    workspace_contains_newer: bool
+) -> FileDeferredFocusDecisionProjection {
+    let return_early = !active_tab || !focus_matches_restored
+    if return_early {
+        return FileDeferredFocusDecisionProjection {
+            return_early: true,
+            clear: false,
+            focus_newer: false,
+            reveal_destination: false,
+            focus_destination: false,
+        }
+    }
+    if newer_focus_present && workspace_contains_newer {
+        return FileDeferredFocusDecisionProjection {
+            return_early: false,
+            clear: true,
+            focus_newer: true,
+            reveal_destination: false,
+            focus_destination: false,
+        }
+    }
+    return FileDeferredFocusDecisionProjection {
+        return_early: false,
+        clear: true,
+        focus_newer: false,
+        reveal_destination: true,
+        focus_destination: true,
+    }
+}
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move newer-focus selection.
+// Caller-supplied focus IDs keep window.focused, submitted focus, window, and App effects
+// out of this projection.
+priv fn file_move_newer_focus_projection(
+    focused_present: bool,
+    focused_id: str,
+    submitted_present: bool,
+    submitted_id: str
+) -> Option<str> {
+    if !focused_present { return .None }
+    if submitted_present && focused_id == submitted_id { return .None }
+    return .Some(focused_id.clone())
+}
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move pending-comment
+// source, take, and restore data. Caller-supplied active/pending paths and remap values
+// keep comment loading, window, painting, and App effects out of this projection.
+@derive(std.Eq)
+priv struct FilePendingCommentRestoreProjection {
+    source: Option<str>,
+    pending_taken: bool,
+    pending_restored: bool,
+    restored_file: Option<str>,
+}
+
+priv fn file_move_pending_comment_restore_projection(
+    active_present: bool,
+    active_id: str,
+    remapped: std.Map<str, str>,
+    pending_present: bool,
+    pending_file: str
+) -> FilePendingCommentRestoreProjection {
+    let source: Option<str> = .None
+    if active_present {
+        let found = remapped.lookup_str(active_id)
+        if found is .Some(path) { source = .Some(path) }
+    }
+    let taken = source.is_some() && pending_present
+    let restored = false
+    let restored_file: Option<str> = .None
+    if taken {
+        let normalized = normalize_project_path(pending_file)
+        let remapped_comment: Option<str> = .None
+        if normalized is .Some(file) {
+            let found = remapped.lookup_str(file)
+            if found is .Some(path) { remapped_comment = .Some(path) }
+        }
+        if source is .Some(source_path) {
+            if remapped_comment is .Some(comment_path) && comment_path == source_path {
+                restored = true
+                restored_file = .Some(source_path.clone())
+            }
+        }
+    }
+    return FilePendingCommentRestoreProjection {
+        source: source,
+        pending_taken: taken,
+        pending_restored: restored,
+        restored_file: restored_file,
+    }
+}
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move pending-comment
+// activation branches. Caller-supplied source, pending, active-tab, and editor gates keep
+// open_file, jump_to_comment, editor inspection, window, painting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct FilePendingCommentActivationProjection {
+    open_file: bool,
+    jump_comment: bool,
+    restore_pending: bool,
+    editor_selected: bool,
+}
+
+priv fn file_move_pending_comment_activation_projection(
+    source_present: bool,
+    pending_present: bool,
+    active_tab: bool,
+    editor_present: bool
+) -> FilePendingCommentActivationProjection {
+    let jump = source_present && pending_present && active_tab && editor_present
+    let restore = source_present && pending_present && !jump
+    return FilePendingCommentActivationProjection {
+        open_file: source_present,
+        jump_comment: jump,
+        restore_pending: restore,
+        editor_selected: jump,
+    }
+}
+
+// Pure projection of native/src/file_move_view.rs remap_open_tabs editor data.
+// Caller-supplied remap, editor-result, and text-asset gates keep editor inspection,
+// file-preview asset checks, watch_source, window, painting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct FileOpenTabEditorProjection {
+    editor_cleared: bool,
+    autosave_watch: bool,
+}
+
+priv fn file_move_open_tab_editor_projection(
+    remapped: bool,
+    editor_present: bool,
+    editor_ok: bool,
+    text_asset: bool
+) -> FileOpenTabEditorProjection {
+    let invalid = remapped && editor_present && (!editor_ok || !text_asset)
+    let watch = remapped && editor_present && editor_ok && text_asset
+    return FileOpenTabEditorProjection {
+        editor_cleared: invalid,
+        autosave_watch: watch,
+    }
+}
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move post-move refresh
+// gates. Caller-supplied comments-tool, landed, and selection gates keep load_comments,
+// refresh_file_search, schedule_landing_expiry, refresh_file_thumbnails, toast delivery,
+// notify_file_tree, window, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileFinishRefreshGatesProjection {
+    reload_comments_gate: bool,
+    landing_expiry_gate: bool,
+    tree_notify_gate: bool,
+}
+
+priv fn file_move_finish_refresh_gates_projection(
+    comments_tool: bool,
+    landed: bool,
+    selection_present: bool
+) -> FileFinishRefreshGatesProjection {
+    return FileFinishRefreshGatesProjection {
+        reload_comments_gate: comments_tool,
+        landing_expiry_gate: landed,
+        tree_notify_gate: selection_present,
+    }
+}

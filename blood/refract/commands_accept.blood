@@ -1,0 +1,40 @@
+namespace refract
+
+// Pure in-memory projection of native/src/commands_view.rs accept_command.
+// Editor replacement, focus, windows, and file I/O are not implied.
+@derive(std.Eq)
+priv struct CommandsAcceptProjection {
+    new_text: str,
+    caret: u64,
+}
+
+priv fn commands_accept_projection(
+    suggestions: LatexSuggestions,
+    index: u64,
+    content: str,
+    restore_pending: bool,
+    entry_write_pending: bool,
+    active_editor_present: bool
+) -> Option<CommandsAcceptProjection> {
+    if restore_pending || entry_write_pending || !active_editor_present { return .None }
+    if index >= suggestions.items.len() { return .None }
+    let command = suggestions.items[index]
+    let prefix = std.text.get_view(content, 0, suggestions.range.0)
+    let suffix = std.text.get_view(content, suggestions.range.1, content.len())
+    let new_text: str = ""
+    if prefix is .Some(text) {
+        new_text.push(text.to_owned())
+    } else {
+        return .None
+    }
+    new_text.push(command.snippet)
+    if suffix is .Some(text) {
+        new_text.push(text.to_owned())
+    } else {
+        return .None
+    }
+    .Some(CommandsAcceptProjection {
+        new_text: new_text,
+        caret: suggestions.range.0 + command.caret,
+    })
+}

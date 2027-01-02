@@ -1,0 +1,21 @@
+namespace refract
+
+test "file search literal hit uses the first match and literal metacharacters" {
+    assert file_search_literal_hit("main.tex", "needle at the start\n", 0, "needle") is .Some(hit) && hit.line == 1 && hit.column == 0 && hit.length == 6 && hit.excerpt == "needle at the start" && hit.highlight_start == 0 && hit.highlight_end == 6
+    assert file_search_literal_hit("main.tex", "axb\n", 0, "a.b").is_none()
+    assert file_search_literal_hit("main.tex", "a.b axb\n", 0, "a.b") is .Some(hit) && hit.column == 0 && hit.length == 3 && hit.highlight_end == 3
+    assert file_search_literal_hit("main.tex", "needle\n", 0, "").is_none()
+    assert file_search_literal_hit("main.tex", "needle\n", 0, "   ").is_none()
+}
+
+test "file search literal hit preserves the native BOM and Unicode fixtures" {
+    let text = std.text.concat(std.text.from_scalar(0xFEFF), "İ A.b axb\r\n𐐀 FINDING finding\n")
+    assert file_search_literal_hit("sections/paper.tex", text, 0, "a.b") is .Some(hit) && hit.file == "sections/paper.tex" && hit.line == 1 && hit.column == 3 && hit.length == 3 && hit.excerpt == "İ A.b axb" && hit.highlight_start == 3 && hit.highlight_end == 6
+    assert file_search_literal_hit("sections/paper.tex", text, 1, "finding") is .Some(hit) && hit.line == 2 && hit.column == 3 && hit.length == 7 && hit.excerpt == "𐐀 FINDING finding" && hit.highlight_start == 5 && hit.highlight_end == 12
+}
+
+test "file search literal scanner keeps original UTF8 ranges for case folding" {
+    assert file_search_literal_hit("main.tex", "kK\n", 0, "K") is .Some(hit) && hit.column == 0 && hit.length == 1 && hit.excerpt == "kK" && hit.highlight_start == 0 && hit.highlight_end == 1
+    assert file_search_literal_hit("main.tex", "ςσ\n", 0, "Σ") is .Some(hit) && hit.column == 0 && hit.length == 1 && hit.excerpt == "ςσ" && hit.highlight_start == 0 && hit.highlight_end == 2
+    assert file_search_literal_hit("main.tex", "cat\n", 1, "cat").is_none()
+}

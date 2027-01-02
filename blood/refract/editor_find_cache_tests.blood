@@ -1,0 +1,25 @@
+namespace refract
+
+test "ports editor find cache key construction and freshness" {
+    let key = editor_find_cache_key_new(7, 11, "needle", true, false)
+    assert key.editor == 7 && key.doc_revision == 11 && key.query == "needle" && key.match_case && !key.whole_word
+    assert editor_find_cache_key_current(key, 7, 11, "needle", true, false)
+    assert !editor_find_cache_key_current(key, 8, 11, "needle", true, false)
+    assert !editor_find_cache_key_current(key, 7, 12, "needle", true, false)
+    assert !editor_find_cache_key_current(key, 7, 11, "other", true, false)
+    assert !editor_find_cache_key_current(key, 7, 11, "needle", false, false)
+    assert !editor_find_cache_key_current(key, 7, 11, "needle", true, true)
+    assert !editor_find_cache_is_current(.None, 7, 11, "needle", true, false)
+    assert editor_find_cache_is_current(.Some(editor_find_cache_key_new(7, 11, "needle", true, false)), 7, 11, "needle", true, false)
+}
+
+test "ports editor find cache invalidation and pending reuse gates" {
+    assert editor_find_wrapping_increment(0) == 1
+    assert editor_find_wrapping_increment(41) == 42
+    assert editor_find_wrapping_increment(std.u64.MAX) == 0
+    let live = editor_find_cache_key_new(7, 11, "needle", true, false)
+    assert editor_find_pending_task_reusable(.Some(editor_find_cache_key_new(7, 11, "needle", true, false)), true, live)
+    assert !editor_find_pending_task_reusable(.Some(editor_find_cache_key_new(8, 11, "needle", true, false)), true, live)
+    assert !editor_find_pending_task_reusable(.None, true, live)
+    assert !editor_find_pending_task_reusable(.Some(editor_find_cache_key_new(7, 11, "needle", true, false)), false, live)
+}

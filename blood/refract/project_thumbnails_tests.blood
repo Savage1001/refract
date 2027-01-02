@@ -1,0 +1,1760 @@
+namespace refract
+
+test "ports project thumbnail scan queue ordering and deduplication" {
+    let queue = project_thumbnail_scan_queue(["a", "b", "c"], ["b", "c"], ["c", "missing", "a", "c"])
+    assert queue.len() == 3 && queue[0] == "c" && queue[1] == "a" && queue[2] == "b"
+    let visible_first = project_thumbnail_scan_queue(["a", "b", "c"], ["b", "a", "b"], [])
+    assert visible_first.len() == 3 && visible_first[0] == "b" && visible_first[1] == "a" && visible_first[2] == "c"
+    let empty = project_thumbnail_scan_queue([], [], [])
+    assert empty.is_empty()
+}
+
+priv fn project_thumbnail_test_state() -> ProjectThumbnailScanState {
+    ProjectThumbnailScanState {
+        next: 0,
+        entries: std.Set<str>.new(),
+        pending: std.Map<u64, ProjectThumbnailOutcome>.new(),
+    }
+}
+
+test "ports project thumbnail scan acceptance prefix and cap" {
+    let state = project_thumbnail_test_state()
+    let later = project_thumbnail_scan_accept(mut state, 1, .Present("b"))
+    assert later.admitted && !later.closed && later.enqueue_count == 0 && later.batch.is_empty()
+    assert state.next == 0 && state.pending.len() == 1
+    let first = project_thumbnail_scan_accept(mut state, 0, .Missing)
+    assert first.admitted && !first.closed && first.enqueue_count == 2
+    assert first.batch.len() == 1 && first.batch[0] == "b"
+    assert state.next == 2 && state.entries.contains_str("b") && state.pending.len() == 0
+    let stale = project_thumbnail_scan_accept(mut state, 1, .Present("stale"))
+    assert !stale.admitted && !stale.closed && stale.enqueue_count == 0 && stale.batch.is_empty()
+    assert state.next == 2
+    let capped = project_thumbnail_test_state()
+    let index: u64 = 0
+    while index < PROJECT_THUMBNAIL_MAX_ENTRIES {
+        capped.entries.insert_str_view(std.text.show(index))
+        index += 1
+    }
+    let rejected = project_thumbnail_scan_accept(mut capped, 0, .Present("new"))
+    assert !rejected.admitted && !rejected.closed && rejected.enqueue_count == 0 && rejected.batch.is_empty()
+    assert capped.pending.len() == 0
+}
+
+test "ports project thumbnail scan drop and current-scan identity data" {
+    assert project_thumbnail_scan_drop_projection(true)
+    assert !project_thumbnail_scan_drop_projection(false)
+    assert project_thumbnail_is_current_scan_projection(true, true)
+    assert !project_thumbnail_is_current_scan_projection(false, true)
+    assert !project_thumbnail_is_current_scan_projection(true, false)
+    assert !project_thumbnail_is_current_scan_projection(false, false)
+}
+
+test "ports project thumbnail scan replacement and drop-cancellation identity projections" {
+    let replaced = project_thumbnail_scan_replacement_projection(true, true, true)
+    assert replaced.drop_cancel_requested && replaced.replacement_installed && replaced.current_identity
+    let no_previous = project_thumbnail_scan_replacement_projection(false, true, true)
+    assert !no_previous.drop_cancel_requested && no_previous.replacement_installed && no_previous.current_identity
+    let no_replacement = project_thumbnail_scan_replacement_projection(true, false, true)
+    assert no_replacement.drop_cancel_requested && !no_replacement.replacement_installed
+        && !no_replacement.current_identity
+    let stale = project_thumbnail_scan_replacement_projection(true, true, false)
+    assert stale.drop_cancel_requested && stale.replacement_installed && !stale.current_identity
+}
+
+test "ports project thumbnail refresh selection and project-result gates" {
+    assert project_thumbnail_refresh_gate_projection(false, true)
+    assert !project_thumbnail_refresh_gate_projection(true, true)
+    assert !project_thumbnail_refresh_gate_projection(false, false)
+    assert !project_thumbnail_refresh_gate_projection(true, false)
+}
+
+test "ports project thumbnail refresh existing-entry and migration selection" {
+    let reused_pending = project_thumbnail_refresh_existing_projection(true, true, false)
+    assert reused_pending.reuse_existing && !reused_pending.load_cache && reused_pending.migrated_from_legacy
+    let reused_clean = project_thumbnail_refresh_existing_projection(true, false, true)
+    assert reused_clean.reuse_existing && !reused_clean.load_cache && !reused_clean.migrated_from_legacy
+    let loaded_pending = project_thumbnail_refresh_existing_projection(false, true, true)
+    assert !loaded_pending.reuse_existing && loaded_pending.load_cache && loaded_pending.migrated_from_legacy
+    let loaded_clean = project_thumbnail_refresh_existing_projection(false, false, false)
+    assert !loaded_clean.reuse_existing && loaded_clean.load_cache && !loaded_clean.migrated_from_legacy
+}
+
+test "ports project thumbnail refresh cache-load cancellation guard data" {
+    let published = project_thumbnail_cache_load_guard_projection(true, false, false)
+    assert published.publish_cached && !published.cancelled_before_publish
+    let cancelled = project_thumbnail_cache_load_guard_projection(true, true, false)
+    assert !cancelled.publish_cached && cancelled.cancelled_before_publish
+    let not_loaded = project_thumbnail_cache_load_guard_projection(false, true, false)
+    assert !not_loaded.publish_cached && !not_loaded.cancelled_before_publish
+}
+
+test "ports project thumbnail cache-load publish update and notification gates" {
+    let applied = project_thumbnail_cache_load_guard_projection(true, false, false)
+    assert applied.update_attempted && applied.publish_applied && applied.notify_requested
+    let failed = project_thumbnail_cache_load_guard_projection(true, false, true)
+    assert failed.update_attempted && failed.publish_cached
+        && !failed.publish_applied && !failed.notify_requested
+    let cancelled = project_thumbnail_cache_load_guard_projection(true, true, false)
+    assert !cancelled.update_attempted && !cancelled.publish_applied
+        && !cancelled.notify_requested && cancelled.cancelled_before_publish
+    let not_loaded = project_thumbnail_cache_load_guard_projection(false, false, true)
+    assert !not_loaded.update_attempted && !not_loaded.publish_applied && !not_loaded.notify_requested
+}
+
+test "ports project thumbnail refresh loop update-failure and stop gates" {
+    let active = project_thumbnail_refresh_loop_projection(true, false, false, false)
+    assert active.update_attempted && !active.cancel_on_error && !active.stop && active.commit_gate
+    let failed = project_thumbnail_refresh_loop_projection(true, true, false, false)
+    assert failed.update_attempted && failed.cancel_on_error && failed.stop && !failed.commit_gate
+    let no_batch = project_thumbnail_refresh_loop_projection(false, true, false, false)
+    assert !no_batch.update_attempted && !no_batch.cancel_on_error && !no_batch.stop && no_batch.commit_gate
+    let capped = project_thumbnail_refresh_loop_projection(true, false, true, false)
+    assert capped.update_attempted && !capped.cancel_on_error && capped.stop && capped.commit_gate
+    let cancelled = project_thumbnail_refresh_loop_projection(true, false, false, true)
+    assert cancelled.update_attempted && !cancelled.cancel_on_error && cancelled.stop && !cancelled.commit_gate
+}
+
+test "ports project thumbnail streamed-merge current-scan and notification gates" {
+    let applied = project_thumbnail_streamed_merge_projection(true, true, false)
+    assert applied.merge_applied && applied.notify_requested && !applied.cancel_on_update_error
+    let stale = project_thumbnail_streamed_merge_projection(true, false, false)
+    assert !stale.merge_applied && !stale.notify_requested && !stale.cancel_on_update_error
+    let failed = project_thumbnail_streamed_merge_projection(true, true, true)
+    assert !failed.merge_applied && !failed.notify_requested && failed.cancel_on_update_error
+    let no_batch = project_thumbnail_streamed_merge_projection(false, true, true)
+    assert !no_batch.merge_applied && !no_batch.notify_requested && !no_batch.cancel_on_update_error
+    let stale_failed = project_thumbnail_streamed_merge_projection(true, false, true)
+    assert !stale_failed.merge_applied && !stale_failed.notify_requested && stale_failed.cancel_on_update_error
+}
+
+test "ports project thumbnail worker cancellation and result-send gates" {
+    let active = project_thumbnail_worker_gate_projection(false, false, false)
+    assert active.load && active.send && !active.stopped
+    let cancelled = project_thumbnail_worker_gate_projection(true, false, false)
+    assert !cancelled.load && !cancelled.send && cancelled.stopped
+    let closed = project_thumbnail_worker_gate_projection(false, true, false)
+    assert !closed.load && !closed.send && closed.stopped
+    let send_error = project_thumbnail_worker_gate_projection(false, false, true)
+    assert send_error.load && !send_error.send && send_error.stopped
+}
+
+test "ports project thumbnail worker cached-outcome fallback and miss reporting" {
+    let fallback = project_thumbnail_worker_outcome_projection(true, true, false)
+    assert fallback.cached_fallback && fallback.outcome_present
+        && !fallback.report_miss && fallback.send_attempted
+    let missing = project_thumbnail_worker_outcome_projection(false, true, false)
+    assert !missing.cached_fallback && !missing.outcome_present
+        && missing.report_miss && missing.send_attempted
+    let loaded = project_thumbnail_worker_outcome_projection(false, false, true)
+    assert !loaded.cached_fallback && loaded.outcome_present
+        && !loaded.report_miss && loaded.send_attempted
+    let loaded_miss = project_thumbnail_worker_outcome_projection(false, false, false)
+    assert !loaded_miss.cached_fallback && !loaded_miss.outcome_present
+        && loaded_miss.report_miss && loaded_miss.send_attempted
+    let loaded_with_cached = project_thumbnail_worker_outcome_projection(true, false, true)
+    assert !loaded_with_cached.cached_fallback && loaded_with_cached.outcome_present
+        && !loaded_with_cached.report_miss && loaded_with_cached.send_attempted
+}
+
+test "ports project thumbnail worker wakeup and join gate projections" {
+    let joined = project_thumbnail_worker_wake_projection(true, true, 3)
+    assert joined.receive_dropped && joined.jobs_dropped && joined.wake_requested
+        && joined.join_attempted && joined.join_count == 3
+    let receive_missing = project_thumbnail_worker_wake_projection(false, true, 3)
+    assert !receive_missing.receive_dropped && receive_missing.jobs_dropped
+        && !receive_missing.wake_requested && !receive_missing.join_attempted
+        && receive_missing.join_count == 0
+    let jobs_missing = project_thumbnail_worker_wake_projection(true, false, 3)
+    assert jobs_missing.receive_dropped && !jobs_missing.jobs_dropped
+        && !jobs_missing.wake_requested && !jobs_missing.join_attempted
+        && jobs_missing.join_count == 0
+    let empty = project_thumbnail_worker_wake_projection(true, true, 0)
+    assert empty.receive_dropped && empty.jobs_dropped && empty.wake_requested
+        && !empty.join_attempted && empty.join_count == 0
+}
+
+test "ports project thumbnail stamp normalization and reuse" {
+    let current = project_thumbnail_stamp_from_modified(false, 1_700_000_000, 123, 456)
+    assert current.mtime_secs == 1_700_000_000 && current.mtime_nanos == 123 && current.byte_len == 456
+    let before_whole = project_thumbnail_stamp_from_modified(true, 10, 0, 456)
+    assert before_whole.mtime_secs == -10 && before_whole.mtime_nanos == 0 && before_whole.byte_len == 456
+    let before_nanos = project_thumbnail_stamp_from_modified(true, 10, 250, 456)
+    assert before_nanos.mtime_secs == -11 && before_nanos.mtime_nanos == 999_999_750 && before_nanos.byte_len == 456
+    let record = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+    let same = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+    let reused = project_thumbnail_with_stamp_projection(record, same)
+    assert reused.reused && reused.stamp.mtime_secs == 20 && reused.stamp.mtime_nanos == 30 && reused.stamp.byte_len == 40
+    let changed = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 41 }
+    let replaced = project_thumbnail_with_stamp_projection(record, changed)
+    assert !replaced.reused && replaced.stamp.mtime_secs == 20 && replaced.stamp.mtime_nanos == 30 && replaced.stamp.byte_len == 41
+}
+
+test "ports project thumbnail PDF stamp path and symlink gates" {
+    let expected = std.path.join(
+        std.path.join(std.path.join("root", "a"), ".refract-build"),
+        "main.pdf"
+    )
+    assert project_thumbnail_pdf_stamp_path("root", "a") == expected
+    assert project_thumbnail_pdf_stamp_gate_projection(true, true, true, false, true, true, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(false, true, true, false, true, true, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(true, false, true, false, true, true, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(true, true, false, false, true, true, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(true, true, true, true, true, true, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(true, true, true, false, false, true, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(true, true, true, false, true, false, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(true, true, true, false, true, true, true)
+}
+
+test "ports project thumbnail load reuse and cancellation data" {
+    let cached = project_thumbnail_load_projection(true, true, true, true, true, false)
+    assert cached.cached_stamp_reuse && !cached.pdf_missing && !cached.digest_reuse
+        && !cached.fallback_stamp && !cached.cancelled_before_render && !cached.render_gate
+    let missing = project_thumbnail_load_projection(true, false, false, false, false, false)
+    assert !missing.cached_stamp_reuse && missing.pdf_missing && !missing.digest_reuse
+        && !missing.fallback_stamp && !missing.cancelled_before_render && !missing.render_gate
+    let digest = project_thumbnail_load_projection(true, false, false, true, true, true)
+    assert !digest.cached_stamp_reuse && !digest.pdf_missing && digest.digest_reuse
+        && digest.fallback_stamp && !digest.cancelled_before_render && !digest.render_gate
+    let cancelled = project_thumbnail_load_projection(true, true, false, true, false, true)
+    assert !cancelled.cached_stamp_reuse && !cancelled.pdf_missing && !cancelled.digest_reuse
+        && !cancelled.fallback_stamp && cancelled.cancelled_before_render && !cancelled.render_gate
+    let render = project_thumbnail_load_projection(false, false, false, true, false, false)
+    assert !render.cached_stamp_reuse && !render.pdf_missing && !render.digest_reuse
+        && render.fallback_stamp && !render.cancelled_before_render && render.render_gate
+}
+
+test "ports project thumbnail Windows raster guard dispatch and encoding-scope data" {
+    let dispatched = project_thumbnail_windows_raster_projection(true, false, false)
+    assert !dispatched.poison_recovered && !dispatched.cancelled_before_dispatch
+        && !dispatched.interrupted && dispatched.dispatch_gate && dispatched.encode_scope_unlocked
+    let poisoned = project_thumbnail_windows_raster_projection(true, true, false)
+    assert poisoned.poison_recovered && !poisoned.cancelled_before_dispatch
+        && !poisoned.interrupted && poisoned.dispatch_gate && poisoned.encode_scope_unlocked
+    let cancelled = project_thumbnail_windows_raster_projection(true, false, true)
+    assert !cancelled.poison_recovered && cancelled.cancelled_before_dispatch
+        && cancelled.interrupted && !cancelled.dispatch_gate && !cancelled.encode_scope_unlocked
+    let no_guard = project_thumbnail_windows_raster_projection(false, true, false)
+    assert !no_guard.poison_recovered && !no_guard.cancelled_before_dispatch
+        && !no_guard.interrupted && !no_guard.dispatch_gate && !no_guard.encode_scope_unlocked
+}
+
+test "ports project thumbnail worker and enqueue numeric data" {
+    assert PROJECT_THUMBNAIL_MAX_WORKERS == 4
+    assert PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD == 16
+    assert PROJECT_THUMBNAIL_CHANNEL_CAPACITY == 8
+    assert PROJECT_THUMBNAIL_BATCH_SIZE == 4
+    assert project_thumbnail_worker_count(2) == 2
+    assert project_thumbnail_worker_count(9) == 4
+    let initial = project_thumbnail_scan_enqueue_projection(20, PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD, false)
+    assert initial.admitted == 16 && !initial.closed
+    let exhausted = project_thumbnail_scan_enqueue_projection(4, PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD, false)
+    assert exhausted.admitted == 4 && exhausted.closed
+    let closed = project_thumbnail_scan_enqueue_projection(20, PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD, true)
+    assert closed.admitted == 0 && !closed.closed
+    let empty = project_thumbnail_scan_enqueue_projection(0, PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD, false)
+    assert empty.admitted == 0 && empty.closed
+}
+
+priv fn project_thumbnail_test_cache_record(
+    id: str,
+    stamp: ProjectThumbnailStamp,
+    pdf: str,
+    png: str
+) -> ProjectThumbnailCacheRecord {
+    return ProjectThumbnailCacheRecord {
+        id: id.clone(),
+        digest: std.hash.blake3(pdf),
+        png_digest: std.hash.blake3(png),
+        stamp: stamp,
+    }
+}
+
+test "ports project thumbnail cache record and legacy migration data" {
+    assert project_thumbnail_cache_id_valid("project-id_2")
+    assert !project_thumbnail_cache_id_valid("")
+    assert !project_thumbnail_cache_id_valid("bad id")
+    assert !project_thumbnail_cache_id_valid("bad/id")
+    let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+    let previous = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    previous.insert("a", project_thumbnail_test_cache_record("a", stamp, "pdf", "png"))
+    let current = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    current.insert("a", project_thumbnail_test_cache_record("a", stamp, "pdf", "png"))
+    assert !project_thumbnail_cache_changed_projection(previous, current)
+    let changed_stamp = ProjectThumbnailStamp { mtime_secs: 21, mtime_nanos: 30, byte_len: 40 }
+    let current = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    current.insert("a", project_thumbnail_test_cache_record("a", changed_stamp, "pdf", "png"))
+    assert project_thumbnail_cache_changed_projection(previous, current)
+    let current = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    current.insert("b", project_thumbnail_test_cache_record("b", stamp, "pdf", "png"))
+    assert project_thumbnail_cache_changed_projection(previous, current)
+    assert project_thumbnail_should_save_projection(true, false)
+    assert project_thumbnail_should_save_projection(false, true)
+    assert !project_thumbnail_should_save_projection(false, false)
+    assert project_thumbnail_png_write_projection(true, false, false, true)
+    assert project_thumbnail_png_write_projection(false, false, false, true)
+    assert project_thumbnail_png_write_projection(false, true, true, true)
+    assert project_thumbnail_png_write_projection(false, true, false, false)
+    assert !project_thumbnail_png_write_projection(false, true, false, true)
+    let split = project_thumbnail_load_cache_projection(true, true)
+    assert split.split_reused && !split.legacy_fallback && !split.migrated_from_legacy
+    let legacy = project_thumbnail_load_cache_projection(false, true)
+    assert !legacy.split_reused && legacy.legacy_fallback && legacy.migrated_from_legacy
+    let empty = project_thumbnail_load_cache_projection(false, false)
+    assert !empty.split_reused && empty.legacy_fallback && !empty.migrated_from_legacy
+}
+
+test "ports project thumbnail split cache index open decode failure data" {
+    let succeeded = project_thumbnail_split_index_open_decode_failure_projection(0, 0)
+    assert succeeded.valid && succeeded.open_attempted && succeeded.open_succeeded
+        && succeeded.decode_attempted && succeeded.decode_succeeded
+        && succeeded.split_present && !succeeded.index_rejected
+    let open_failed = project_thumbnail_split_index_open_decode_failure_projection(1, 0)
+    assert open_failed.valid && open_failed.open_attempted && !open_failed.open_succeeded
+        && !open_failed.decode_attempted && !open_failed.decode_succeeded
+        && !open_failed.split_present && open_failed.index_rejected
+    let decode_failed = project_thumbnail_split_index_open_decode_failure_projection(0, 1)
+    assert decode_failed.valid && decode_failed.open_succeeded && decode_failed.decode_attempted
+        && !decode_failed.decode_succeeded && !decode_failed.split_present
+        && decode_failed.index_rejected
+    let both_failed = project_thumbnail_split_index_open_decode_failure_projection(1, 1)
+    assert both_failed.valid && both_failed.index_rejected && !both_failed.split_present
+    let invalid_open = project_thumbnail_split_index_open_decode_failure_projection(2, 0)
+    assert !invalid_open.valid && !invalid_open.open_attempted && !invalid_open.open_succeeded
+        && !invalid_open.decode_attempted && !invalid_open.split_present
+        && !invalid_open.index_rejected
+    let invalid_decode = project_thumbnail_split_index_open_decode_failure_projection(0, 2)
+    assert !invalid_decode.valid && !invalid_decode.open_attempted && !invalid_decode.decode_attempted
+        && !invalid_decode.split_present && !invalid_decode.index_rejected
+    let other_invalid = project_thumbnail_split_index_open_decode_failure_projection(99, 99)
+    assert !other_invalid.valid && !other_invalid.open_attempted && !other_invalid.decode_attempted
+        && !other_invalid.split_present && !other_invalid.index_rejected
+}
+
+test "ports project thumbnail legacy cache record filter and PNG decode error data" {
+    let decoded = project_thumbnail_legacy_record_filter_projection(true, 0)
+    assert decoded.valid && decoded.id_gate && decoded.decode_attempted
+        && decoded.decode_succeeded && !decoded.decode_failed
+    let invalid_id = project_thumbnail_legacy_record_filter_projection(false, 0)
+    assert invalid_id.valid && !invalid_id.id_gate && !invalid_id.decode_attempted
+        && !invalid_id.decode_succeeded && !invalid_id.decode_failed
+    let decode_failed = project_thumbnail_legacy_record_filter_projection(true, 1)
+    assert decode_failed.valid && decode_failed.id_gate && decode_failed.decode_attempted
+        && !decode_failed.decode_succeeded && decode_failed.decode_failed
+    let invalid_id_decode_failed = project_thumbnail_legacy_record_filter_projection(false, 1)
+    assert invalid_id_decode_failed.valid && !invalid_id_decode_failed.id_gate
+        && !invalid_id_decode_failed.decode_attempted && !invalid_id_decode_failed.decode_failed
+    let invalid_role = project_thumbnail_legacy_record_filter_projection(true, 2)
+    assert !invalid_role.valid && !invalid_role.id_gate && !invalid_role.decode_attempted
+        && !invalid_role.decode_succeeded && !invalid_role.decode_failed
+    let other_invalid = project_thumbnail_legacy_record_filter_projection(false, 99)
+    assert !other_invalid.valid && !other_invalid.id_gate && !other_invalid.decode_attempted
+        && !other_invalid.decode_succeeded && !other_invalid.decode_failed
+}
+
+test "ports project thumbnail legacy cache open decode fallback data" {
+    let succeeded = project_thumbnail_legacy_open_decode_fallback_projection(0, 0)
+    assert succeeded.valid && succeeded.open_attempted && succeeded.open_succeeded
+        && succeeded.decode_attempted && succeeded.decode_succeeded
+        && !succeeded.records_defaulted && !succeeded.entries_empty
+    let open_failed = project_thumbnail_legacy_open_decode_fallback_projection(1, 0)
+    assert open_failed.valid && open_failed.open_attempted && !open_failed.open_succeeded
+        && !open_failed.decode_attempted && !open_failed.decode_succeeded
+        && open_failed.records_defaulted && open_failed.entries_empty
+    let decode_failed = project_thumbnail_legacy_open_decode_fallback_projection(0, 1)
+    assert decode_failed.valid && decode_failed.open_succeeded && decode_failed.decode_attempted
+        && !decode_failed.decode_succeeded && decode_failed.records_defaulted
+        && decode_failed.entries_empty
+    let both_failed = project_thumbnail_legacy_open_decode_fallback_projection(1, 1)
+    assert both_failed.valid && both_failed.records_defaulted && both_failed.entries_empty
+    let invalid_open = project_thumbnail_legacy_open_decode_fallback_projection(2, 0)
+    assert !invalid_open.valid && !invalid_open.open_attempted && !invalid_open.open_succeeded
+        && !invalid_open.decode_attempted && !invalid_open.records_defaulted
+        && !invalid_open.entries_empty
+    let invalid_decode = project_thumbnail_legacy_open_decode_fallback_projection(0, 2)
+    assert !invalid_decode.valid && !invalid_decode.open_attempted && !invalid_decode.decode_attempted
+        && !invalid_decode.records_defaulted && !invalid_decode.entries_empty
+    let other_invalid = project_thumbnail_legacy_open_decode_fallback_projection(99, 99)
+    assert !other_invalid.valid && !other_invalid.open_attempted && !other_invalid.decode_attempted
+        && !other_invalid.records_defaulted && !other_invalid.entries_empty
+}
+
+test "ports project thumbnail cache load record cap and PNG size gate data" {
+    let records: Vec<str> = []
+    let index: u64 = 0
+    while index <= PROJECT_THUMBNAIL_MAX_ENTRIES {
+        records.push(std.text.show(index))
+        index += 1
+    }
+    let capped = project_thumbnail_cache_load_record_cap_projection(records)
+    assert capped.len() == PROJECT_THUMBNAIL_MAX_ENTRIES
+        && capped[59] == "59" && !capped.contains("60")
+    let empty: Vec<str> = []
+    assert project_thumbnail_cache_load_record_cap_projection(empty).is_empty()
+    let small = project_thumbnail_cache_load_png_gate_projection(true, true, true, 10, true)
+    assert small.path_gate && small.open_attempted && small.open_gate
+        && small.metadata_attempted && small.metadata_gate && small.size_gate
+        && small.read_attempted && small.read_gate && !small.oversize_skipped
+    let exact = project_thumbnail_cache_load_png_gate_projection(
+        true, true, true, PROJECT_THUMBNAIL_MAX_PNG_BYTES, true
+    )
+    assert exact.size_gate && exact.read_attempted && !exact.oversize_skipped
+    let oversize = project_thumbnail_cache_load_png_gate_projection(
+        true, true, true, PROJECT_THUMBNAIL_MAX_PNG_BYTES + 1, true
+    )
+    assert oversize.path_gate && oversize.open_gate && oversize.metadata_gate
+        && oversize.oversize_skipped && !oversize.size_gate
+        && !oversize.read_attempted && !oversize.read_gate
+    let missing_open = project_thumbnail_cache_load_png_gate_projection(true, false, true, 10, true)
+    assert missing_open.path_gate && missing_open.open_attempted && !missing_open.open_gate
+        && !missing_open.metadata_attempted && !missing_open.size_gate
+        && !missing_open.read_attempted
+    let missing_metadata = project_thumbnail_cache_load_png_gate_projection(true, true, false, 10, true)
+    assert missing_metadata.metadata_attempted && !missing_metadata.metadata_gate
+        && !missing_metadata.size_gate && !missing_metadata.read_attempted
+    let invalid_id = project_thumbnail_cache_load_png_gate_projection(false, true, true, 10, true)
+    assert !invalid_id.path_gate && !invalid_id.open_attempted && !invalid_id.open_gate
+        && !invalid_id.metadata_attempted && !invalid_id.size_gate
+    let read_failure = project_thumbnail_cache_load_png_gate_projection(true, true, true, 10, false)
+    assert read_failure.read_attempted && !read_failure.read_gate
+}
+
+test "ports project thumbnail cache dir path selection data" {
+    let nested = project_thumbnail_cache_dir_selection_projection(1, "profile", 1, "stem")
+    assert nested.valid && nested.parent_gate && nested.stem_gate
+        && !nested.parent_default && !nested.stem_default && nested.join_attempted
+        && nested.cache_dir == std.path.join("profile", "stem")
+    let absent = project_thumbnail_cache_dir_selection_projection(0, "", 0, "")
+    assert absent.valid && !absent.parent_gate && !absent.stem_gate
+        && absent.parent_default && absent.stem_default && absent.join_attempted
+        && absent.cache_dir == std.path.join(".", "thumbnails")
+    let empty = project_thumbnail_cache_dir_selection_projection(2, "", 2, "")
+    assert empty.valid && empty.parent_default && empty.stem_default
+        && empty.join_attempted && empty.cache_dir == std.path.join(".", "thumbnails")
+    let non_utf8 = project_thumbnail_cache_dir_selection_projection(1, "profile", 3, "")
+    assert non_utf8.valid && non_utf8.parent_gate && !non_utf8.stem_gate
+        && !non_utf8.parent_default && non_utf8.stem_default && non_utf8.join_attempted
+        && non_utf8.cache_dir == std.path.join("profile", "thumbnails")
+    let invalid_parent = project_thumbnail_cache_dir_selection_projection(3, "profile", 1, "stem")
+    assert !invalid_parent.valid && !invalid_parent.parent_gate && !invalid_parent.stem_gate
+        && !invalid_parent.parent_default && !invalid_parent.stem_default
+        && !invalid_parent.join_attempted && invalid_parent.cache_dir.is_empty()
+    let invalid_stem = project_thumbnail_cache_dir_selection_projection(1, "profile", 99, "stem")
+    assert !invalid_stem.valid && !invalid_stem.parent_gate && !invalid_stem.stem_gate
+        && !invalid_stem.parent_default && !invalid_stem.stem_default
+        && !invalid_stem.join_attempted && invalid_stem.cache_dir.is_empty()
+}
+
+test "ports project thumbnail PNG acceptance data" {
+    let accepted = project_thumbnail_png_accept_projection(true, true)
+    assert accepted.digest_match && accepted.decode_gate && accepted.accepted
+    let mismatch = project_thumbnail_png_accept_projection(false, true)
+    assert !mismatch.digest_match && !mismatch.decode_gate && !mismatch.accepted
+    let no_decode = project_thumbnail_png_accept_projection(true, false)
+    assert no_decode.digest_match && no_decode.decode_gate && !no_decode.accepted
+    let neither = project_thumbnail_png_accept_projection(false, false)
+    assert !neither.digest_match && !neither.decode_gate && !neither.accepted
+}
+
+test "ports project thumbnail cache save sync mode data" {
+    let png = project_thumbnail_cache_sync_mode_projection(0)
+    assert !png.sync_all && !png.commit_point && png.valid
+    let index = project_thumbnail_cache_sync_mode_projection(1)
+    assert index.sync_all && index.commit_point && index.valid
+    let invalid = project_thumbnail_cache_sync_mode_projection(2)
+    assert !invalid.sync_all && !invalid.commit_point && !invalid.valid
+    let other_invalid = project_thumbnail_cache_sync_mode_projection(99)
+    assert !other_invalid.sync_all && !other_invalid.commit_point && !other_invalid.valid
+}
+
+test "ports project thumbnail cache save index serialization failure data" {
+    let succeeded = project_thumbnail_index_serialization_projection(0)
+    assert succeeded.valid && succeeded.serialized && !succeeded.error_propagated
+        && !succeeded.index_write_blocked && !succeeded.removals_blocked
+    let failed = project_thumbnail_index_serialization_projection(1)
+    assert failed.valid && !failed.serialized && failed.error_propagated
+        && failed.index_write_blocked && failed.removals_blocked
+    let invalid = project_thumbnail_index_serialization_projection(2)
+    assert !invalid.valid && !invalid.serialized && !invalid.error_propagated
+        && !invalid.index_write_blocked && !invalid.removals_blocked
+    let other_invalid = project_thumbnail_index_serialization_projection(99)
+    assert !other_invalid.valid && !other_invalid.serialized && !other_invalid.error_propagated
+        && !other_invalid.index_write_blocked && !other_invalid.removals_blocked
+}
+
+test "ports project thumbnail cache save ordering data" {
+    let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+    let projects: Vec<str> = ["a", "missing", "b", "c"]
+    let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    entries.insert("a", project_thumbnail_test_cache_record("a", stamp, "pdf", "png"))
+    entries.insert("b", project_thumbnail_test_cache_record("b", stamp, "pdf", "png"))
+    entries.insert("c", project_thumbnail_test_cache_record("c", stamp, "pdf", "png"))
+    let ordered = project_thumbnail_cache_save_order_projection(projects, entries, true)
+    assert ordered.len() == 3 && ordered[0] == "a" && ordered[1] == "b" && ordered[2] == "c"
+    let projects: Vec<str> = ["a", "b"]
+    let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    entries.insert("a", project_thumbnail_test_cache_record("a", stamp, "pdf", "png"))
+    entries.insert("b", project_thumbnail_test_cache_record("b", stamp, "pdf", "png"))
+    let no_paths = project_thumbnail_cache_save_order_projection(projects, entries, false)
+    assert no_paths.is_empty()
+    let projects: Vec<str> = []
+    let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    let index: u64 = 0
+    while index <= PROJECT_THUMBNAIL_MAX_ENTRIES {
+        let id = std.text.show(index)
+        projects.push(id.clone())
+        entries.insert(id.clone(), project_thumbnail_test_cache_record(id, stamp, "pdf", "png"))
+        index += 1
+    }
+    let capped = project_thumbnail_cache_save_order_projection(projects, entries, true)
+    assert capped.len() == PROJECT_THUMBNAIL_MAX_ENTRIES
+}
+
+test "ports project thumbnail cache save read dir error data" {
+    let succeeded = project_thumbnail_read_dir_error_projection(0)
+    assert succeeded.valid && succeeded.read_dir_succeeded && !succeeded.ignored_error
+        && succeeded.cleanup_attempted
+    let failed = project_thumbnail_read_dir_error_projection(1)
+    assert failed.valid && !failed.read_dir_succeeded && failed.ignored_error
+        && !failed.cleanup_attempted
+    let invalid = project_thumbnail_read_dir_error_projection(2)
+    assert !invalid.valid && !invalid.read_dir_succeeded && !invalid.ignored_error
+        && !invalid.cleanup_attempted
+    let other_invalid = project_thumbnail_read_dir_error_projection(99)
+    assert !other_invalid.valid && !other_invalid.read_dir_succeeded && !other_invalid.ignored_error
+        && !other_invalid.cleanup_attempted
+}
+
+test "ports project thumbnail cache save directory entry error data" {
+    let valid_entry = project_thumbnail_directory_entry_error_projection(0)
+    assert valid_entry.valid && valid_entry.entry_considered && !valid_entry.ignored_error
+    let failed = project_thumbnail_directory_entry_error_projection(1)
+    assert failed.valid && !failed.entry_considered && failed.ignored_error
+    let invalid = project_thumbnail_directory_entry_error_projection(2)
+    assert !invalid.valid && !invalid.entry_considered && !invalid.ignored_error
+    let other_invalid = project_thumbnail_directory_entry_error_projection(99)
+    assert !other_invalid.valid && !other_invalid.entry_considered && !other_invalid.ignored_error
+}
+
+test "ports project thumbnail cache save current ID set data" {
+    let ordered: Vec<str> = ["a", "b", "a"]
+    let current = project_thumbnail_current_id_set_projection(ordered)
+    assert current.len() == 2 && current.contains_str("a") && current.contains_str("b")
+    let empty: Vec<str> = []
+    let empty_current = project_thumbnail_current_id_set_projection(empty)
+    assert empty_current.len() == 0 && !empty_current.contains_str("a")
+    let single: Vec<str> = ["old-id"]
+    let single_current = project_thumbnail_current_id_set_projection(single)
+    assert single_current.len() == 1 && single_current.contains_str("old-id")
+        && !single_current.contains_str("new-id")
+}
+
+test "ports project thumbnail cache save directory-create error data" {
+    let succeeded = project_thumbnail_cache_create_dir_error_projection(0)
+    assert succeeded.valid && succeeded.directory_created && !succeeded.error_propagated
+        && !succeeded.png_writes_blocked && !succeeded.index_write_blocked
+        && !succeeded.removals_blocked
+    let failed = project_thumbnail_cache_create_dir_error_projection(1)
+    assert failed.valid && !failed.directory_created && failed.error_propagated
+        && failed.png_writes_blocked && failed.index_write_blocked && failed.removals_blocked
+    let invalid = project_thumbnail_cache_create_dir_error_projection(2)
+    assert !invalid.valid && !invalid.directory_created && !invalid.error_propagated
+        && !invalid.png_writes_blocked && !invalid.index_write_blocked && !invalid.removals_blocked
+    let other_invalid = project_thumbnail_cache_create_dir_error_projection(99)
+    assert !other_invalid.valid && !other_invalid.directory_created
+        && !other_invalid.error_propagated && !other_invalid.png_writes_blocked
+        && !other_invalid.index_write_blocked && !other_invalid.removals_blocked
+}
+
+test "ports project thumbnail cache save PNG write error data" {
+    let skipped = project_thumbnail_cache_png_write_error_projection(false, true, false, true, 99)
+    assert !skipped.attempted && !skipped.png_write_succeeded && !skipped.error_propagated
+        && skipped.valid && !skipped.later_png_writes_blocked && !skipped.index_write_blocked
+        && !skipped.removals_blocked
+    let changed = project_thumbnail_cache_png_write_error_projection(false, true, true, true, 0)
+    assert changed.attempted && changed.png_write_succeeded && changed.valid
+        && !changed.error_propagated && !changed.later_png_writes_blocked
+        && !changed.index_write_blocked && !changed.removals_blocked
+    let rewrite_failed = project_thumbnail_cache_png_write_error_projection(true, true, false, true, 1)
+    assert rewrite_failed.attempted && !rewrite_failed.png_write_succeeded
+        && rewrite_failed.error_propagated && rewrite_failed.valid
+        && rewrite_failed.later_png_writes_blocked && rewrite_failed.index_write_blocked
+        && rewrite_failed.removals_blocked
+    let missing_failed = project_thumbnail_cache_png_write_error_projection(false, true, false, false, 1)
+    assert missing_failed.attempted && missing_failed.error_propagated && missing_failed.valid
+        && missing_failed.later_png_writes_blocked && missing_failed.index_write_blocked
+        && missing_failed.removals_blocked
+    let invalid = project_thumbnail_cache_png_write_error_projection(true, true, false, true, 2)
+    assert invalid.attempted && !invalid.valid && !invalid.png_write_succeeded
+        && !invalid.error_propagated && !invalid.later_png_writes_blocked
+        && !invalid.index_write_blocked && !invalid.removals_blocked
+    let other_invalid = project_thumbnail_cache_png_write_error_projection(true, true, false, true, 99)
+    assert other_invalid.attempted && !other_invalid.valid
+        && !other_invalid.png_write_succeeded && !other_invalid.error_propagated
+        && !other_invalid.later_png_writes_blocked && !other_invalid.index_write_blocked
+        && !other_invalid.removals_blocked
+}
+
+test "ports project thumbnail cache save index write error data" {
+    let succeeded = project_thumbnail_cache_index_write_error_projection(0)
+    assert succeeded.valid && succeeded.index_write_succeeded && !succeeded.error_propagated
+        && !succeeded.png_cleanup_blocked && !succeeded.legacy_removal_blocked
+    let failed = project_thumbnail_cache_index_write_error_projection(1)
+    assert failed.valid && !failed.index_write_succeeded && failed.error_propagated
+        && failed.png_cleanup_blocked && failed.legacy_removal_blocked
+    let invalid = project_thumbnail_cache_index_write_error_projection(2)
+    assert !invalid.valid && !invalid.index_write_succeeded && !invalid.error_propagated
+        && !invalid.png_cleanup_blocked && !invalid.legacy_removal_blocked
+    let other_invalid = project_thumbnail_cache_index_write_error_projection(99)
+    assert !other_invalid.valid && !other_invalid.index_write_succeeded
+        && !other_invalid.error_propagated && !other_invalid.png_cleanup_blocked
+        && !other_invalid.legacy_removal_blocked
+}
+
+test "ports project thumbnail cache save stale PNG decision data" {
+    let stale = project_thumbnail_stale_png_decision_projection(true, true, true, "old-id", false)
+    assert stale.considered && stale.valid_stem && !stale.current_present && stale.remove
+    let current = project_thumbnail_stale_png_decision_projection(true, true, true, "current-id", true)
+    assert current.considered && current.valid_stem && current.current_present && !current.remove
+    let non_png = project_thumbnail_stale_png_decision_projection(true, false, true, "old-id", false)
+    assert !non_png.considered && !non_png.valid_stem && !non_png.remove
+    let missing_stem = project_thumbnail_stale_png_decision_projection(true, true, false, "old-id", false)
+    assert !missing_stem.considered && !missing_stem.valid_stem && !missing_stem.remove
+    let invalid_stem = project_thumbnail_stale_png_decision_projection(true, true, true, "bad/id", false)
+    assert invalid_stem.considered && !invalid_stem.valid_stem && !invalid_stem.remove
+    let empty_stem = project_thumbnail_stale_png_decision_projection(true, true, true, "", false)
+    assert empty_stem.considered && !empty_stem.valid_stem && !empty_stem.remove
+    let no_read_dir = project_thumbnail_stale_png_decision_projection(false, true, true, "old-id", false)
+    assert !no_read_dir.considered && !no_read_dir.valid_stem && !no_read_dir.remove
+}
+
+test "ports project thumbnail cache save stale PNG removal error data" {
+    let skipped = project_thumbnail_stale_png_removal_error_projection(false, 99)
+    assert !skipped.attempted && !skipped.removed && !skipped.ignored_error && skipped.valid
+    let removed = project_thumbnail_stale_png_removal_error_projection(true, 0)
+    assert removed.attempted && removed.removed && !removed.ignored_error && removed.valid
+    let failed = project_thumbnail_stale_png_removal_error_projection(true, 1)
+    assert failed.attempted && !failed.removed && failed.ignored_error && failed.valid
+    let invalid = project_thumbnail_stale_png_removal_error_projection(true, 2)
+    assert invalid.attempted && !invalid.removed && !invalid.ignored_error && !invalid.valid
+    let other_invalid = project_thumbnail_stale_png_removal_error_projection(true, 99)
+    assert other_invalid.attempted && !other_invalid.removed && !other_invalid.ignored_error
+        && !other_invalid.valid
+}
+
+test "ports project thumbnail cache save legacy file removal decision data" {
+    let same_path = project_thumbnail_legacy_removal_decision_projection(false, 99)
+    assert !same_path.attempted && !same_path.succeeded && !same_path.not_found_ignored
+        && !same_path.error_propagated && same_path.valid
+    let removed = project_thumbnail_legacy_removal_decision_projection(true, 0)
+    assert removed.attempted && removed.succeeded && !removed.not_found_ignored
+        && !removed.error_propagated && removed.valid
+    let missing = project_thumbnail_legacy_removal_decision_projection(true, 1)
+    assert missing.attempted && !missing.succeeded && missing.not_found_ignored
+        && !missing.error_propagated && missing.valid
+    let failed = project_thumbnail_legacy_removal_decision_projection(true, 2)
+    assert failed.attempted && !failed.succeeded && !failed.not_found_ignored
+        && failed.error_propagated && failed.valid
+    let invalid = project_thumbnail_legacy_removal_decision_projection(true, 3)
+    assert invalid.attempted && !invalid.succeeded && !invalid.not_found_ignored
+        && !invalid.error_propagated && !invalid.valid
+}
+
+test "ports project thumbnail atomic write sync persist decision data" {
+    let early = project_thumbnail_atomic_write_sync_persist_projection(false, true, true, 0)
+    assert !early.sync_attempted && !early.persist_attempted && !early.persisted
+        && early.error_propagated && early.valid
+    let synced = project_thumbnail_atomic_write_sync_persist_projection(true, true, true, 0)
+    assert synced.sync_attempted && synced.persist_attempted && synced.persisted
+        && !synced.error_propagated && synced.valid
+    let sync_failed = project_thumbnail_atomic_write_sync_persist_projection(true, true, false, 0)
+    assert sync_failed.sync_attempted && !sync_failed.persist_attempted
+        && !sync_failed.persisted && sync_failed.error_propagated && sync_failed.valid
+    let synced_persist_failed = project_thumbnail_atomic_write_sync_persist_projection(true, true, true, 1)
+    assert synced_persist_failed.sync_attempted && synced_persist_failed.persist_attempted
+        && !synced_persist_failed.persisted && synced_persist_failed.error_propagated
+        && synced_persist_failed.valid
+    let no_sync = project_thumbnail_atomic_write_sync_persist_projection(true, false, false, 0)
+    assert !no_sync.sync_attempted && no_sync.persist_attempted && no_sync.persisted
+        && !no_sync.error_propagated && no_sync.valid
+    let persist_failed = project_thumbnail_atomic_write_sync_persist_projection(true, false, true, 1)
+    assert !persist_failed.sync_attempted && persist_failed.persist_attempted
+        && !persist_failed.persisted && persist_failed.error_propagated && persist_failed.valid
+    let invalid = project_thumbnail_atomic_write_sync_persist_projection(true, false, true, 2)
+    assert !invalid.sync_attempted && invalid.persist_attempted && !invalid.persisted
+        && !invalid.error_propagated && !invalid.valid
+    let ignored = project_thumbnail_atomic_write_sync_persist_projection(false, false, true, 99)
+    assert !ignored.sync_attempted && !ignored.persist_attempted && !ignored.persisted
+        && ignored.error_propagated && ignored.valid
+}
+
+test "ports project thumbnail atomic write parent selection decision data" {
+    let absent = project_thumbnail_atomic_parent_decision_projection(0)
+    assert !absent.parent_gate && absent.use_default && absent.valid
+    let present = project_thumbnail_atomic_parent_decision_projection(1)
+    assert present.parent_gate && !present.use_default && present.valid
+    let empty = project_thumbnail_atomic_parent_decision_projection(2)
+    assert !empty.parent_gate && empty.use_default && empty.valid
+    let invalid = project_thumbnail_atomic_parent_decision_projection(3)
+    assert !invalid.parent_gate && !invalid.use_default && !invalid.valid
+    let other_invalid = project_thumbnail_atomic_parent_decision_projection(99)
+    assert !other_invalid.parent_gate && !other_invalid.use_default && !other_invalid.valid
+}
+
+test "ports project thumbnail atomic write staging persist path data" {
+    let nested = project_thumbnail_atomic_staging_persist_path_projection(1, 1)
+    assert nested.valid && nested.staging_parent_gate && nested.persist_target_gate
+        && !nested.default_parent
+    let absent = project_thumbnail_atomic_staging_persist_path_projection(0, 1)
+    assert absent.valid && absent.staging_parent_gate && absent.persist_target_gate
+        && absent.default_parent
+    let empty = project_thumbnail_atomic_staging_persist_path_projection(2, 1)
+    assert empty.valid && empty.staging_parent_gate && empty.persist_target_gate
+        && empty.default_parent
+    let no_target = project_thumbnail_atomic_staging_persist_path_projection(1, 0)
+    assert no_target.valid && no_target.staging_parent_gate && !no_target.persist_target_gate
+        && !no_target.default_parent
+    let invalid_parent = project_thumbnail_atomic_staging_persist_path_projection(3, 1)
+    assert !invalid_parent.valid && !invalid_parent.staging_parent_gate
+        && !invalid_parent.persist_target_gate && !invalid_parent.default_parent
+    let invalid_target = project_thumbnail_atomic_staging_persist_path_projection(1, 2)
+    assert !invalid_target.valid && !invalid_target.staging_parent_gate
+        && !invalid_target.persist_target_gate && !invalid_target.default_parent
+    let other_invalid = project_thumbnail_atomic_staging_persist_path_projection(99, 99)
+    assert !other_invalid.valid && !other_invalid.staging_parent_gate
+        && !other_invalid.persist_target_gate && !other_invalid.default_parent
+}
+
+test "ports project thumbnail atomic write early step error data" {
+    let succeeded = project_thumbnail_atomic_early_step_projection(0)
+    assert succeeded.valid && !succeeded.error_propagated && !succeeded.later_steps_blocked
+        && !succeeded.create_dir_error && !succeeded.stage_error && !succeeded.write_error
+        && !succeeded.flush_error
+    let create_dir = project_thumbnail_atomic_early_step_projection(1)
+    assert create_dir.valid && create_dir.create_dir_error && create_dir.error_propagated
+        && create_dir.later_steps_blocked && !create_dir.stage_error && !create_dir.write_error
+        && !create_dir.flush_error
+    let stage = project_thumbnail_atomic_early_step_projection(2)
+    assert stage.valid && stage.stage_error && stage.error_propagated && stage.later_steps_blocked
+        && !stage.create_dir_error && !stage.write_error && !stage.flush_error
+    let write = project_thumbnail_atomic_early_step_projection(3)
+    assert write.valid && write.write_error && write.error_propagated && write.later_steps_blocked
+        && !write.create_dir_error && !write.stage_error && !write.flush_error
+    let flush = project_thumbnail_atomic_early_step_projection(4)
+    assert flush.valid && flush.flush_error && flush.error_propagated && flush.later_steps_blocked
+        && !flush.create_dir_error && !flush.stage_error && !flush.write_error
+    let invalid = project_thumbnail_atomic_early_step_projection(5)
+    assert !invalid.valid && !invalid.error_propagated && !invalid.later_steps_blocked
+        && !invalid.create_dir_error && !invalid.stage_error && !invalid.write_error
+        && !invalid.flush_error
+    let other_invalid = project_thumbnail_atomic_early_step_projection(99)
+    assert !other_invalid.valid && !other_invalid.error_propagated
+        && !other_invalid.later_steps_blocked
+}
+
+test "ports project thumbnail raster and decode limit data" {
+    assert PROJECT_THUMBNAIL_RASTER_LIMIT == 320
+    assert PROJECT_THUMBNAIL_CACHE_BYTES == 2_000_000
+    assert PROJECT_THUMBNAIL_MAX_PNG_BYTES == 4_000_000
+    let request = project_thumbnail_raster_request_projection()
+    assert request.width == 180.0 && request.height == 256.0
+        && request.pixel_budget == 80_000 && request.display_scale == 1.0
+    let limits = project_thumbnail_decode_limits_projection()
+    assert limits.max_width == 320 && limits.max_height == 320 && limits.max_alloc == 409_600
+}
+
+test "ports project thumbnail PNG encode validation and BGRA swap data" {
+    let direct = project_thumbnail_png_encode_projection(2, 3, 24, false, false, false)
+    assert direct.valid && direct.row_len == 8 && direct.expected_len == 24
+        && !direct.swap_gate && direct.direct_gate
+    let swapped = project_thumbnail_png_encode_projection(1, 1, 4, false, false, true)
+    assert swapped.valid && swapped.row_len == 4 && swapped.expected_len == 4
+        && swapped.swap_gate && !swapped.direct_gate
+    let zero_width = project_thumbnail_png_encode_projection(0, 1, 0, false, false, false)
+    assert !zero_width.valid && !zero_width.swap_gate && !zero_width.direct_gate
+    let zero_height = project_thumbnail_png_encode_projection(1, 0, 0, false, false, true)
+    assert !zero_height.valid && !zero_height.swap_gate && !zero_height.direct_gate
+    let row_overflow = project_thumbnail_png_encode_projection(2, 3, 24, true, false, false)
+    assert !row_overflow.valid && row_overflow.row_len == 0 && row_overflow.expected_len == 0
+        && !row_overflow.swap_gate && !row_overflow.direct_gate
+    let expected_overflow = project_thumbnail_png_encode_projection(2, 3, 24, false, true, false)
+    assert !expected_overflow.valid && expected_overflow.row_len == 8
+        && expected_overflow.expected_len == 0 && !expected_overflow.swap_gate
+        && !expected_overflow.direct_gate
+    let mismatch = project_thumbnail_png_encode_projection(2, 3, 23, false, false, false)
+    assert !mismatch.valid && mismatch.row_len == 8 && mismatch.expected_len == 24
+        && !mismatch.swap_gate && !mismatch.direct_gate
+    let swapped_pixel = project_thumbnail_png_pixel_projection(1, 2, 3, 4, true)
+    assert swapped_pixel[0] == 3 && swapped_pixel[1] == 2
+        && swapped_pixel[2] == 1 && swapped_pixel[3] == 4
+    let direct_pixel = project_thumbnail_png_pixel_projection(1, 2, 3, 4, false)
+    assert direct_pixel[0] == 1 && direct_pixel[1] == 2
+        && direct_pixel[2] == 3 && direct_pixel[3] == 4
+}
+
+test "ports project thumbnail PNG signature IHDR chunk and scanline-filter data" {
+    assert PROJECT_THUMBNAIL_PNG_SIGNATURE[0] == 137 && PROJECT_THUMBNAIL_PNG_SIGNATURE[1] == 80
+        && PROJECT_THUMBNAIL_PNG_SIGNATURE[2] == 78 && PROJECT_THUMBNAIL_PNG_SIGNATURE[3] == 71
+        && PROJECT_THUMBNAIL_PNG_SIGNATURE[4] == 13 && PROJECT_THUMBNAIL_PNG_SIGNATURE[5] == 10
+        && PROJECT_THUMBNAIL_PNG_SIGNATURE[6] == 26 && PROJECT_THUMBNAIL_PNG_SIGNATURE[7] == 10
+    assert PROJECT_THUMBNAIL_PNG_IHDR_LEN == 13 && PROJECT_THUMBNAIL_PNG_SCANLINE_FILTER == 0
+    assert PROJECT_THUMBNAIL_PNG_IHDR_KIND[0] == 73 && PROJECT_THUMBNAIL_PNG_IHDR_KIND[1] == 72
+        && PROJECT_THUMBNAIL_PNG_IHDR_KIND[2] == 68 && PROJECT_THUMBNAIL_PNG_IHDR_KIND[3] == 82
+    assert PROJECT_THUMBNAIL_PNG_IDAT_KIND[0] == 73 && PROJECT_THUMBNAIL_PNG_IDAT_KIND[1] == 68
+        && PROJECT_THUMBNAIL_PNG_IDAT_KIND[2] == 65 && PROJECT_THUMBNAIL_PNG_IDAT_KIND[3] == 84
+    assert PROJECT_THUMBNAIL_PNG_IEND_KIND[0] == 73 && PROJECT_THUMBNAIL_PNG_IEND_KIND[1] == 69
+        && PROJECT_THUMBNAIL_PNG_IEND_KIND[2] == 78 && PROJECT_THUMBNAIL_PNG_IEND_KIND[3] == 68
+    let layout = project_thumbnail_png_layout_projection(0x01020304, 0x05060708)
+    assert layout.signature[0] == 137 && layout.signature[7] == 10 && layout.ihdr_len == 13
+    assert layout.width_be[0] == 1 && layout.width_be[1] == 2
+        && layout.width_be[2] == 3 && layout.width_be[3] == 4
+    assert layout.height_be[0] == 5 && layout.height_be[1] == 6
+        && layout.height_be[2] == 7 && layout.height_be[3] == 8
+    assert layout.bit_depth == 8 && layout.color_type == 6 && layout.compression == 0
+        && layout.filter == 0 && layout.interlace == 0 && layout.scanline_filter == 0
+    let zero = project_thumbnail_png_u32_be_projection(0)
+    assert zero[0] == 0 && zero[1] == 0 && zero[2] == 0 && zero[3] == 0
+    let max = project_thumbnail_png_u32_be_projection(0xFFFFFFFF)
+    assert max[0] == 255 && max[1] == 255 && max[2] == 255 && max[3] == 255
+}
+
+test "ports project thumbnail PNG chunk CRC and capacity data" {
+    let check: Vec<u8> = [49, 50, 51, 52, 53, 54, 55, 56, 57]
+    assert project_thumbnail_png_crc32_projection(check) == 0xCBF43926
+    let empty: Vec<u8> = []
+    let iend = project_thumbnail_png_chunk_projection(PROJECT_THUMBNAIL_PNG_IEND_KIND, empty)
+    assert iend.data_len == 0 && iend.crc == 0xAE426082
+    assert iend.length_be[0] == 0 && iend.length_be[1] == 0
+        && iend.length_be[2] == 0 && iend.length_be[3] == 0
+    assert iend.crc_be[0] == 0xAE && iend.crc_be[1] == 0x42
+        && iend.crc_be[2] == 0x60 && iend.crc_be[3] == 0x82
+    let ihdr_data: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 8, 6, 0, 0, 0]
+    let ihdr = project_thumbnail_png_chunk_projection(PROJECT_THUMBNAIL_PNG_IHDR_KIND, ihdr_data)
+    assert ihdr.data_len == 13 && ihdr.crc == 0x3F230D58
+    assert ihdr.length_be[0] == 0 && ihdr.length_be[1] == 0
+        && ihdr.length_be[2] == 0 && ihdr.length_be[3] == 13
+    assert ihdr.crc_be[0] == 0x3F && ihdr.crc_be[1] == 0x23
+        && ihdr.crc_be[2] == 0x0D && ihdr.crc_be[3] == 0x58
+    let idat_data: Vec<u8> = [99, 111, 109, 112, 114, 101, 115, 115, 101, 100]
+    let idat = project_thumbnail_png_chunk_projection(PROJECT_THUMBNAIL_PNG_IDAT_KIND, idat_data)
+    assert idat.data_len == 10 && idat.crc == 0x541DFC1A
+    let truncated = project_thumbnail_png_u64_low32_be_projection(4_294_967_297)
+    assert truncated[0] == 0 && truncated[1] == 0
+        && truncated[2] == 0 && truncated[3] == 1
+    let capacities = project_thumbnail_png_capacity_projection(24, 8)
+    assert capacities.png_capacity == 76 && capacities.ihdr_capacity == 13
+        && capacities.row_capacity == 9
+    let zero = project_thumbnail_png_capacity_projection(0, 0)
+    assert zero.png_capacity == 64 && zero.ihdr_capacity == 13 && zero.row_capacity == 1
+}
+
+test "ports project thumbnail PNG scanline row and compression-gate data" {
+    let direct_bytes: Vec<u8> = [1, 2, 3, 4]
+    let direct = project_thumbnail_png_scanline_projection(direct_bytes, false)
+    assert direct.row.len() == 5 && direct.scanline_len == 4 && direct.compression_gate
+    assert direct.row[0] == 0 && direct.row[1] == 1 && direct.row[2] == 2
+        && direct.row[3] == 3 && direct.row[4] == 4
+    let swapped_bytes: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let swapped = project_thumbnail_png_scanline_projection(swapped_bytes, true)
+    assert swapped.row.len() == 9 && swapped.scanline_len == 10 && swapped.compression_gate
+    assert swapped.row[0] == 0 && swapped.row[1] == 3 && swapped.row[2] == 2
+        && swapped.row[3] == 1 && swapped.row[4] == 4
+    assert swapped.row[5] == 7 && swapped.row[6] == 6
+        && swapped.row[7] == 5 && swapped.row[8] == 8
+    let complete = project_thumbnail_png_scanline_count_projection(24, 8, true)
+    assert complete.complete == 3 && complete.remainder == 0
+    let remainder = project_thumbnail_png_scanline_count_projection(25, 8, true)
+    assert remainder.complete == 3 && remainder.remainder == 1
+    let short = project_thumbnail_png_scanline_count_projection(7, 8, true)
+    assert short.complete == 0 && short.remainder == 7
+    let invalid = project_thumbnail_png_scanline_count_projection(7, 0, false)
+    assert invalid.complete == 0 && invalid.remainder == 7
+}
+
+test "ports project thumbnail PNG output assembly and compression-result data" {
+    let compressed: Vec<u8> = [170, 187]
+    let completed = project_thumbnail_png_output_projection(
+        0x01020304, 0x05060708, compressed, true
+    )
+    let expected: Vec<u8> = [
+        137, 80, 78, 71, 13, 10, 26, 10,
+        0, 0, 0, 13, 73, 72, 68, 82,
+        1, 2, 3, 4, 5, 6, 7, 8, 8, 6, 0, 0, 0,
+        63, 35, 13, 88,
+        0, 0, 0, 2, 73, 68, 65, 84, 170, 187, 116, 160, 131, 221,
+        0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130
+    ]
+    assert completed.completed && completed.compression_gate
+        && completed.output.len() == 59 && completed.output == expected
+    let failed_bytes: Vec<u8> = [170, 187]
+    let failed = project_thumbnail_png_output_projection(
+        0x01020304, 0x05060708, failed_bytes, false
+    )
+    assert failed.output.len() == 0 && !failed.completed && !failed.compression_gate
+}
+
+test "ports project thumbnail PNG compression level and feed-finish gates" {
+    assert PROJECT_THUMBNAIL_PNG_COMPRESSION_LEVEL == 1
+    let fed = project_thumbnail_png_compression_projection(true, true, true)
+    assert fed.level == 1 && fed.feed_attempted && fed.finish_attempted && fed.completed
+    let feed_failed = project_thumbnail_png_compression_projection(true, false, true)
+    assert feed_failed.level == 1 && feed_failed.feed_attempted
+        && !feed_failed.finish_attempted && !feed_failed.completed
+    let no_rows = project_thumbnail_png_compression_projection(false, false, true)
+    assert no_rows.level == 1 && !no_rows.feed_attempted
+        && no_rows.finish_attempted && no_rows.completed
+    let finish_failed = project_thumbnail_png_compression_projection(false, false, false)
+    assert finish_failed.level == 1 && !finish_failed.feed_attempted
+        && finish_failed.finish_attempted && !finish_failed.completed
+}
+
+test "ports project thumbnail PNG zlib stream and Adler32 data" {
+    let check: Vec<u8> = [49, 50, 51, 52, 53, 54, 55, 56, 57]
+    assert project_thumbnail_png_adler32_projection(check) == 0x091E01DE
+    let empty: Vec<u8> = []
+    assert project_thumbnail_png_adler32_projection(empty) == 1
+    let adler_input: Vec<u8> = [1, 2, 3, 4]
+    assert project_thumbnail_png_adler32_projection(adler_input) == 0x18000B
+    let input: Vec<u8> = [1, 2, 3, 4]
+    let deflate: Vec<u8> = [99, 100, 98, 102, 1, 0]
+    let completed = project_thumbnail_png_zlib_projection(input, deflate, true)
+    let expected: Vec<u8> = [120, 1, 99, 100, 98, 102, 1, 0, 0, 24, 0, 11]
+    assert completed.completed && completed.stream == expected
+    let failed_input: Vec<u8> = [1, 2, 3, 4]
+    let failed_deflate: Vec<u8> = [99, 100, 98, 102, 1, 0]
+    let failed = project_thumbnail_png_zlib_projection(failed_input, failed_deflate, false)
+    assert failed.stream.len() == 0 && !failed.completed
+}
+
+test "ports project thumbnail PNG deflate block and bit-packing gates" {
+    let final_fixed = project_thumbnail_png_deflate_block_projection(true, 1)
+    assert final_fixed.bfinal && final_fixed.btype == 1 && final_fixed.header_bits == 3
+    let nonfinal_fixed = project_thumbnail_png_deflate_block_projection(false, 1)
+    assert !nonfinal_fixed.bfinal && nonfinal_fixed.btype == 1 && nonfinal_fixed.header_bits == 2
+    let final_dynamic = project_thumbnail_png_deflate_block_projection(true, 2)
+    assert final_dynamic.bfinal && final_dynamic.btype == 2 && final_dynamic.header_bits == 5
+    let packed = project_thumbnail_png_deflate_bits_projection(0, 3, 3, 0, true)
+    assert packed.accepted && packed.byte == 3 && packed.bit_offset == 3 && !packed.byte_full
+    let boundary = project_thumbnail_png_deflate_bits_projection(3, 21, 5, 3, true)
+    assert boundary.accepted && boundary.byte == 171 && boundary.bit_offset == 0 && boundary.byte_full
+    let crossing = project_thumbnail_png_deflate_bits_projection(3, 21, 5, 6, true)
+    assert !crossing.accepted && crossing.byte == 3 && crossing.bit_offset == 6 && !crossing.byte_full
+    let gated = project_thumbnail_png_deflate_bits_projection(3, 21, 5, 3, false)
+    assert !gated.accepted && gated.byte == 3 && gated.bit_offset == 3 && !gated.byte_full
+    let excess_bits = project_thumbnail_png_deflate_bits_projection(0, 8, 3, 0, true)
+    assert !excess_bits.accepted && excess_bits.byte == 0 && excess_bits.bit_offset == 0
+}
+
+test "ports project thumbnail PNG fixed Huffman code-length data" {
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(0) == 8
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(143) == 8
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(144) == 9
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(255) == 9
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(256) == 7
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(279) == 7
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(280) == 8
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(287) == 8
+    assert project_thumbnail_png_deflate_fixed_litlen_code_length_projection(288) == 0
+    assert project_thumbnail_png_deflate_fixed_distance_code_length_projection(0) == 5
+    assert project_thumbnail_png_deflate_fixed_distance_code_length_projection(31) == 5
+    assert project_thumbnail_png_deflate_fixed_distance_code_length_projection(32) == 0
+}
+
+test "ports project thumbnail PNG fixed Huffman code-length count data" {
+    let seven = project_thumbnail_png_deflate_fixed_litlen_code_length_count_projection(7)
+    assert seven.valid && seven.length == 7 && seven.count == 24
+    let eight = project_thumbnail_png_deflate_fixed_litlen_code_length_count_projection(8)
+    assert eight.valid && eight.length == 8 && eight.count == 152
+    let nine = project_thumbnail_png_deflate_fixed_litlen_code_length_count_projection(9)
+    assert nine.valid && nine.length == 9 && nine.count == 112
+    let invalid = project_thumbnail_png_deflate_fixed_litlen_code_length_count_projection(6)
+    assert !invalid.valid && invalid.length == 0 && invalid.count == 0
+    let distance = project_thumbnail_png_deflate_fixed_distance_code_length_count_projection(5)
+    assert distance.valid && distance.length == 5 && distance.count == 32
+    let distance_invalid = project_thumbnail_png_deflate_fixed_distance_code_length_count_projection(4)
+    assert !distance_invalid.valid && distance_invalid.length == 0 && distance_invalid.count == 0
+}
+
+test "ports project thumbnail PNG fixed Huffman next-code offset data" {
+    let first = project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(1)
+    assert first.valid && first.length == 1 && first.offset == 0
+    let seven = project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(7)
+    assert seven.valid && seven.length == 7 && seven.offset == 0
+    let eight = project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(8)
+    assert eight.valid && eight.length == 8 && eight.offset == 48
+    let nine = project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(9)
+    assert nine.valid && nine.length == 9 && nine.offset == 400
+    let zero = project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(0)
+    assert !zero.valid && zero.length == 0 && zero.offset == 0
+    let excessive = project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(10)
+    assert !excessive.valid && excessive.length == 0 && excessive.offset == 0
+    let distance_first = project_thumbnail_png_deflate_fixed_distance_next_code_offset_projection(1)
+    assert distance_first.valid && distance_first.length == 1 && distance_first.offset == 0
+    let distance_last = project_thumbnail_png_deflate_fixed_distance_next_code_offset_projection(5)
+    assert distance_last.valid && distance_last.length == 5 && distance_last.offset == 0
+    let distance_zero = project_thumbnail_png_deflate_fixed_distance_next_code_offset_projection(0)
+    assert !distance_zero.valid && distance_zero.length == 0 && distance_zero.offset == 0
+    let distance_excessive = project_thumbnail_png_deflate_fixed_distance_next_code_offset_projection(6)
+    assert !distance_excessive.valid && distance_excessive.length == 0 && distance_excessive.offset == 0
+}
+
+test "ports project thumbnail PNG fixed Huffman symbol order data" {
+    let first_7 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(0)
+    assert first_7.valid && first_7.symbol == 256 && first_7.length == 7
+    let last_7 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(23)
+    assert last_7.valid && last_7.symbol == 279 && last_7.length == 7
+    let first_8 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(24)
+    assert first_8.valid && first_8.symbol == 0 && first_8.length == 8
+    let last_8 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(167)
+    assert last_8.valid && last_8.symbol == 143 && last_8.length == 8
+    let second_8 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(168)
+    assert second_8.valid && second_8.symbol == 280 && second_8.length == 8
+    let construction_287 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(175)
+    assert construction_287.valid && construction_287.symbol == 287 && construction_287.length == 8
+    let first_9 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(176)
+    assert first_9.valid && first_9.symbol == 144 && first_9.length == 9
+    let last_9 = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(287)
+    assert last_9.valid && last_9.symbol == 255 && last_9.length == 9
+    let invalid = project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(288)
+    assert !invalid.valid && invalid.symbol == 0 && invalid.length == 0
+    let distance_0 = project_thumbnail_png_deflate_fixed_distance_symbol_order_projection(0)
+    assert distance_0.valid && distance_0.symbol == 0 && distance_0.length == 5
+    let distance_31 = project_thumbnail_png_deflate_fixed_distance_symbol_order_projection(31)
+    assert distance_31.valid && distance_31.symbol == 31 && distance_31.length == 5
+    let distance_invalid = project_thumbnail_png_deflate_fixed_distance_symbol_order_projection(32)
+    assert !distance_invalid.valid && distance_invalid.symbol == 0 && distance_invalid.length == 0
+}
+
+test "ports project thumbnail PNG fixed Huffman canonical code data" {
+    let first = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(0)
+    assert first.valid && first.length == 8 && first.code == 0x30
+    let last_8 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(143)
+    assert last_8.valid && last_8.length == 8 && last_8.code == 0xBF
+    let first_9 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(144)
+    assert first_9.valid && first_9.length == 9 && first_9.code == 0x190
+    let last_9 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(255)
+    assert last_9.valid && last_9.length == 9 && last_9.code == 0x1FF
+    let first_7 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(256)
+    assert first_7.valid && first_7.length == 7 && first_7.code == 0
+    let last_7 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(279)
+    assert last_7.valid && last_7.length == 7 && last_7.code == 23
+    let second_8 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(280)
+    assert second_8.valid && second_8.length == 8 && second_8.code == 0xC0
+    let construction_286 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(286)
+    assert construction_286.valid && construction_286.length == 8 && construction_286.code == 0xC6
+    let construction_287 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(287)
+    assert construction_287.valid && construction_287.length == 8 && construction_287.code == 0xC7
+    let invalid = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(288)
+    assert !invalid.valid && invalid.length == 0 && invalid.code == 0
+    let distance_0 = project_thumbnail_png_deflate_fixed_distance_canonical_projection(0)
+    assert distance_0.valid && distance_0.length == 5 && distance_0.code == 0
+    let distance_29 = project_thumbnail_png_deflate_fixed_distance_canonical_projection(29)
+    assert distance_29.valid && distance_29.length == 5 && distance_29.code == 29
+    let distance_31 = project_thumbnail_png_deflate_fixed_distance_canonical_projection(31)
+    assert distance_31.valid && distance_31.length == 5 && distance_31.code == 31
+    let distance_invalid = project_thumbnail_png_deflate_fixed_distance_canonical_projection(32)
+    assert !distance_invalid.valid && distance_invalid.length == 0 && distance_invalid.code == 0
+}
+
+test "ports project thumbnail PNG deflate length and distance extra-bit data" {
+    let length_257 = project_thumbnail_png_deflate_length_extra_bits_projection(257)
+    assert length_257.valid && length_257.base == 3 && length_257.extra_bits == 0
+    let length_265 = project_thumbnail_png_deflate_length_extra_bits_projection(265)
+    assert length_265.valid && length_265.base == 11 && length_265.extra_bits == 1
+    let length_269 = project_thumbnail_png_deflate_length_extra_bits_projection(269)
+    assert length_269.valid && length_269.base == 19 && length_269.extra_bits == 2
+    let length_273 = project_thumbnail_png_deflate_length_extra_bits_projection(273)
+    assert length_273.valid && length_273.base == 35 && length_273.extra_bits == 3
+    let length_277 = project_thumbnail_png_deflate_length_extra_bits_projection(277)
+    assert length_277.valid && length_277.base == 67 && length_277.extra_bits == 4
+    let length_281 = project_thumbnail_png_deflate_length_extra_bits_projection(281)
+    assert length_281.valid && length_281.base == 131 && length_281.extra_bits == 5
+    let length_284 = project_thumbnail_png_deflate_length_extra_bits_projection(284)
+    assert length_284.valid && length_284.base == 227 && length_284.extra_bits == 5
+    let length_285 = project_thumbnail_png_deflate_length_extra_bits_projection(285)
+    assert length_285.valid && length_285.base == 258 && length_285.extra_bits == 0
+    let length_before = project_thumbnail_png_deflate_length_extra_bits_projection(256)
+    assert !length_before.valid && length_before.base == 0 && length_before.extra_bits == 0
+    let length_after = project_thumbnail_png_deflate_length_extra_bits_projection(286)
+    assert !length_after.valid && length_after.base == 0 && length_after.extra_bits == 0
+    let distance_0 = project_thumbnail_png_deflate_distance_extra_bits_projection(0)
+    assert distance_0.valid && distance_0.base == 1 && distance_0.extra_bits == 0
+    let distance_4 = project_thumbnail_png_deflate_distance_extra_bits_projection(4)
+    assert distance_4.valid && distance_4.base == 5 && distance_4.extra_bits == 1
+    let distance_6 = project_thumbnail_png_deflate_distance_extra_bits_projection(6)
+    assert distance_6.valid && distance_6.base == 9 && distance_6.extra_bits == 2
+    let distance_8 = project_thumbnail_png_deflate_distance_extra_bits_projection(8)
+    assert distance_8.valid && distance_8.base == 17 && distance_8.extra_bits == 3
+    let distance_10 = project_thumbnail_png_deflate_distance_extra_bits_projection(10)
+    assert distance_10.valid && distance_10.base == 33 && distance_10.extra_bits == 4
+    let distance_12 = project_thumbnail_png_deflate_distance_extra_bits_projection(12)
+    assert distance_12.valid && distance_12.base == 65 && distance_12.extra_bits == 5
+    let distance_14 = project_thumbnail_png_deflate_distance_extra_bits_projection(14)
+    assert distance_14.valid && distance_14.base == 129 && distance_14.extra_bits == 6
+    let distance_16 = project_thumbnail_png_deflate_distance_extra_bits_projection(16)
+    assert distance_16.valid && distance_16.base == 257 && distance_16.extra_bits == 7
+    let distance_18 = project_thumbnail_png_deflate_distance_extra_bits_projection(18)
+    assert distance_18.valid && distance_18.base == 513 && distance_18.extra_bits == 8
+    let distance_20 = project_thumbnail_png_deflate_distance_extra_bits_projection(20)
+    assert distance_20.valid && distance_20.base == 1025 && distance_20.extra_bits == 9
+    let distance_22 = project_thumbnail_png_deflate_distance_extra_bits_projection(22)
+    assert distance_22.valid && distance_22.base == 2049 && distance_22.extra_bits == 10
+    let distance_24 = project_thumbnail_png_deflate_distance_extra_bits_projection(24)
+    assert distance_24.valid && distance_24.base == 4097 && distance_24.extra_bits == 11
+    let distance_26 = project_thumbnail_png_deflate_distance_extra_bits_projection(26)
+    assert distance_26.valid && distance_26.base == 8193 && distance_26.extra_bits == 12
+    let distance_28 = project_thumbnail_png_deflate_distance_extra_bits_projection(28)
+    assert distance_28.valid && distance_28.base == 16385 && distance_28.extra_bits == 13
+    let distance_29 = project_thumbnail_png_deflate_distance_extra_bits_projection(29)
+    assert distance_29.valid && distance_29.base == 24577 && distance_29.extra_bits == 13
+    let distance_30 = project_thumbnail_png_deflate_distance_extra_bits_projection(30)
+    assert !distance_30.valid && distance_30.base == 0 && distance_30.extra_bits == 0
+    let distance_31 = project_thumbnail_png_deflate_distance_extra_bits_projection(31)
+    assert !distance_31.valid && distance_31.base == 0 && distance_31.extra_bits == 0
+    let distance_32 = project_thumbnail_png_deflate_distance_extra_bits_projection(32)
+    assert !distance_32.valid && distance_32.base == 0 && distance_32.extra_bits == 0
+}
+
+test "ports project thumbnail PNG deflate length and distance value ranges" {
+    let length_257 = project_thumbnail_png_deflate_length_value_range_projection(257)
+    assert length_257.valid && length_257.minimum == 3 && length_257.maximum == 3
+    let length_265 = project_thumbnail_png_deflate_length_value_range_projection(265)
+    assert length_265.valid && length_265.minimum == 11 && length_265.maximum == 12
+    let length_269 = project_thumbnail_png_deflate_length_value_range_projection(269)
+    assert length_269.valid && length_269.minimum == 19 && length_269.maximum == 22
+    let length_273 = project_thumbnail_png_deflate_length_value_range_projection(273)
+    assert length_273.valid && length_273.minimum == 35 && length_273.maximum == 42
+    let length_277 = project_thumbnail_png_deflate_length_value_range_projection(277)
+    assert length_277.valid && length_277.minimum == 67 && length_277.maximum == 82
+    let length_281 = project_thumbnail_png_deflate_length_value_range_projection(281)
+    assert length_281.valid && length_281.minimum == 131 && length_281.maximum == 162
+    let length_284 = project_thumbnail_png_deflate_length_value_range_projection(284)
+    assert length_284.valid && length_284.minimum == 227 && length_284.maximum == 257
+    let length_285 = project_thumbnail_png_deflate_length_value_range_projection(285)
+    assert length_285.valid && length_285.minimum == 258 && length_285.maximum == 258
+    let length_before = project_thumbnail_png_deflate_length_value_range_projection(256)
+    assert !length_before.valid && length_before.minimum == 0 && length_before.maximum == 0
+    let length_after = project_thumbnail_png_deflate_length_value_range_projection(286)
+    assert !length_after.valid && length_after.minimum == 0 && length_after.maximum == 0
+    let distance_0 = project_thumbnail_png_deflate_distance_value_range_projection(0)
+    assert distance_0.valid && distance_0.minimum == 1 && distance_0.maximum == 1
+    let distance_4 = project_thumbnail_png_deflate_distance_value_range_projection(4)
+    assert distance_4.valid && distance_4.minimum == 5 && distance_4.maximum == 6
+    let distance_6 = project_thumbnail_png_deflate_distance_value_range_projection(6)
+    assert distance_6.valid && distance_6.minimum == 9 && distance_6.maximum == 12
+    let distance_8 = project_thumbnail_png_deflate_distance_value_range_projection(8)
+    assert distance_8.valid && distance_8.minimum == 17 && distance_8.maximum == 24
+    let distance_10 = project_thumbnail_png_deflate_distance_value_range_projection(10)
+    assert distance_10.valid && distance_10.minimum == 33 && distance_10.maximum == 48
+    let distance_12 = project_thumbnail_png_deflate_distance_value_range_projection(12)
+    assert distance_12.valid && distance_12.minimum == 65 && distance_12.maximum == 96
+    let distance_14 = project_thumbnail_png_deflate_distance_value_range_projection(14)
+    assert distance_14.valid && distance_14.minimum == 129 && distance_14.maximum == 192
+    let distance_16 = project_thumbnail_png_deflate_distance_value_range_projection(16)
+    assert distance_16.valid && distance_16.minimum == 257 && distance_16.maximum == 384
+    let distance_18 = project_thumbnail_png_deflate_distance_value_range_projection(18)
+    assert distance_18.valid && distance_18.minimum == 513 && distance_18.maximum == 768
+    let distance_20 = project_thumbnail_png_deflate_distance_value_range_projection(20)
+    assert distance_20.valid && distance_20.minimum == 1025 && distance_20.maximum == 1536
+    let distance_22 = project_thumbnail_png_deflate_distance_value_range_projection(22)
+    assert distance_22.valid && distance_22.minimum == 2049 && distance_22.maximum == 3072
+    let distance_24 = project_thumbnail_png_deflate_distance_value_range_projection(24)
+    assert distance_24.valid && distance_24.minimum == 4097 && distance_24.maximum == 6144
+    let distance_26 = project_thumbnail_png_deflate_distance_value_range_projection(26)
+    assert distance_26.valid && distance_26.minimum == 8193 && distance_26.maximum == 12288
+    let distance_28 = project_thumbnail_png_deflate_distance_value_range_projection(28)
+    assert distance_28.valid && distance_28.minimum == 16385 && distance_28.maximum == 24576
+    let distance_29 = project_thumbnail_png_deflate_distance_value_range_projection(29)
+    assert distance_29.valid && distance_29.minimum == 24577 && distance_29.maximum == 32768
+    let distance_30 = project_thumbnail_png_deflate_distance_value_range_projection(30)
+    assert !distance_30.valid && distance_30.minimum == 0 && distance_30.maximum == 0
+    let distance_31 = project_thumbnail_png_deflate_distance_value_range_projection(31)
+    assert !distance_31.valid && distance_31.minimum == 0 && distance_31.maximum == 0
+    let distance_32 = project_thumbnail_png_deflate_distance_value_range_projection(32)
+    assert !distance_32.valid && distance_32.minimum == 0 && distance_32.maximum == 0
+}
+
+test "ports project thumbnail PNG dynamic direct code-length alphabet data" {
+    let zero = project_thumbnail_png_deflate_direct_code_length_projection(0)
+    assert zero.valid && zero.symbol == 0 && zero.code_length == 0
+    let one = project_thumbnail_png_deflate_direct_code_length_projection(1)
+    assert one.valid && one.symbol == 1 && one.code_length == 1
+    let fifteen = project_thumbnail_png_deflate_direct_code_length_projection(15)
+    assert fifteen.valid && fifteen.symbol == 15 && fifteen.code_length == 15
+    let repeat_16 = project_thumbnail_png_deflate_direct_code_length_projection(16)
+    assert !repeat_16.valid && repeat_16.symbol == 0 && repeat_16.code_length == 0
+    let reserved = project_thumbnail_png_deflate_direct_code_length_projection(19)
+    assert !reserved.valid && reserved.symbol == 0 && reserved.code_length == 0
+}
+
+test "ports project thumbnail PNG dynamic direct code-length sequence value data" {
+    let symbols: Vec<u64> = [0, 1, 15]
+    let projected = project_thumbnail_png_deflate_direct_sequence_projection(symbols, true)
+    let expected: Vec<u64> = [0, 1, 15]
+    assert projected.valid && projected.values == expected && projected.count == 3
+    let empty_symbols: Vec<u64> = []
+    let empty = project_thumbnail_png_deflate_direct_sequence_projection(empty_symbols, true)
+    assert !empty.valid && empty.values.len() == 0 && empty.count == 0
+    let repeat_symbols: Vec<u64> = [0, 16, 1]
+    let repeat = project_thumbnail_png_deflate_direct_sequence_projection(repeat_symbols, true)
+    assert !repeat.valid && repeat.values.len() == 0 && repeat.count == 0
+    let reserved_symbols: Vec<u64> = [19]
+    let reserved = project_thumbnail_png_deflate_direct_sequence_projection(reserved_symbols, true)
+    assert !reserved.valid && reserved.values.len() == 0 && reserved.count == 0
+    let gated_symbols: Vec<u64> = [0, 1]
+    let gated = project_thumbnail_png_deflate_direct_sequence_projection(gated_symbols, false)
+    assert !gated.valid && gated.values.len() == 0 && gated.count == 0
+}
+
+test "ports project thumbnail PNG dynamic code-length repeat data" {
+    let repeat_16 = project_thumbnail_png_deflate_code_length_repeat_projection(16)
+    assert repeat_16.valid && repeat_16.minimum == 3 && repeat_16.maximum == 6 && repeat_16.extra_bits == 2
+    let repeat_17 = project_thumbnail_png_deflate_code_length_repeat_projection(17)
+    assert repeat_17.valid && repeat_17.minimum == 3 && repeat_17.maximum == 10 && repeat_17.extra_bits == 3
+    let repeat_18 = project_thumbnail_png_deflate_code_length_repeat_projection(18)
+    assert repeat_18.valid && repeat_18.minimum == 11 && repeat_18.maximum == 138 && repeat_18.extra_bits == 7
+    let direct = project_thumbnail_png_deflate_code_length_repeat_projection(15)
+    assert !direct.valid && direct.minimum == 0 && direct.maximum == 0 && direct.extra_bits == 0
+    let reserved = project_thumbnail_png_deflate_code_length_repeat_projection(19)
+    assert !reserved.valid && reserved.minimum == 0 && reserved.maximum == 0 && reserved.extra_bits == 0
+}
+
+test "ports project thumbnail PNG dynamic repeat extra-value range data" {
+    let repeat_16 = project_thumbnail_png_deflate_repeat_extra_value_range_projection(16)
+    assert repeat_16.valid && repeat_16.minimum == 0 && repeat_16.maximum == 3
+    let repeat_17 = project_thumbnail_png_deflate_repeat_extra_value_range_projection(17)
+    assert repeat_17.valid && repeat_17.minimum == 0 && repeat_17.maximum == 7
+    let repeat_18 = project_thumbnail_png_deflate_repeat_extra_value_range_projection(18)
+    assert repeat_18.valid && repeat_18.minimum == 0 && repeat_18.maximum == 127
+    let direct = project_thumbnail_png_deflate_repeat_extra_value_range_projection(15)
+    assert !direct.valid && direct.minimum == 0 && direct.maximum == 0
+    let reserved = project_thumbnail_png_deflate_repeat_extra_value_range_projection(19)
+    assert !reserved.valid && reserved.minimum == 0 && reserved.maximum == 0
+}
+
+test "ports project thumbnail PNG dynamic header field data" {
+    let header = project_thumbnail_png_deflate_dynamic_header_projection()
+    assert header.hlit_bits == 5 && header.hlit_base == 257 && header.hlit_maximum == 286
+    assert header.hdist_bits == 5 && header.hdist_base == 1 && header.hdist_maximum == 32
+    assert header.hclen_bits == 4 && header.hclen_base == 4 && header.hclen_maximum == 19
+    assert header.code_length_bits == 3
+    let expected: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    assert header.code_length_order == expected
+}
+
+test "ports project thumbnail PNG dynamic code-length sequence data" {
+    let minimum = project_thumbnail_png_deflate_code_length_sequence_projection(0, 0)
+    assert minimum.valid && minimum.litlen_count == 257 && minimum.distance_count == 1 && minimum.total_count == 258 && minimum.boundary == 257 && minimum.repeat_cross_boundary
+    let middle = project_thumbnail_png_deflate_code_length_sequence_projection(1, 2)
+    assert middle.valid && middle.litlen_count == 258 && middle.distance_count == 3 && middle.total_count == 261 && middle.boundary == 258 && middle.repeat_cross_boundary
+    let maximum = project_thumbnail_png_deflate_code_length_sequence_projection(29, 31)
+    assert maximum.valid && maximum.litlen_count == 286 && maximum.distance_count == 32 && maximum.total_count == 318 && maximum.boundary == 286 && maximum.repeat_cross_boundary
+    let hlit_invalid = project_thumbnail_png_deflate_code_length_sequence_projection(30, 0)
+    assert !hlit_invalid.valid && hlit_invalid.litlen_count == 0 && hlit_invalid.distance_count == 0 && hlit_invalid.total_count == 0 && hlit_invalid.boundary == 0 && !hlit_invalid.repeat_cross_boundary
+    let hdist_invalid = project_thumbnail_png_deflate_code_length_sequence_projection(0, 32)
+    assert !hdist_invalid.valid && hdist_invalid.litlen_count == 0 && hdist_invalid.distance_count == 0 && hdist_invalid.total_count == 0 && hdist_invalid.boundary == 0 && !hdist_invalid.repeat_cross_boundary
+}
+
+test "ports project thumbnail PNG dynamic code-length sequence position data" {
+    let boundary_end = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 256, 1, true)
+    assert boundary_end.valid && boundary_end.position == 256 && boundary_end.next_position == 257 && boundary_end.boundary == 257 && !boundary_end.crosses_boundary
+    let crossing = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 256, 2, true)
+    assert crossing.valid && crossing.next_position == 258 && crossing.boundary == 257 && crossing.crosses_boundary
+    let distance_start = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 257, 1, true)
+    assert distance_start.valid && distance_start.next_position == 258 && !distance_start.crosses_boundary
+    let middle = project_thumbnail_png_deflate_code_length_position_projection(1, 2, 257, 2, true)
+    assert middle.valid && middle.next_position == 259 && middle.boundary == 258 && middle.crosses_boundary
+    let maximum = project_thumbnail_png_deflate_code_length_position_projection(29, 31, 317, 1, true)
+    assert maximum.valid && maximum.next_position == 318 && maximum.boundary == 286 && !maximum.crosses_boundary
+    let hlit_invalid = project_thumbnail_png_deflate_code_length_position_projection(30, 0, 0, 1, true)
+    assert !hlit_invalid.valid && hlit_invalid.position == 0 && hlit_invalid.next_position == 0 && hlit_invalid.boundary == 0 && !hlit_invalid.crosses_boundary
+    let hdist_invalid = project_thumbnail_png_deflate_code_length_position_projection(0, 32, 0, 1, true)
+    assert !hdist_invalid.valid && hdist_invalid.position == 0 && hdist_invalid.next_position == 0 && hdist_invalid.boundary == 0 && !hdist_invalid.crosses_boundary
+    let zero_repeat = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 0, 0, true)
+    assert !zero_repeat.valid && zero_repeat.position == 0 && zero_repeat.next_position == 0 && zero_repeat.boundary == 0 && !zero_repeat.crosses_boundary
+    let excessive_repeat = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 0, 139, true)
+    assert !excessive_repeat.valid && excessive_repeat.position == 0 && excessive_repeat.next_position == 0 && excessive_repeat.boundary == 0 && !excessive_repeat.crosses_boundary
+    let position_invalid = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 258, 1, true)
+    assert !position_invalid.valid && position_invalid.position == 0 && position_invalid.next_position == 0 && position_invalid.boundary == 0 && !position_invalid.crosses_boundary
+    let excess_next = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 257, 2, true)
+    assert !excess_next.valid && excess_next.position == 0 && excess_next.next_position == 0 && excess_next.boundary == 0 && !excess_next.crosses_boundary
+    let gated = project_thumbnail_png_deflate_code_length_position_projection(0, 0, 0, 1, false)
+    assert !gated.valid && gated.position == 0 && gated.next_position == 0 && gated.boundary == 0 && !gated.crosses_boundary
+}
+
+test "ports project thumbnail PNG stored-block LEN/NLEN data" {
+    let empty = project_thumbnail_png_deflate_stored_len_projection(0, true)
+    assert empty.valid && empty.len == 0 && empty.nlen == 65535 && empty.literal_count == 0 && empty.len_bits == 16 && empty.nlen_bits == 16
+    let one = project_thumbnail_png_deflate_stored_len_projection(1, true)
+    assert one.valid && one.len == 1 && one.nlen == 65534 && one.literal_count == 1
+    let vector = project_thumbnail_png_deflate_stored_len_projection(0x1234, true)
+    assert vector.valid && vector.len == 0x1234 && vector.nlen == 0xEDCB && vector.literal_count == 0x1234
+    let maximum = project_thumbnail_png_deflate_stored_len_projection(65535, true)
+    assert maximum.valid && maximum.len == 65535 && maximum.nlen == 0 && maximum.literal_count == 65535
+    let too_large = project_thumbnail_png_deflate_stored_len_projection(65536, true)
+    assert !too_large.valid && too_large.len == 0 && too_large.nlen == 0 && too_large.literal_count == 0 && too_large.len_bits == 0 && too_large.nlen_bits == 0
+    let gated = project_thumbnail_png_deflate_stored_len_projection(1, false)
+    assert !gated.valid && gated.len == 0 && gated.nlen == 0 && gated.literal_count == 0
+}
+
+priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
+    let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+    let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    entries.insert("a", project_thumbnail_test_cache_record("a", stamp, "pdf", "png"))
+    let persisted = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    persisted.insert("a", project_thumbnail_test_cache_record("a", stamp, "pdf", "png"))
+    return ProjectThumbnailLiveState {
+        entries: entries,
+        released: ["old"],
+        loaded: false,
+        migrated_from_legacy: true,
+        persisted: persisted,
+    }
+}
+
+priv fn project_thumbnail_test_record_map(
+    ids: Vec<str>,
+    stamp: ProjectThumbnailStamp
+) -> std.Map<str, ProjectThumbnailCacheRecord> {
+    let records = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    for id in ids {
+        records.insert(id.clone(), project_thumbnail_test_cache_record(id, stamp, "pdf", "png"))
+    }
+    records
+}
+
+test "ports project thumbnail live-entry merge and finish-scan data" {
+    let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+    let same = std.Map<str, bool>.new()
+    same.insert("a", true)
+    let different = std.Map<str, bool>.new()
+    different.insert("a", false)
+    let next = project_thumbnail_test_record_map(["a", "b"], stamp)
+    let set = project_thumbnail_set_entries_projection(
+        project_thumbnail_test_live_state(), next, same
+    )
+    assert set.entries.len() == 2 && set.released.len() == 1 && set.released[0] == "old"
+        && set.loaded && set.migrated_from_legacy && set.persisted.len() == 1
+    let batch = project_thumbnail_test_record_map(["a", "b"], stamp)
+    let merged = project_thumbnail_merge_entries_projection(
+        project_thumbnail_test_live_state(), batch, different
+    )
+    assert merged.entries.len() == 2 && merged.released.len() == 2
+        && merged.released[0] == "old" && merged.released[1] == "a"
+        && merged.loaded && merged.migrated_from_legacy && merged.persisted.len() == 1
+    let scanned = project_thumbnail_test_record_map(["a", "b"], stamp)
+    let saved = project_thumbnail_finish_scan_projection(
+        project_thumbnail_test_live_state(), scanned, same, true
+    )
+    assert saved.entries.len() == 2 && saved.released.len() == 1 && saved.released[0] == "old"
+        && saved.loaded && !saved.migrated_from_legacy && saved.persisted.len() == 2
+    let unsaved = project_thumbnail_finish_scan_projection(
+        project_thumbnail_test_live_state(), scanned, same, false
+    )
+    assert unsaved.entries.len() == 2 && unsaved.released.len() == 1 && unsaved.released[0] == "old"
+        && unsaved.loaded && unsaved.migrated_from_legacy && unsaved.persisted.len() == 1
+    let missing = project_thumbnail_test_record_map(["b"], stamp)
+    let replaced = project_thumbnail_set_entries_projection(
+        project_thumbnail_test_live_state(), missing, same
+    )
+    assert replaced.entries.len() == 1 && replaced.released.len() == 2
+        && replaced.released[0] == "old" && replaced.released[1] == "a"
+}
+
+test "ports project thumbnail finish-scan update and current-scan gates" {
+    let applied = project_thumbnail_finish_update_projection(false, true, false)
+    assert applied.update_attempted && applied.finish_applied && applied.clear_scan
+    let cancelled = project_thumbnail_finish_update_projection(true, true, false)
+    assert !cancelled.update_attempted && !cancelled.finish_applied && !cancelled.clear_scan
+    let stale = project_thumbnail_finish_update_projection(false, false, false)
+    assert stale.update_attempted && !stale.finish_applied && !stale.clear_scan
+    let failed = project_thumbnail_finish_update_projection(false, true, true)
+    assert failed.update_attempted && !failed.finish_applied && !failed.clear_scan
+}
+
+test "ports project thumbnail finish-scan notification gate projection" {
+    let applied = project_thumbnail_finish_update_projection(false, true, false)
+    assert applied.notify_requested
+    let cancelled = project_thumbnail_finish_update_projection(true, true, false)
+    assert !cancelled.notify_requested
+    let stale = project_thumbnail_finish_update_projection(false, false, false)
+    assert !stale.notify_requested
+    let failed = project_thumbnail_finish_update_projection(false, true, true)
+    assert !failed.notify_requested
+}
+
+test "ports project thumbnail finish-scan released-image draining projections" {
+    let errors = std.Map<str, bool>.new()
+    errors.insert("old", true)
+    let drained = project_thumbnail_release_drain_projection(["old", "a"], errors)
+    assert drained.drained.len() == 2 && drained.drained[0] == "old" && drained.drained[1] == "a"
+        && drained.remaining.is_empty() && drained.drop_attempted == 2 && drained.drop_failed == 1
+    let no_errors = std.Map<str, bool>.new()
+    no_errors.insert("old", false)
+    let clean = project_thumbnail_release_drain_projection(["old"], no_errors)
+    assert clean.drained.len() == 1 && clean.remaining.is_empty()
+        && clean.drop_attempted == 1 && clean.drop_failed == 0
+    let empty_errors = std.Map<str, bool>.new()
+    let empty = project_thumbnail_release_drain_projection([], empty_errors)
+    assert empty.drained.is_empty() && empty.remaining.is_empty()
+        && empty.drop_attempted == 0 && empty.drop_failed == 0
+}
+
+priv fn project_thumbnail_test_disk_record(
+    id: str,
+    stamp: ProjectThumbnailStamp,
+    pdf: str,
+    png: Vec<u8>
+) -> ProjectThumbnailCacheRecordDisk {
+    let digest = std.hash.blake3(pdf)
+    let png_digest = std.hash.blake3(png)
+    return ProjectThumbnailCacheRecordDisk {
+        id: id.clone(),
+        digest: project_thumbnail_bytes_to_vec(digest),
+        mtime_secs: stamp.mtime_secs,
+        mtime_nanos: stamp.mtime_nanos,
+        byte_len: stamp.byte_len,
+        png_digest: project_thumbnail_bytes_to_vec(png_digest),
+    }
+}
+
+priv fn project_thumbnail_test_entry(
+    id: str,
+    stamp: ProjectThumbnailStamp,
+    pdf: str,
+    png: Vec<u8>
+) -> ProjectThumbnailCacheEntry {
+    return ProjectThumbnailCacheEntry {
+        record: project_thumbnail_test_disk_record(id, stamp, pdf, png),
+        png: png.clone(),
+    }
+}
+
+test "round-trips split thumbnail records and PNG bytes through atomic filesystem I/O" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let cache_dir = home.join("nested/cache")?
+        let legacy_path = home.join("legacy.json")?
+        std.sys.write_text(legacy_path, "old")?
+        let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        let entries = std.Map<str, ProjectThumbnailCacheEntry>.new()
+        entries.insert("a", project_thumbnail_test_entry("a", stamp, "pdf", png))
+        let previous = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+        project_thumbnail_save_split_cache(cache_dir, legacy_path, ["a"], entries, previous, false)?
+        assert !(std.sys.Fs.exists(legacy_path)?? false)
+        let decode_gates = std.Map<str, bool>.new()
+        decode_gates.insert("a", true)
+        let loaded = project_thumbnail_load_split_cache(cache_dir, decode_gates)
+        assert loaded is .Some(loaded_entries) && loaded_entries.len() == 1
+            && loaded_entries.contains_str("a")
+        let index_text = std.sys.Fs.read_text(project_thumbnail_index_path(cache_dir))?
+        assert index_text.len() > 0
+        let png_path = std.path.join(cache_dir, "a.png")
+        let stored = std.sys.Fs.read(png_path)?
+        assert stored == png
+        let directory = std.sys.Fs.list(cache_dir)?
+        assert directory.len() == 2
+    }
+}
+
+test "split thumbnail loader applies bounded reads and per-record gates" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let cache_dir = home.join("cache")?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        let legacy_path = home.join("legacy.json")?
+        let index = project_thumbnail_index_path(cache_dir)
+        let decode_gates = std.Map<str, bool>.new()
+        decode_gates.insert("a", true)
+        decode_gates.insert("b", true)
+        assert project_thumbnail_load_split_cache(cache_dir, decode_gates).is_none()
+        std.sys.write_text(index, "{")?
+        assert project_thumbnail_load_split_cache(cache_dir, decode_gates).is_none()
+        let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        let entries = std.Map<str, ProjectThumbnailCacheEntry>.new()
+        entries.insert("a", project_thumbnail_test_entry("a", stamp, "pdf", png))
+        entries.insert("b", project_thumbnail_test_entry("b", stamp, "pdf", png))
+        let previous = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+        project_thumbnail_save_split_cache(cache_dir, legacy_path, ["a", "b"], entries, previous, false)?
+        let loaded = project_thumbnail_load_split_cache(cache_dir, decode_gates)
+        assert loaded is .Some(loaded_entries) && loaded_entries.len() == 2
+        let filtered_gates = std.Map<str, bool>.new()
+        filtered_gates.insert("a", true)
+        filtered_gates.insert("b", false)
+        let filtered = project_thumbnail_load_split_cache(cache_dir, filtered_gates)
+        assert filtered is .Some(filtered_entries) && filtered_entries.len() == 1
+            && filtered_entries.contains_str("a") && !filtered_entries.contains_str("b")
+        let b_path = std.path.join(cache_dir, "b.png")
+        std.sys.Fs.write(b_path, [1, 2, 3])?
+        let mismatch = project_thumbnail_load_split_cache(cache_dir, decode_gates)
+        assert mismatch is .Some(mismatch_entries) && mismatch_entries.len() == 1
+            && mismatch_entries.contains_str("a") && !mismatch_entries.contains_str("b")
+        std.sys.write_text(index, std.text.repeat("x", PROJECT_THUMBNAIL_CACHE_BYTES + 1))?
+        assert project_thumbnail_load_split_cache(cache_dir, decode_gates).is_none()
+        project_thumbnail_save_split_cache(cache_dir, legacy_path, ["a", "b"], entries, previous, false)?
+        let a_path = std.path.join(cache_dir, "a.png")
+        std.sys.write_text(a_path, std.text.repeat("x", PROJECT_THUMBNAIL_MAX_PNG_BYTES + 1))?
+        let bounded = project_thumbnail_load_split_cache(cache_dir, decode_gates)
+        assert bounded is .Some(bounded_entries) && bounded_entries.len() == 1
+            && bounded_entries.contains_str("b") && !bounded_entries.contains_str("a")
+    }
+}
+
+test "split thumbnail save preserves unchanged PNGs and removes stale valid IDs" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let cache_dir = home.join("cache")?
+        let legacy_path = home.join("legacy.json")?
+        let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        let entries = std.Map<str, ProjectThumbnailCacheEntry>.new()
+        entries.insert("a", project_thumbnail_test_entry("a", stamp, "pdf", png))
+        let empty_previous = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+        project_thumbnail_save_split_cache(cache_dir, legacy_path, ["a"], entries, empty_previous, false)?
+        let previous = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+        previous.insert("a", project_thumbnail_test_disk_record("a", stamp, "pdf", png))
+        let png_path = std.path.join(cache_dir, "a.png")
+        let sentinel: Vec<u8> = [1, 2, 3]
+        std.sys.Fs.write(png_path, sentinel)?
+        project_thumbnail_save_split_cache(cache_dir, legacy_path, ["a"], entries, previous, false)?
+        let unchanged = std.sys.Fs.read(png_path)?
+        assert unchanged == sentinel
+        project_thumbnail_save_split_cache(cache_dir, legacy_path, ["a"], entries, previous, true)?
+        let rewritten = std.sys.Fs.read(png_path)?
+        assert rewritten == png
+        let stale_path = std.path.join(cache_dir, "stale.png")
+        std.sys.Fs.write(stale_path, [4, 5])?
+        let invalid_path = std.path.join(cache_dir, "bad id.png")
+        std.sys.Fs.write(invalid_path, [6, 7])?
+        project_thumbnail_save_split_cache(cache_dir, legacy_path, ["a"], entries, previous, false)?
+        assert !(std.sys.Fs.exists(stale_path)?? false)
+        assert (std.sys.Fs.exists(invalid_path)?? false)
+    }
+}
+
+priv fn project_thumbnail_test_legacy_record(id: str, png: str) -> ProjectThumbnailLegacyRecordDisk {
+    return ProjectThumbnailLegacyRecordDisk {
+        id: id.clone(),
+        digest: project_thumbnail_bytes_to_vec(std.hash.blake3("pdf")),
+        png: png.clone(),
+    }
+}
+
+test "legacy thumbnail cache decodes strict base64 and applies per-record gates" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let legacy_path = home.join("legacy.json")?
+        let decoded = project_thumbnail_legacy_png_decode("iVBORw0KGgo=")
+        assert decoded is .Some(bytes) && bytes == [137, 80, 78, 71, 13, 10, 26, 10]
+        assert project_thumbnail_legacy_png_decode("not base64").is_none()
+        assert project_thumbnail_legacy_png_decode("iVBORw0KGgo").is_none()
+        let records: Vec<ProjectThumbnailLegacyRecordDisk> = []
+        records.push(project_thumbnail_test_legacy_record("a", "iVBORw0KGgo="))
+        records.push(project_thumbnail_test_legacy_record("bad id", "iVBORw0KGgo="))
+        records.push(project_thumbnail_test_legacy_record("b", "not base64"))
+        std.sys.write_text(
+            legacy_path,
+            std.json.encode<Vec<ProjectThumbnailLegacyRecordDisk>>(records)
+        )?
+        let decode_gates = std.Map<str, bool>.new()
+        decode_gates.insert("a", true)
+        decode_gates.insert("bad id", true)
+        decode_gates.insert("b", true)
+        let loaded = project_thumbnail_load_legacy_cache(legacy_path, decode_gates)
+        assert loaded.len() == 1 && loaded.contains_str("a")
+        let found = loaded.lookup_str("a")
+        assert found is .Some(entry) && entry.png == [137, 80, 78, 71, 13, 10, 26, 10]
+            && entry.record.mtime_secs == 0 && entry.record.mtime_nanos == 0
+            && entry.record.byte_len == 0
+        let filtered_gates = std.Map<str, bool>.new()
+        filtered_gates.insert("a", false)
+        let filtered = project_thumbnail_load_legacy_cache(legacy_path, filtered_gates)
+        assert filtered.len() == 0
+        std.sys.write_text(legacy_path, "{")?
+        let malformed = project_thumbnail_load_legacy_cache(legacy_path, decode_gates)
+        assert malformed.len() == 0
+        std.sys.write_text(
+            legacy_path,
+            std.text.repeat("x", PROJECT_THUMBNAIL_CACHE_BYTES + 1)
+        )?
+        let bounded = project_thumbnail_load_legacy_cache(legacy_path, decode_gates)
+        assert bounded.len() == 0
+    }
+}
+
+test "split thumbnail cache wins over legacy fallback and tracks migration presence" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let cache_dir = home.join("cache")?
+        let legacy_path = home.join("legacy.json")?
+        let decode_gates = std.Map<str, bool>.new()
+        decode_gates.insert("a", true)
+        let records: Vec<ProjectThumbnailLegacyRecordDisk> = []
+        records.push(project_thumbnail_test_legacy_record("a", "iVBORw0KGgo="))
+        std.sys.write_text(
+            legacy_path,
+            std.json.encode<Vec<ProjectThumbnailLegacyRecordDisk>>(records)
+        )?
+        let fallback = project_thumbnail_load_cache_io(cache_dir, legacy_path, decode_gates)
+        assert fallback.legacy_fallback && fallback.migrated_from_legacy
+            && !fallback.split_reused && fallback.entries.len() == 1
+        std.sys.Fs.remove(legacy_path)?
+        let absent = project_thumbnail_load_cache_io(cache_dir, legacy_path, decode_gates)
+        assert absent.legacy_fallback && !absent.migrated_from_legacy
+            && !absent.split_reused && absent.entries.len() == 0
+        let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        let entries = std.Map<str, ProjectThumbnailCacheEntry>.new()
+        entries.insert("a", project_thumbnail_test_entry("a", stamp, "pdf", png))
+        let previous = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+        project_thumbnail_save_split_cache(cache_dir, legacy_path, ["a"], entries, previous, false)?
+        let split = project_thumbnail_load_cache_io(cache_dir, legacy_path, decode_gates)
+        assert split.split_reused && !split.legacy_fallback && !split.migrated_from_legacy
+            && split.entries.len() == 1 && split.entries.contains_str("a")
+    }
+}
+
+test "thumbnail cache commit honors gates and advances the persisted baseline" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let cache_dir = home.join("cache")?
+        let legacy_path = home.join("legacy.json")?
+        let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        let entries = std.Map<str, ProjectThumbnailCacheEntry>.new()
+        entries.insert("a", project_thumbnail_test_entry("a", stamp, "pdf", png))
+        let persisted = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+        let cancelled = project_thumbnail_commit_cache_io(
+            mut persisted, cache_dir, legacy_path, ["a"], entries, false, true
+        )
+        assert !cancelled && persisted.len() == 0
+            && !(std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+        let previous = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+        previous.insert("a", project_thumbnail_test_disk_record("a", stamp, "pdf", png))
+        let unchanged = project_thumbnail_commit_cache_io(
+            mut previous, cache_dir, legacy_path, ["a"], entries, false, false
+        )
+        assert !unchanged && previous.len() == 1
+            && !(std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+        let saved = project_thumbnail_commit_cache_io(
+            mut persisted, cache_dir, legacy_path, ["a"], entries, false, false
+        )
+        assert saved && persisted.len() == 1 && persisted.contains_str("a")
+        assert (std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+        assert (std.sys.Fs.exists(std.path.join(cache_dir, "a.png"))?? false)
+        let rewritten = project_thumbnail_commit_cache_io(
+            mut persisted, cache_dir, legacy_path, ["a"], entries, true, false
+        )
+        assert rewritten && persisted.len() == 1
+        let bad_cache = home.join("not-directory")?
+        std.sys.write_text(bad_cache, "file")?
+        let failed_persisted = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+        let failed = project_thumbnail_commit_cache_io(
+            mut failed_persisted, bad_cache, legacy_path, ["a"], entries, false, false
+        )
+        assert !failed && failed_persisted.len() == 0
+    }
+}
+
+test "serialized thumbnail commit rechecks cancellation under the save lock" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let cache_dir = home.join("cache")?
+        let legacy_path = home.join("legacy.json")?
+        let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        let entries = std.Map<str, ProjectThumbnailCacheEntry>.new()
+        entries.insert("a", project_thumbnail_test_entry("a", stamp, "pdf", png))
+        let persisted = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+        let save_lock = std.sync.Mutex.new(())
+        let cancelled = std.sync.Atomic.new(true)
+        let skipped = project_thumbnail_commit_cache_serialized(
+            mut persisted, save_lock, cancelled, cache_dir, legacy_path, ["a"], entries, false
+        )
+        assert !skipped && persisted.len() == 0
+            && !(std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+        cancelled.store(false, std.sync.Ordering.Relaxed)
+        let saved = project_thumbnail_commit_cache_serialized(
+            mut persisted, save_lock, cancelled, cache_dir, legacy_path, ["a"], entries, false
+        )
+        let _lock_value = std.sync.Mutex.into_inner(move save_lock)
+        assert saved && persisted.len() == 1 && persisted.contains_str("a")
+        assert (std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+    }
+}
+
+test "thumbnail cancelled scan preserves migration and completed scan commits consistent disk baseline" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let cache_dir = home.join("cache")?
+        let legacy_path = home.join("legacy.json")?
+        let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+        let png_a: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        let png_b: Vec<u8> = [1, 2, 3, 4]
+        let legacy_records: Vec<ProjectThumbnailLegacyRecordDisk> = []
+        legacy_records.push(project_thumbnail_test_legacy_record("a", "iVBORw0KGgo="))
+        std.sys.write_text(
+            legacy_path,
+            std.json.encode<Vec<ProjectThumbnailLegacyRecordDisk>>(legacy_records)
+        )?
+        let decode_gates = std.Map<str, bool>.new()
+        decode_gates.insert("a", true)
+        decode_gates.insert("b", true)
+        let loaded = project_thumbnail_load_cache_io(cache_dir, legacy_path, decode_gates)
+        assert loaded.legacy_fallback && loaded.migrated_from_legacy && !loaded.split_reused
+        let initial = project_thumbnail_disk_state_from_loaded(loaded)
+        assert initial.loaded && initial.migrated_from_legacy
+            && initial.entries.len() == 1 && initial.persisted.len() == 1
+        let partial = std.Map<str, ProjectThumbnailCacheEntry>.new()
+        partial.insert("a", project_thumbnail_test_entry("a", stamp, "pdf-a", png_a))
+        partial.insert("b", project_thumbnail_test_entry("b", stamp, "pdf-b", png_b))
+        let merged = project_thumbnail_merge_entries_disk(initial, partial)
+        assert merged.loaded && merged.migrated_from_legacy
+            && merged.entries.len() == 2 && merged.persisted.len() == 1
+        assert (std.sys.Fs.exists(legacy_path)?? false)
+        assert !(std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+        let live_baseline = project_thumbnail_persisted_records_disk(merged.entries)
+        assert !project_thumbnail_cache_records_changed_disk(live_baseline, merged.entries)
+        let baseline_changed = project_thumbnail_cache_records_changed_disk(merged.persisted, merged.entries)
+        assert baseline_changed
+        assert project_thumbnail_should_save_projection(merged.migrated_from_legacy, baseline_changed)
+        let save_lock = std.sync.Mutex.new(())
+        let cancelled = std.sync.Atomic.new(true)
+        let skipped = project_thumbnail_commit_cache_serialized(
+            mut merged.persisted, save_lock, cancelled, cache_dir, legacy_path, ["a", "b"],
+            merged.entries, true
+        )
+        assert !skipped && merged.persisted.len() == 1
+        assert !(std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+        cancelled.store(false, std.sync.Ordering.Relaxed)
+        let scanned = std.Map<str, ProjectThumbnailCacheEntry>.new()
+        scanned.insert("a", project_thumbnail_test_entry("a", stamp, "pdf-a", png_a))
+        scanned.insert("b", project_thumbnail_test_entry("b", stamp, "pdf-b", png_b))
+        let saved = project_thumbnail_commit_cache_serialized(
+            mut merged.persisted, save_lock, cancelled, cache_dir, legacy_path, ["a", "b"],
+            scanned, true
+        )
+        assert saved && merged.persisted.len() == 2
+        assert (std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+        assert !(std.sys.Fs.exists(legacy_path)?? false)
+        let _lock_value = std.sync.Mutex.into_inner(move save_lock)
+        let finished = project_thumbnail_finish_scan_disk(merged, scanned, saved)
+        assert finished.loaded && !finished.migrated_from_legacy
+            && finished.entries.len() == 2 && finished.persisted.len() == 2
+        let expected_a = project_thumbnail_test_disk_record("a", stamp, "pdf-a", png_a)
+        let expected_b = project_thumbnail_test_disk_record("b", stamp, "pdf-b", png_b)
+        let loaded_split = project_thumbnail_load_split_cache(cache_dir, decode_gates)
+        assert loaded_split is .Some(loaded_entries) && loaded_entries.len() == 2
+            && (loaded_entries.lookup_str("a") is .Some(entry_a) && entry_a.record == expected_a)
+            && (loaded_entries.lookup_str("b") is .Some(entry_b) && entry_b.record == expected_b)
+    }
+}

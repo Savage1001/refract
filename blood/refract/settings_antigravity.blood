@@ -1,0 +1,85 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum AntigravityConnection {
+    Unknown,
+    NotInstalled,
+    SignedOut,
+    SignedIn,
+}
+
+@derive(Copy, std.Eq)
+priv enum AntigravityAction {
+    SignIn,
+    SignOut,
+}
+
+@derive(std.Eq)
+priv struct AntigravityDisplay {
+    status: Option<str>,
+    subtitle: str,
+    connected: bool,
+}
+
+@derive(std.Eq)
+priv struct AntigravityActionProjection {
+    id: str,
+    label: str,
+    busy: bool,
+    action: AntigravityAction,
+}
+
+priv fn antigravity_connection_from_sign_in(signed_in: bool) -> AntigravityConnection {
+    if signed_in { .SignedIn } else { .SignedOut }
+}
+
+priv fn antigravity_display(connection: AntigravityConnection) -> AntigravityDisplay {
+    match connection {
+        .SignedIn => AntigravityDisplay {
+            status: .Some("Connected"),
+            subtitle: "Connected via shared Antigravity CLI",
+            connected: true,
+        },
+        .SignedOut => AntigravityDisplay {
+            status: .Some("Not connected"),
+            subtitle: "Sign in with Google to connect",
+            connected: false,
+        },
+        .NotInstalled => AntigravityDisplay {
+            status: .Some("Not installed"),
+            subtitle: "Sign in to download and install the Antigravity CLI",
+            connected: false,
+        },
+        .Unknown => AntigravityDisplay {
+            status: .None,
+            subtitle: "Connects through the installed Antigravity CLI",
+            connected: false,
+        },
+    }
+}
+
+priv fn antigravity_action_projection(active: Option<AntigravityAction>, connection: AntigravityConnection) -> AntigravityActionProjection {
+    let action: AntigravityAction = if active is .Some(action) {
+        action
+    } else if connection is .SignedIn {
+        .SignOut
+    } else {
+        .SignIn
+    }
+    let busy = active.is_some()
+    let id = if action is .SignOut { "settings-antigravity-sign-out" } else { "settings-antigravity-sign-in" }
+    let label = if action is .SignOut {
+        if busy { "Signing out…" } else { "Sign out" }
+    } else {
+        if busy { "Signing in…" } else { "Sign in with Google" }
+    }
+    AntigravityActionProjection { id: id, label: label, busy: busy, action: action }
+}
+
+priv fn antigravity_action_tooltip(action: AntigravityAction) -> Option<str> {
+    if action is .SignOut {
+        .Some("Signing out disconnects the shared Antigravity account")
+    } else {
+        .None
+    }
+}

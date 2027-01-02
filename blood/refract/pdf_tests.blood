@@ -1,0 +1,65 @@
+namespace refract
+
+test "fits a portrait page inside the requested viewport" {
+    let request = PageRequest {
+        index: 0,
+        width: .Some(320.0),
+        height: .Some(300.0),
+        display_scale: 1.0,
+        pixel_budget: MAX_RASTER_PIXELS,
+    }
+    let layout = page_layout(200.0, 300.0, request)
+    if layout is .Some(layout) {
+        assert layout.width == 200.0 && layout.height == 300.0
+        assert layout.pixel_width == 250 && layout.pixel_height == 375
+    } else {
+        assert false
+    }
+}
+
+test "limits bitmap dimensions and rejects invalid pages" {
+    let large = page_layout(5000.0, 3000.0, page_request_project_file(0))
+    if large is .Some(layout) {
+        assert layout.pixel_width <= 4096 && layout.pixel_height <= 4096
+        assert layout.pixel_width * layout.pixel_height <= MAX_RASTER_PIXELS
+    } else {
+        assert false
+    }
+    let wide = page_layout(12_000.0, 200.0, page_request_project_file(0))
+    if wide is .Some(layout) {
+        assert layout.pixel_width <= 4096 && layout.pixel_height <= 4096
+        assert layout.pixel_width * layout.pixel_height <= MAX_RASTER_PIXELS
+    } else {
+        assert false
+    }
+    let huge = page_layout(50_000.0, 50_000.0, page_request_project_file(0))
+    if huge is .Some(layout) {
+        assert layout.pixel_width <= 4096 && layout.pixel_height <= 4096
+        assert layout.pixel_width * layout.pixel_height <= MAX_RASTER_PIXELS
+    } else {
+        assert false
+    }
+    assert page_layout(0.0, 800.0, page_request_project_file(0)).is_none()
+}
+
+test "divides the viewport bitmap budget across pages" {
+    assert per_page_budget(0) == VIEWPORT_PIXEL_BUDGET
+    assert per_page_budget(2) == 8_000_000
+    assert per_page_budget(100) == 160_000
+    let counts: Vec<u64> = [2, 3, 10, 100]
+    for count in counts {
+        let request = PageRequest {
+            index: 0,
+            width: .None,
+            height: .None,
+            display_scale: 1.2,
+            pixel_budget: per_page_budget(count),
+        }
+        let page = page_layout(10_000.0, 0.1, request)
+        if page is .Some(page) {
+            assert page.pixel_width * page.pixel_height * count.to_u32() <= VIEWPORT_PIXEL_BUDGET
+        } else {
+            assert false
+        }
+    }
+}

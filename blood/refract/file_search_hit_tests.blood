@@ -1,0 +1,14 @@
+namespace refract
+
+test "file search hit projection keeps short-line coordinates and highlights" {
+    assert file_search_hit_from_match("main.tex", "needle at the start\n", 0, 0, 6) is .Some(hit) && hit.file == "main.tex" && hit.line == 1 && hit.column == 0 && hit.length == 6 && hit.excerpt == "needle at the start" && hit.highlight_start == 0 && hit.highlight_end == 6
+    assert file_search_hit_from_match("main.tex", "needle", 0, 4, 2).is_none()
+    assert file_search_hit_from_match("main.tex", "needle", 1, 0, 1).is_none()
+}
+
+test "file search hit projection preserves BOM and Unicode coordinates" {
+    let text = std.text.concat(std.text.from_scalar(0xFEFF), "İ A.b axb\r\n𐐀 FINDING finding\n")
+    assert file_search_hit_from_match("sections/paper.tex", text, 0, 3, 6) is .Some(hit) && hit.file == "sections/paper.tex" && hit.line == 1 && hit.column == 3 && hit.length == 3 && hit.excerpt == "İ A.b axb" && hit.highlight_start == 3 && hit.highlight_end == 6
+    assert file_search_hit_from_match("sections/paper.tex", text, 1, 5, 12) is .Some(hit) && hit.line == 2 && hit.column == 3 && hit.length == 7 && hit.excerpt == "𐐀 FINDING finding" && hit.highlight_start == 5 && hit.highlight_end == 12
+    assert file_search_selection_projection(text, 1, 3, 3) is .Some(selection) && selection.line_index == 0 && selection.start_scalar == 3 && selection.end_scalar == 6 && selection.start_byte == 6 && selection.end_byte == 9
+}

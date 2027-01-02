@@ -1,0 +1,85 @@
+namespace refract
+
+priv const BUILD_LOG_A: str = "./chapter.tex:2: Undefined control sequence.\nPackage sample Warning: Retry.\nTranscript written."
+priv const BUILD_LOG_B: str = "! LaTeX Error: File not found.\nPlain output."
+
+test "build log diagnostics count and retain unique lines like native" {
+    let parsed = build_log_parse_diagnostics(BUILD_LOG_A)
+    assert parsed.errors == 1 && parsed.warnings == 1
+    assert parsed.diagnostics.len() == 2 && !parsed.repeated
+    assert parsed.diagnostics[0] == "./chapter.tex:2: Undefined control sequence."
+    assert parsed.diagnostics[1] == "Package sample Warning: Retry."
+    let rebuilt = build_log_parse_diagnostics(BUILD_LOG_B)
+    assert rebuilt.errors == 1 && rebuilt.warnings == 0 && rebuilt.diagnostics.len() == 1
+    let pending = build_log_parse_diagnostics("Changes pending compilation")
+    assert pending.errors == 0 && pending.warnings == 0 && pending.diagnostics.is_empty()
+}
+
+test "build log repeated diagnostics are remembered without dropping counts" {
+    let repeated = build_log_parse_diagnostics("! LaTeX Error: File not found.\n! LaTeX Error: File not found.\nPlain output.")
+    assert repeated.errors == 2 && repeated.warnings == 0
+    assert repeated.diagnostics.len() == 1 && repeated.repeated
+    assert build_log_repeated_message() == "Repeated diagnostics remain in the full output."
+}
+
+test "build log diagnostic collection stops retaining lines after twenty issues" {
+    let text: str = ""
+    let index: u64 = 0
+    while index < 21 {
+        text.push("! LaTeX Error: File not found ")
+        std.text.push_u64(mut text, index)
+        text.push("\n")
+        index += 1
+    }
+    let parsed = build_log_parse_diagnostics(text)
+    assert parsed.errors == 21 && parsed.diagnostics.len() == 20 && !parsed.repeated
+}
+
+test "build log filters match query and issues-only rules" {
+    let all = build_log_filter(BUILD_LOG_B, "", false)
+    assert all.lines.len() == 2 && all.lines[0].text == "! LaTeX Error: File not found." && all.lines[1].text == "Plain output."
+    assert all.lines[0].level is .Some(level) && level == .Error && all.lines[1].level.is_none()
+    let issues = build_log_filter(BUILD_LOG_B, "", true)
+    assert issues.lines.len() == 1 && issues.lines[0].text == "! LaTeX Error: File not found."
+    let queried = build_log_filter(BUILD_LOG_B, " plain ", true)
+    assert queried.lines.is_empty()
+    let plain = build_log_filter(BUILD_LOG_B, " PLAIN ", false)
+    assert plain.lines.len() == 1 && plain.lines[0].text == "Plain output."
+    assert build_log_no_match_message() == "No output lines match these filters."
+}
+
+test "build log query folding preserves native Unicode lowercase" {
+    let dotted_i = std.text.concat(std.text.concat("i", std.text.from_scalar(0x0307)), "stanbul")
+    assert build_log_filter_query("İstanbul") == dotted_i
+    assert build_log_filter_query("ΟΔΟΣ") == "οδος"
+    assert build_log_filter_query("ΣΣ") == "σς"
+    assert build_log_filter_query("ΟΔΟΣ'") == "οδος'"
+    assert build_log_filter_query("ΟΔΟΣ'A") == "οδοσ'a"
+    assert build_log_filter_query("'Σ") == "'σ"
+    assert build_log_filter_query("A'Σ") == "a'ς"
+    assert build_log_filter_query("A'ΣB") == "a'σb"
+    assert build_log_filter("ΟΣΑ", "οσ", false).lines.len() == 1
+    assert build_log_filter("ΟΔΟΣ", "οδος", false).lines.len() == 1
+    assert build_log_filter("ΟΔΟΣ", "οδοσ", false).lines.is_empty()
+    assert build_log_cased(65) && build_log_cased(0x03A3) && !build_log_cased(20013)
+    assert build_log_case_ignorable(39) && build_log_case_ignorable(0x0307) && !build_log_case_ignorable(65)
+}
+
+test "build log widest line uses scalar widths and native labels" {
+    let filtered = build_log_filter("a\né\nabcd", "", false)
+    assert filtered.lines.len() == 3 && filtered.widest_line == 2 && filtered.widest_width == 4
+    assert build_log_summary("", 0, 0) == "No build output yet."
+    assert build_log_summary(BUILD_LOG_A, 1, 1) == "1 detected error line · 1 detected warning line"
+    assert build_log_summary(BUILD_LOG_A, 2, 0) == "2 detected error lines · 0 detected warning lines"
+    assert build_log_disclosure_label(false) == "▸ Full build output"
+    assert build_log_disclosure_label(true) == "▾ Full build output"
+    assert build_log_match_count_label(1) == "1 matching line"
+    assert build_log_match_count_label(2) == "2 matching lines"
+    assert build_log_wrap_label(true) == "Disable line wrap"
+    assert build_log_wrap_label(false) == "Enable line wrap"
+    assert build_log_fallback_text(true, true) == "Compiling…"
+    assert build_log_fallback_text(false, true) == "Changes pending compilation"
+    assert build_log_fallback_text(false, false).is_empty()
+    assert build_log_filter_placeholder() == "Filter output lines"
+    assert build_log_filter_aria_label() == "Filter build output"
+}

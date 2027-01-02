@@ -1,0 +1,53 @@
+namespace refract
+
+priv fn file_tree_test_file(name: str, path: str, thumbnail: bool) -> ProjectTreeNode {
+    ProjectTreeNode {
+        name: name.clone(),
+        path: path.clone(),
+        children: .None,
+        has_thumbnail: thumbnail,
+    }
+}
+
+priv fn file_tree_test_folder(name: str, path: str, children: Vec<ProjectTreeNode>) -> ProjectTreeNode {
+    ProjectTreeNode {
+        name: name.clone(),
+        path: path.clone(),
+        children: .Some(children.clone()),
+        has_thumbnail: false,
+    }
+}
+
+priv fn file_tree_test_tree() -> Vec<ProjectTreeNode> {
+    let paper = file_tree_test_file("paper.tex", "sections/drafts/paper.tex", false)
+    let drafts = file_tree_test_folder("drafts", "sections/drafts", [paper])
+    let intro = file_tree_test_file("intro.tex", "sections/intro.tex", false)
+    let sections = file_tree_test_folder("sections", "sections", [intro, drafts])
+    let main = file_tree_test_file("main.tex", "main.tex", false)
+    [sections, main]
+}
+
+test "file tree flatten includes expanded descendants depth first" {
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("sections")
+    expanded.insert_str_view("sections/drafts")
+    let rows = file_tree_flatten(file_tree_test_tree(), expanded, .None)
+    assert rows.len() == 5
+    assert rows[0].path == "sections" && rows[0].depth == 0 && rows[0].expanded && rows[0].live
+    assert rows[1].path == "sections/intro.tex" && rows[1].depth == 1 && rows[1].live
+    assert rows[2].path == "sections/drafts" && rows[2].depth == 1 && rows[2].expanded && rows[2].live
+    assert rows[3].path == "sections/drafts/paper.tex" && rows[3].depth == 2 && rows[3].live
+    assert rows[4].path == "main.tex" && rows[4].depth == 0 && rows[4].live
+}
+
+test "file tree flatten hides collapsed children but keeps disclosed rows nonlive" {
+    let collapsed = file_tree_flatten(file_tree_test_tree(), std.Set<str>.new(), .None)
+    assert collapsed.len() == 2 && collapsed[0].path == "sections" && !collapsed[0].expanded
+    assert collapsed[1].path == "main.tex"
+    let disclosed = file_tree_flatten(file_tree_test_tree(), std.Set<str>.new(), .Some("sections"))
+    assert disclosed.len() == 4
+    assert disclosed[0].path == "sections" && disclosed[0].live
+    assert disclosed[1].path == "sections/intro.tex" && !disclosed[1].live
+    assert disclosed[2].path == "sections/drafts" && !disclosed[2].live
+    assert disclosed[3].path == "main.tex" && disclosed[3].live
+}

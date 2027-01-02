@@ -1,0 +1,176 @@
+namespace refract
+
+test "keybind token labels are platform specific" {
+    assert keybind_token_label(.Control, false) == "Ctrl"
+    assert keybind_token_label(.Control, true) == "⌃"
+    assert keybind_token_label(.Command, false) == "Ctrl"
+    assert keybind_token_label(.Command, true) == "⌘"
+    assert keybind_token_label(.Shift, false) == "Shift"
+    assert keybind_token_label(.Shift, true) == "⇧"
+    assert keybind_token_label(.Alt, false) == "Alt"
+    assert keybind_token_label(.Alt, true) == "⌥"
+    assert keybind_token_label(.Enter, false) == "Enter"
+    assert keybind_token_label(.Enter, true) == "↵"
+    assert keybind_token_label(.Escape, false) == "Esc"
+    assert keybind_token_label(.PageUp, false) == "PgUp"
+    assert keybind_token_label(.PageDown, false) == "PgDn"
+    assert keybind_token_label(.ArrowLeft, false) == "←"
+    assert keybind_token_label(.ArrowRight, false) == "→"
+    assert keybind_token_label(.Text("A"), false) == "A"
+}
+
+test "keybind chords format every token in order" {
+    let chord = keybind_format_chord([.Command, .Shift, .Text("A")], true)
+    assert chord.len() == 3 && chord[0] == "⌘" && chord[1] == "⇧" && chord[2] == "A"
+    let windows = keybind_format_chord([.Control, .PageDown], false)
+    assert windows.len() == 2 && windows[0] == "Ctrl" && windows[1] == "PgDn"
+}
+
+test "keybind filtering searches titles descriptions sections and key chords" {
+    let find = KeybindEntry {
+        id: "find.next",
+        title: "Find next match",
+        description: "Jump to the next search match",
+        chords: [["F3", "Enter"]],
+        aliases: "f3 enter return",
+    }
+    let close = KeybindEntry {
+        id: "find.close",
+        title: "Close find bar",
+        description: "Dismiss the in-file search bar",
+        chords: [["Ctrl", "W"]],
+        aliases: "esc escape",
+    }
+    let sections: Vec<KeybindSection> = [
+        KeybindSection { name: "EDITOR & FIND", entries: [find, close] },
+    ]
+    assert keybind_filter_catalog(sections, "  ").len() == 1
+    let titled = keybind_filter_catalog(sections, "FIND NEXT")
+    assert titled.len() == 1 && titled[0].entries.len() == 1 && titled[0].entries[0].id == "find.next"
+    let chord = keybind_filter_catalog(sections, "ctrl+w")
+    assert chord.len() == 1 && chord[0].entries.len() == 1 && chord[0].entries[0].id == "find.close"
+    assert keybind_filter_catalog(sections, "not present").len() == 0
+}
+
+test "keybind typed aliases cover names symbols and hyphen ranges" {
+    let control = keybind_token_aliases(.Control)
+    assert control.len() == 3 && control[0] == "ctrl" && control[1] == "control" && control[2] == "⌃"
+    let range = keybind_token_aliases(.Text("1–8"))
+    assert range.len() == 2 && range[0] == "1–8" && range[1] == "1-8"
+    let letter = keybind_token_aliases(.Text("A"))
+    assert letter.len() == 1 && letter[0] == "a"
+    let combinations = keybind_alias_combinations([["cmd", "command", "⌘"], ["alt", "opt", "option", "⌥"]], "+")
+    assert combinations.len() == 12 && combinations.contains("cmd+option") && combinations.contains("⌘+⌥")
+}
+
+test "keybind alias text matches native primary ctrl and combination ordering" {
+    let aliases = keybind_bindings_alias_text([[.Command, .Text("W")]])
+    assert aliases == "cmd+w cmd w ctrl+w ctrl w cmd command ⌘ w cmd+w command+w ⌘+w cmd w command w ⌘ w ctrl+w control+w ⌃+w ctrl w control w ⌃ w "
+    let control = keybind_bindings_alias_text([[.Control, .Shift, .Text("O")]])
+    assert control.contains("ctrl+shift+o") && control.contains("control+shift+o")
+    assert control.contains("ctrl shift o") && control.contains("control shift o")
+}
+
+priv fn keybind_test_find(sections: Vec<KeybindSection>, id: str) -> Option<KeybindEntry> {
+    for section in sections {
+        for entry in section.entries {
+            if entry.id == id { return .Some(entry.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn keybind_test_ids(sections: Vec<KeybindSection>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for section in sections {
+        for entry in section.entries {
+            ids.push(entry.id.clone())
+        }
+    }
+    ids
+}
+
+priv fn keybind_test_ids_for(sections: Vec<KeybindSection>, query: str) -> Vec<str> {
+    keybind_test_ids(keybind_filter_catalog(sections, query))
+}
+
+test "keybind catalog platform chords and project actions match native" {
+    let windows = keybind_catalog(false)
+    let macos = keybind_catalog(true)
+    let search_windows = keybind_test_find(windows, "project.search")
+    assert search_windows is .Some(entry) && entry.chords.len() == 1 && entry.chords[0].len() == 3 && entry.chords[0][0] == "Ctrl" && entry.chords[0][1] == "Shift" && entry.chords[0][2] == "A"
+    let search_macos = keybind_test_find(macos, "project.search")
+    assert search_macos is .Some(entry) && entry.chords[0][0] == "⌘" && entry.chords[0][1] == "⇧"
+    let next_windows = keybind_test_find(windows, "project.next")
+    assert next_windows is .Some(entry) && entry.chords.len() == 2 && entry.chords[1][1] == "PgDn"
+    let next_macos = keybind_test_find(macos, "project.next")
+    assert next_macos is .Some(entry) && entry.chords.len() == 3 && entry.chords[2][0] == "⌘" && entry.chords[2][1] == "⌥" && entry.chords[2][2] == "→"
+    let previous_windows = keybind_test_find(windows, "project.previous")
+    assert previous_windows is .Some(entry) && entry.chords.len() == 2 && entry.chords[0][1] == "Shift"
+    let previous_macos = keybind_test_find(macos, "project.previous")
+    assert previous_macos is .Some(entry) && entry.chords.len() == 3 && entry.chords[2][2] == "←"
+    let commands_windows = keybind_test_find(windows, "editor.commands")
+    assert commands_windows is .Some(entry) && entry.chords.len() == 1
+    let commands_macos = keybind_test_find(macos, "editor.commands")
+    assert commands_macos is .Some(entry) && entry.chords.len() == 2 && entry.chords[0][0] == "⌘"
+    let left_macos = keybind_test_find(macos, "project.move_left")
+    assert left_macos is .Some(entry) && entry.chords[0][0] == "⌃" && entry.chords[0][1] == "⇧" && entry.chords[0][2] == "PgUp"
+    let expected: Vec<str> = [
+        "project.search", "project.new", "project.close", "project.reopen", "project.next",
+        "project.previous", "project.jump", "project.jump_last", "project.move_left", "project.move_right",
+    ]
+    for platform in [false, true] {
+        let ids = keybind_test_ids(keybind_catalog(platform))
+        for id in expected { assert ids.contains(id) }
+    }
+}
+
+test "keybind catalog filtering matches native queries" {
+    let sections = keybind_catalog(false)
+    let reopen = keybind_filter_catalog(sections, "reopen")
+    assert reopen.len() == 1 && reopen[0].name == "PROJECT TABS"
+    assert reopen[0].entries.len() == 1 && reopen[0].entries[0].id == "project.reopen"
+    let by_key = keybind_filter_catalog(sections, "ctrl+w")
+    assert by_key.len() == 1 && by_key[0].entries[0].id == "project.close"
+    let editor = keybind_filter_catalog(sections, "EDITOR")
+    assert editor.len() == 1 && editor[0].entries.len() == 6
+    let pdf = keybind_filter_catalog(sections, "focused pdf page")
+    assert pdf.len() == 1 && pdf[0].entries[0].id == "pdf.synctex"
+    assert keybind_filter_catalog(sections, "no-such-shortcut").len() == 0
+    assert keybind_filter_catalog(sections, "  ").len() == sections.len()
+}
+
+test "keybind typed names match on every platform" {
+    for platform in [false, true] {
+        let sections = keybind_catalog(platform)
+        assert keybind_test_ids_for(sections, "cmd+w").contains("project.close")
+        assert keybind_test_ids_for(sections, "ctrl w").contains("project.close")
+        assert keybind_test_ids_for(sections, "cmd+shift+a").contains("project.search")
+        assert keybind_test_ids_for(sections, "ctrl+tab").contains("project.next")
+        let enter = keybind_test_ids_for(sections, "enter")
+        assert enter.contains("find.next") && enter.contains("pdf.synctex")
+        let pageup = keybind_test_ids_for(sections, "pageup")
+        assert pageup.contains("project.move_left") && pageup.contains("project.previous")
+        assert keybind_test_ids_for(sections, "escape").contains("find.close")
+        let pagedown = keybind_test_ids_for(sections, "pagedown")
+        assert pagedown.contains("project.move_right") && pagedown.contains("project.next")
+        assert keybind_test_ids_for(sections, "option").contains("project.next") == platform
+    }
+}
+
+test "keybind typed alias combinations match native queries" {
+    for platform in [false, true] {
+        let sections = keybind_catalog(platform)
+        assert keybind_test_ids_for(sections, "ctrl+shift+o").contains("chat.new")
+        assert keybind_test_ids_for(sections, "command+shift+a").contains("project.search")
+        let return_key = keybind_test_ids_for(sections, "shift+return")
+        assert return_key.contains("find.previous") && return_key.contains("chat.new_line")
+        let page_down = keybind_test_ids_for(sections, "page down")
+        assert page_down.contains("project.move_right") && page_down.contains("project.next")
+        assert keybind_test_ids_for(sections, "ctrl+1-8").contains("project.jump")
+        assert keybind_test_ids_for(sections, "cmd+1-8").contains("project.jump")
+        assert keybind_test_ids_for(sections, "ctrl+1–9").contains("chat.quick_select_model")
+        assert keybind_test_ids_for(sections, "cmd+option+right").contains("project.next") == platform
+        assert keybind_test_ids_for(sections, "cmd+option+left").contains("project.previous") == platform
+    }
+}

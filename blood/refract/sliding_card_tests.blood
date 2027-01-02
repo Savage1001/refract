@@ -1,0 +1,37 @@
+namespace refract
+
+test "ports sliding card offset and retargeting" {
+    let position = SlidingCardPosition { target: 50.0, from: 100.0, start: 0.0 }
+    assert sliding_card_offset(position, 0.0) == 50.0
+    assert sliding_card_offset(position, 0.2) == 0.0
+    let middle = sliding_card_offset(position, 0.1)
+    assert middle > 0.0 && middle < 50.0
+    let same = sliding_card_retarget(.Some(position), 50.0, 0.1, true)
+    assert same.target == 50.0 && same.from == 100.0 && same.start == 0.0
+    let changed = sliding_card_retarget(.Some(position), 80.0, 0.1, true)
+    assert changed.target == 80.0 && changed.start == 0.1
+    assert changed.from == 50.0 + sliding_card_offset(position, 0.1)
+    let no_animate = sliding_card_retarget(.Some(position), 80.0, 0.1, false)
+    assert no_animate.target == 80.0 && no_animate.from == 80.0 && no_animate.start == 0.1
+    let fresh = sliding_card_retarget(.None, 80.0, 0.1, true)
+    assert fresh.target == 80.0 && fresh.from == 80.0 && fresh.start == 0.1
+}
+
+test "ports lifted card mask clamping" {
+    assert lifted_card_top(false, 200.0, 50.0, 0.0, 100.0, 20.0) == 150.0
+    assert lifted_card_top(true, 200.0, 50.0, 0.0, 100.0, 20.0) == 80.0
+    assert lifted_card_top(true, -10.0, 50.0, 10.0, 100.0, 20.0) == 10.0
+    assert lifted_card_top(true, 200.0, 50.0, 90.0, 100.0, 20.0) == 90.0
+}
+
+test "ports sliding card held and animated frames" {
+    let position = SlidingCardPosition { target: 50.0, from: 100.0, start: 0.0 }
+    let held = sliding_card_frame_projection(50.0, .Some(90.0), true, .Some(position), 0.1)
+    assert held.held && held.offset == 40.0 && !held.request_animation && held.position.is_some()
+    let moving = sliding_card_frame_projection(50.0, .None, true, .Some(position), 0.1)
+    assert !moving.held && moving.request_animation && moving.position.is_some()
+    let settled = sliding_card_frame_projection(50.0, .None, true, .Some(position), 0.2)
+    assert !settled.held && !settled.request_animation && settled.offset == 0.0
+    let no_animate = sliding_card_frame_projection(50.0, .Some(90.0), false, .None, 0.1)
+    assert !no_animate.held && no_animate.position.is_some()
+}

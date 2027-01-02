@@ -1,0 +1,85 @@
+namespace refract
+
+@derive(std.Eq)
+priv enum OutlineTitlePart {
+    Text(str),
+    Math { formula: str, source: str },
+}
+
+priv fn outline_starts_with_at(text: str, start: u64, prefix: str) -> bool {
+    let view = std.text.get_view(text, start, text.len())
+    if view is .Some(view) { return view.starts_with(prefix) }
+    false
+}
+
+priv fn outline_math_end(source: str, closing: str) -> Option<u64> {
+    let index: u64 = 0
+    while index < source.len() {
+        let c = std.text.scalar_at(source, index)
+        if c == 10 { break }
+        if outline_starts_with_at(source, index, closing) { return .Some(index) }
+        if c == 92 {
+            let next = index + pdf_text_char_bytes(c)
+            if next < source.len() {
+                let escaped = std.text.scalar_at(source, next)
+                if escaped == 10 { break }
+                index = next + pdf_text_char_bytes(escaped)
+            } else {
+                index = next
+            }
+        } else {
+            index += pdf_text_char_bytes(c)
+        }
+    }
+    .None
+}
+
+priv fn outline_title_parts(title: str) -> Vec<OutlineTitlePart> {
+    let parts: Vec<OutlineTitlePart> = []
+    let text_start: u64 = 0
+    let index: u64 = 0
+    while index < title.len() {
+        let c = std.text.scalar_at(title, index)
+        let delimiter: Option<(u64, str)> = .None
+        if outline_starts_with_at(title, index, r#"\("#) {
+            delimiter = .Some((2, r#"\)"#))
+        } else if outline_starts_with_at(title, index, r#"$$"#) {
+            index += 2
+            continue
+        } else if c == 36 {
+            delimiter = .Some((1, r#"$"#))
+        }
+        if delimiter is .Some(bound) {
+            let width = bound.0
+            let closing = bound.1
+            let math = std.text.get_view(title, index + width, title.len())
+            if math is .Some(source) {
+                let end = outline_math_end(source, closing)
+                if end is .Some(end) && end != 0 {
+                    if text_start < index {
+                        let text = std.text.get_view(title, text_start, index)
+                        if text is .Some(text) { parts.push(.Text(text.to_owned())) }
+                    }
+                    let total = width + end + closing.len()
+                    let formula = std.text.get_view(title, index + width, index + width + end)
+                    let source = std.text.get_view(title, index, index + total)
+                    if formula is .Some(formula) && source is .Some(source) {
+                        parts.push(.Math { formula: formula.to_owned(), source: source.to_owned() })
+                    }
+                    index += total
+                    text_start = index
+                    continue
+                }
+            }
+        }
+        index += pdf_text_char_bytes(c)
+        if c == 92 && index < title.len() {
+            index += pdf_text_char_bytes(std.text.scalar_at(title, index))
+        }
+    }
+    if text_start < title.len() {
+        let text = std.text.get_view(title, text_start, title.len())
+        if text is .Some(text) { parts.push(.Text(text.to_owned())) }
+    }
+    parts
+}

@@ -1,0 +1,37 @@
+namespace refract
+
+test "antigravity connection labels match native projection" {
+    assert antigravity_connection_from_sign_in(true) is .SignedIn
+    assert antigravity_connection_from_sign_in(false) is .SignedOut
+    let connected = antigravity_display(.SignedIn)
+    assert connected.status is .Some(status) && status == "Connected"
+    assert connected.subtitle == "Connected via shared Antigravity CLI" && connected.connected
+    let disconnected = antigravity_display(.SignedOut)
+    assert disconnected.status is .Some(status) && status == "Not connected"
+    assert disconnected.subtitle == "Sign in with Google to connect" && !disconnected.connected
+    let missing = antigravity_display(.NotInstalled)
+    assert missing.status is .Some(status) && status == "Not installed"
+    assert missing.subtitle == "Sign in to download and install the Antigravity CLI" && !missing.connected
+    let unknown = antigravity_display(.Unknown)
+    assert unknown.status.is_none()
+    assert unknown.subtitle == "Connects through the installed Antigravity CLI" && !unknown.connected
+}
+
+test "antigravity action projection preserves native defaults and busy labels" {
+    let signed_in = antigravity_action_projection(.None, .SignedIn)
+    assert signed_in.action is .SignOut && !signed_in.busy
+    assert signed_in.id == "settings-antigravity-sign-out" && signed_in.label == "Sign out"
+    let signed_out = antigravity_action_projection(.None, .SignedOut)
+    assert signed_out.action is .SignIn && !signed_out.busy
+    assert signed_out.id == "settings-antigravity-sign-in" && signed_out.label == "Sign in with Google"
+    let busy_in = antigravity_action_projection(.Some(.SignIn), .SignedIn)
+    assert busy_in.action is .SignIn && busy_in.busy && busy_in.label == "Signing in…"
+    let busy_out = antigravity_action_projection(.Some(.SignOut), .SignedOut)
+    assert busy_out.action is .SignOut && busy_out.busy && busy_out.label == "Signing out…"
+}
+
+test "antigravity sign-out tooltip matches native" {
+    let sign_out = antigravity_action_tooltip(.SignOut)
+    assert sign_out is .Some(text) && text == "Signing out disconnects the shared Antigravity account"
+    assert antigravity_action_tooltip(.SignIn).is_none()
+}

@@ -1,0 +1,329 @@
+namespace refract
+
+test "ports native compile labels status and failure gate" {
+    assert compile_label(true, false, false, false) == "Compiling…"
+    assert compile_label(false, true, true, false) == "Compiled"
+    assert compile_label(false, false, true, false) == "Errors"
+    assert compile_label(false, false, true, true) == "Compile"
+    assert compile_label(false, false, false, false) == "Compile"
+    assert compile_status(true, false, false) == "Compiling…"
+    assert compile_status(false, true, false) == "Changes pending compilation"
+    assert compile_status(false, false, true) == "PDF ready"
+    assert compile_status(false, false, false) == "PDF preview"
+    assert compile_failure(false, false, false, true, false)
+    assert !compile_failure(true, false, false, true, false)
+    assert !compile_failure(false, true, false, true, false)
+    assert !compile_failure(false, false, true, true, false)
+    assert !compile_failure(false, false, false, false, false)
+    assert !compile_failure(false, false, false, true, true)
+}
+
+test "ports queued preview banner tooltip and download readiness" {
+    assert compile_queued_message(true) is .Some(message) && message == "Your preview will update after the document is compiled."
+    assert compile_queued_message(false) is .None
+    assert compile_banner_message() == "Showing the last successful build while changes compile."
+    assert compile_tooltip_label() == "Compile document"
+    assert download_tooltip_label() == "Download PDF"
+    assert compile_download_enabled(true, false)
+    assert !compile_download_enabled(true, true)
+    assert !compile_download_enabled(false, false)
+    let projection = compile_view_projection(false, true, true, false, true, false)
+    assert projection.compile_label == "Compiled"
+    assert projection.status == "Changes pending compilation"
+    assert !projection.failure
+    assert projection.queued_message is .Some(message) && message == "Your preview will update after the document is compiled."
+    assert projection.download_enabled
+}
+
+priv fn compile_preview_file(name: str, path: str) -> ProjectTreeNode {
+    ProjectTreeNode {
+        name: name.clone(),
+        path: path.clone(),
+        children: .None,
+        has_thumbnail: false,
+    }
+}
+
+priv fn compile_preview_folder(name: str, path: str, children: Vec<ProjectTreeNode>) -> ProjectTreeNode {
+    ProjectTreeNode {
+        name: name.clone(),
+        path: path.clone(),
+        children: .Some(children.clone()),
+        has_thumbnail: false,
+    }
+}
+
+priv fn compile_preview_tree() -> Vec<ProjectTreeNode> {
+    let main = compile_preview_file("main.tex", "main.tex")
+    let intro = compile_preview_file("intro.tex", "sections/intro.tex")
+    let sections = compile_preview_folder("sections", "sections", [intro])
+    [sections, main]
+}
+
+test "ports compile preview cause location summary and guidance" {
+    let log = "./main.tex:12: Undefined control sequence.\nl.12 Undefined control sequence.\n! LaTeX Error: File not found."
+    assert compile_log_cause(log) == "Undefined control sequence."
+    assert compile_log_location(log) is .Some(location) && location == "l.12 Undefined control sequence."
+    assert compile_preview_summary(log) == "Undefined control sequence. - l.12 Undefined control sequence."
+    assert compile_log_cause("! LaTeX Error: File not found.") == "! LaTeX Error: File not found."
+    assert compile_log_cause("Transcript written.") == "Transcript written."
+    assert compile_log_cause("") == "Check the build output for details, then compile again."
+    assert compile_log_location("l.x no").is_none()
+    assert compile_preview_title() == "Could not compile"
+    assert compile_preview_guidance(false) == "Resolve the issue, then compile again."
+    assert compile_preview_guidance(true) == "Showing the last successful PDF. Fix the issue and compile again."
+    assert compile_preview_output_label() == "View build output"
+}
+
+test "ports compile preview source links and error projection" {
+    let log = "./main.tex:12: Undefined control sequence.\nl.12 Undefined control sequence."
+    let position = compile_preview_position(log, .Some(compile_preview_tree()))
+    assert position is .Some(found) && found.file == "main.tex" && found.line == 12
+    assert compile_preview_position("./missing.tex:12: Error", .Some(compile_preview_tree())).is_none()
+    assert compile_preview_position(log, .None).is_none()
+    let projection = compile_preview_error_projection(log, .Some(compile_preview_tree()), true, true)
+    assert projection.title == "Could not compile"
+    assert projection.summary == "Undefined control sequence. - l.12 Undefined control sequence."
+    assert projection.guidance == "Showing the last successful PDF. Fix the issue and compile again."
+    assert projection.source_label is .Some(label) && label == "Go to line 12 in main.tex"
+    assert projection.output_label == "View build output" && projection.show_output
+}
+
+test "ports compile banner fraction data" {
+    let absent = CompileBanner { visible: true, slide: .None }
+    assert compile_banner_fraction(absent, 0.0).is_none()
+    let visible = CompileBanner {
+        visible: true,
+        slide: .Some(CompileBannerSlide { start: 0.0, from: 0.25 }),
+    }
+    let initial = compile_banner_fraction(visible, 0.0)
+    assert initial is .Some(fraction) && fraction == 0.25
+    let middle = compile_banner_fraction(visible, 0.1)
+    assert middle is .Some(fraction) && std.f32.abs(fraction - 0.947) < 0.001
+    assert compile_banner_fraction(visible, 0.2).is_none()
+    let hidden = CompileBanner {
+        visible: false,
+        slide: .Some(CompileBannerSlide { start: 0.0, from: 0.75 }),
+    }
+    let hidden_initial = compile_banner_fraction(hidden, 0.0)
+    assert hidden_initial is .Some(fraction) && fraction == 0.75
+    let hidden_middle = compile_banner_fraction(hidden, 0.1)
+    assert hidden_middle is .Some(fraction) && std.f32.abs(fraction - 0.053) < 0.001
+}
+
+test "ports compile preview visibility gate data" {
+    assert compile_preview_visible(true, true, false)
+    assert compile_preview_visible(true, false, true)
+    assert !compile_preview_visible(true, false, false)
+    assert !compile_preview_visible(false, true, false)
+    assert !compile_preview_visible(false, false, true)
+    assert !compile_preview_visible(false, false, false)
+}
+
+test "ports compile outcome generation wrapping data" {
+    let initial = compile_set_outcome_projection(0, true)
+    assert initial.outcome_present && initial.generation == 1
+    let present = compile_set_outcome_projection(41, true)
+    assert present.outcome_present && present.generation == 42
+    let absent = compile_set_outcome_projection(7, false)
+    assert !absent.outcome_present && absent.generation == 8
+    let wrapped = compile_set_outcome_projection(std.u64.MAX, true)
+    assert wrapped.outcome_present && wrapped.generation == 0
+}
+
+test "ports compile outcome log data" {
+    assert compile_outcome_log_projection(false, true, "build log", "error").is_none()
+    let ok = compile_outcome_log_projection(true, true, "  build log \n", "unused")
+    assert ok is .Some(log) && log == "build log"
+    let err = compile_outcome_log_projection(true, false, "unused", "sync failed")
+    assert err is .Some(log) && log == "sync failed"
+    let empty = compile_outcome_log_projection(true, true, " \n ", "unused")
+    assert empty is .Some(log) && log.is_empty()
+}
+
+test "ports compile outcome pdf path data" {
+    assert compile_outcome_pdf_projection(false, true, true, "main.pdf").is_none()
+    assert compile_outcome_pdf_projection(true, false, true, "main.pdf").is_none()
+    assert compile_outcome_pdf_projection(true, true, false, "main.pdf").is_none()
+    let found = compile_outcome_pdf_projection(true, true, true, "main.pdf")
+    assert found is .Some(path) && path == "main.pdf"
+}
+
+test "ports compile invalidate state data" {
+    let state = CompileInvalidateState {
+        queued: false,
+        outcome_present: true,
+        generation: 41,
+        show_error_log: true,
+        sync_error_present: true,
+        pending_sync_reveal: true,
+    }
+    let invalidated = compile_invalidate_projection(state)
+    assert invalidated.queued && !invalidated.outcome_present
+        && invalidated.generation == 42 && !invalidated.show_error_log
+        && !invalidated.sync_error_present && !invalidated.pending_sync_reveal
+    let wrapped = compile_invalidate_projection(CompileInvalidateState {
+        queued: false,
+        outcome_present: true,
+        generation: std.u64.MAX,
+        show_error_log: true,
+        sync_error_present: true,
+        pending_sync_reveal: true,
+    })
+    assert wrapped.queued && !wrapped.outcome_present && wrapped.generation == 0
+        && !wrapped.show_error_log && !wrapped.sync_error_present
+        && !wrapped.pending_sync_reveal
+}
+
+test "ports compile banner frame and retarget data" {
+    let active = CompileBanner {
+        visible: true,
+        slide: .Some(CompileBannerSlide { start: 0.0, from: 0.25 }),
+    }
+    let retargeted = compile_banner_frame_projection(active, false, true, false, true, 0.0)
+    assert !retargeted.banner.visible && retargeted.fraction == 0.25
+    assert retargeted.banner.slide is .Some(slide) && slide.start == 0.0 && slide.from == 0.25
+    let expired_retarget = compile_banner_frame_projection(active, false, true, false, true, 0.2)
+    assert !expired_retarget.banner.visible && expired_retarget.fraction == 1.0
+    assert expired_retarget.banner.slide is .Some(slide) && slide.start == 0.2 && slide.from == 1.0
+    let expired_same = compile_banner_frame_projection(active, true, true, false, true, 0.2)
+    assert expired_same.banner.visible && expired_same.fraction == 1.0
+        && expired_same.banner.slide.is_none()
+    let sampled = compile_banner_frame_projection(active, true, true, false, true, 0.1)
+    assert sampled.banner.visible && std.f32.abs(sampled.fraction - 0.947) < 0.001
+    assert sampled.banner.slide is .Some(slide) && slide.from == 0.25
+    let reduced = compile_banner_frame_projection(active, false, true, true, true, 0.1)
+    assert !reduced.banner.visible && reduced.fraction == 0.0 && reduced.banner.slide.is_none()
+    let hidden_window = compile_banner_frame_projection(active, true, true, false, false, 0.1)
+    assert hidden_window.banner.visible && hidden_window.fraction == 1.0
+        && hidden_window.banner.slide.is_none()
+    let not_retained = compile_banner_frame_projection(active, true, false, false, true, 0.1)
+    assert not_retained.banner.visible && not_retained.fraction == 1.0
+        && not_retained.banner.slide.is_none()
+    let no_slide = CompileBanner { visible: false, slide: .None }
+    let settled = compile_banner_frame_projection(no_slide, false, true, false, true, 0.1)
+    assert !settled.banner.visible && settled.fraction == 0.0 && settled.banner.slide.is_none()
+}
+
+test "ports compile build scalar defaults data" {
+    let defaults = compile_build_defaults_projection()
+    assert !defaults.banner.visible && defaults.banner.slide.is_none()
+    assert defaults.queued && !defaults.force_next
+    assert !defaults.outcome_present && defaults.generation == 0
+    assert !defaults.show_error_log && !defaults.sync_error_present
+    assert !defaults.pending_sync_reveal
+}
+
+test "ports compile start-queued-build gate data" {
+    assert compile_start_queued_build_gate(true, false, false, true, true, true) is .Blocked
+    assert compile_start_queued_build_gate(false, true, true, true, true, false) is .Blocked
+    assert compile_start_queued_build_gate(false, false, true, true, true, false) is .Start
+    assert compile_start_queued_build_gate(false, false, false, false, true, false) is .Blocked
+    assert compile_start_queued_build_gate(false, false, false, true, false, false) is .Blocked
+    assert compile_start_queued_build_gate(false, false, false, true, true, true) is .SavePending
+    assert compile_start_queued_build_gate(false, true, false, true, true, false) is .Start
+}
+
+test "ports compile start-queued-build selection state updates" {
+    let ordinary = CompileBuildSelectionState {
+        queued: true,
+        force_next: true,
+        outcome_present: true,
+        generation: 41,
+    }
+    let ordinary_update = compile_start_queued_build_selection_update(mut ordinary, false)
+    assert !ordinary.queued && !ordinary.force_next
+    assert ordinary.outcome_present && ordinary.generation == 41
+    assert ordinary_update.force && !ordinary_update.save_pending_error
+    let save_pending = CompileBuildSelectionState {
+        queued: true,
+        force_next: false,
+        outcome_present: false,
+        generation: 41,
+    }
+    let save_update = compile_start_queued_build_selection_update(mut save_pending, true)
+    assert !save_pending.queued && !save_pending.force_next
+    assert save_pending.outcome_present && save_pending.generation == 42
+    assert !save_update.force && save_update.save_pending_error
+    let wrapped = CompileBuildSelectionState {
+        queued: true,
+        force_next: true,
+        outcome_present: false,
+        generation: std.u64.MAX,
+    }
+    let wrapped_update = compile_start_queued_build_selection_update(mut wrapped, true)
+    assert !wrapped.queued && !wrapped.force_next
+    assert wrapped.outcome_present && wrapped.generation == 0
+    assert wrapped_update.force && wrapped_update.save_pending_error
+}
+
+test "ports compile build-finished selection gate data" {
+    let applied = compile_build_finished_projection(true, true, true, true, false, false, 41)
+    assert applied.task_was_present && !applied.build_task_present
+    assert applied.apply_outcome && applied.outcome_present && applied.generation == 42
+    let cleared_only = compile_build_finished_projection(false, false, true, true, false, true, 7)
+    assert !cleared_only.task_was_present && !cleared_only.build_task_present
+    assert !cleared_only.apply_outcome && cleared_only.outcome_present
+        && cleared_only.generation == 7
+    let wrong_id = compile_build_finished_projection(true, true, false, true, false, false, 9)
+    assert wrong_id.task_was_present && !wrong_id.build_task_present
+    assert !wrong_id.apply_outcome && !wrong_id.outcome_present && wrong_id.generation == 9
+    let wrong_sequence = compile_build_finished_projection(true, true, true, false, false, false, 9)
+    assert !wrong_sequence.apply_outcome && !wrong_sequence.outcome_present
+        && wrong_sequence.generation == 9
+    let queued = compile_build_finished_projection(true, true, true, true, true, false, 9)
+    assert !queued.apply_outcome && !queued.outcome_present && queued.generation == 9
+    let wrapped = compile_build_finished_projection(false, true, true, true, false, false, std.u64.MAX)
+    assert !wrapped.task_was_present && !wrapped.build_task_present
+    assert wrapped.apply_outcome && wrapped.outcome_present && wrapped.generation == 0
+}
+
+test "ports compile interrupt-build-for-write state data" {
+    let interrupted = compile_interrupt_build_for_write_projection(true, true, false)
+    assert interrupted.cancel_requested && interrupted.queue_set && interrupted.queued
+    let already_queued = compile_interrupt_build_for_write_projection(true, true, true)
+    assert already_queued.cancel_requested && already_queued.queue_set && already_queued.queued
+    let no_task = compile_interrupt_build_for_write_projection(false, true, false)
+    assert !no_task.cancel_requested && !no_task.queue_set && !no_task.queued
+    let no_selection = compile_interrupt_build_for_write_projection(true, false, false)
+    assert no_selection.cancel_requested && !no_selection.queue_set && !no_selection.queued
+    let preserved = compile_interrupt_build_for_write_projection(false, false, true)
+    assert !preserved.cancel_requested && !preserved.queue_set && preserved.queued
+}
+
+test "ports compile stop-build state data" {
+    let stopped = compile_stop_build_projection(true, true, true, true, true)
+    assert stopped.build_cancel_requested && stopped.sync_cancel_requested
+    assert stopped.selection_cleared && !stopped.queued && !stopped.force_next
+    let build_only = compile_stop_build_projection(true, false, true, false, true)
+    assert build_only.build_cancel_requested && !build_only.sync_cancel_requested
+    assert build_only.selection_cleared && !build_only.queued && !build_only.force_next
+    let sync_only = compile_stop_build_projection(false, true, false, true, true)
+    assert !sync_only.build_cancel_requested && sync_only.sync_cancel_requested
+    assert !sync_only.selection_cleared && sync_only.queued && sync_only.force_next
+    let no_tasks = compile_stop_build_projection(false, false, true, true, false)
+    assert !no_tasks.build_cancel_requested && !no_tasks.sync_cancel_requested
+    assert no_tasks.selection_cleared && !no_tasks.queued && !no_tasks.force_next
+    let preserved = compile_stop_build_projection(false, false, false, false, true)
+    assert !preserved.build_cancel_requested && !preserved.sync_cancel_requested
+    assert !preserved.selection_cleared && !preserved.queued && preserved.force_next
+}
+
+test "ports compile hold-test-build scalar data" {
+    let held = compile_hold_test_build_projection(true, false)
+    assert held.prior_queued && !held.prior_build_task_present
+    assert !held.queued && held.build_task_present
+    assert !held.cancel_initial && held.finished_present && held.release_present
+    let already_held = compile_hold_test_build_projection(false, true)
+    assert !already_held.prior_queued && already_held.prior_build_task_present
+    assert !already_held.queued && already_held.build_task_present
+    assert !already_held.cancel_initial && already_held.finished_present
+        && already_held.release_present
+}
+
+test "ports compile request-build branch gate data" {
+    assert compile_request_build_branch_projection(true, true) is .Stop
+    assert compile_request_build_branch_projection(true, false) is .Stop
+    assert compile_request_build_branch_projection(false, true) is .Selection
+    assert compile_request_build_branch_projection(false, false) is .Idle
+}

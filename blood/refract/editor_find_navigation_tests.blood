@@ -1,0 +1,65 @@
+namespace refract
+
+priv fn editor_test_matches() -> Vec<EditorFindRange> {
+    [
+        EditorFindRange { start: 0, end: 3 },
+        EditorFindRange { start: 5, end: 8 },
+        EditorFindRange { start: 12, end: 15 },
+        EditorFindRange { start: 20, end: 23 },
+    ]
+}
+
+test "resolves cached AtOrAfter and Before directions" {
+    let matches = editor_test_matches()
+    let at0 = editor_find_in_matches(matches.view_of(), .AtOrAfter { offset: 0 }, false)
+    assert at0.current is .Some(found) && found.index == 1 && found.bytes.start == 0 && found.bytes.end == 3
+    let at1 = editor_find_in_matches(matches.view_of(), .AtOrAfter { offset: 1 }, false)
+    assert at1.current is .Some(found) && found.index == 2 && found.bytes.start == 5 && found.bytes.end == 8
+    let at5 = editor_find_in_matches(matches.view_of(), .AtOrAfter { offset: 5 }, false)
+    assert at5.current is .Some(found) && found.index == 2 && found.bytes.start == 5 && found.bytes.end == 8
+    let at6 = editor_find_in_matches(matches.view_of(), .AtOrAfter { offset: 6 }, false)
+    assert at6.current is .Some(found) && found.index == 3 && found.bytes.start == 12 && found.bytes.end == 15
+    let at20 = editor_find_in_matches(matches.view_of(), .AtOrAfter { offset: 20 }, false)
+    assert at20.current is .Some(found) && found.index == 4 && found.bytes.start == 20 && found.bytes.end == 23
+    let at21 = editor_find_in_matches(matches.view_of(), .AtOrAfter { offset: 21 }, false)
+    assert at21.current.is_none() && at21.count == 4
+    let before0 = editor_find_in_matches(matches.view_of(), .Before { offset: 0 }, false)
+    assert before0.current.is_none()
+    let before5 = editor_find_in_matches(matches.view_of(), .Before { offset: 5 }, false)
+    assert before5.current is .Some(found) && found.index == 1
+    let before6 = editor_find_in_matches(matches.view_of(), .Before { offset: 6 }, false)
+    assert before6.current is .Some(found) && found.index == 2
+    let before20 = editor_find_in_matches(matches.view_of(), .Before { offset: 20 }, false)
+    assert before20.current is .Some(found) && found.index == 3
+    let before1000 = editor_find_in_matches(matches.view_of(), .Before { offset: 1000 }, false)
+    assert before1000.current is .Some(found) && found.index == 4 && before1000.count == 4
+}
+
+test "requires an exact selection match and never wraps it" {
+    let matches = editor_test_matches()
+    let selected = editor_find_in_matches(matches.view_of(), .Selection { range: EditorFindRange { start: 12, end: 15 } }, false)
+    assert selected.current is .Some(found) && found.index == 3 && found.bytes.start == 12 && found.bytes.end == 15
+    let overlapping = editor_find_in_matches(matches.view_of(), .Selection { range: EditorFindRange { start: 0, end: 8 } }, true)
+    assert overlapping.current.is_none()
+    let partial = editor_find_in_matches(matches.view_of(), .Selection { range: EditorFindRange { start: 12, end: 14 } }, true)
+    assert partial.current.is_none()
+}
+
+test "wraps cached navigation and keeps empty caches empty" {
+    let matches = editor_test_matches()
+    let wrapped = editor_find_in_matches(matches.view_of(), .AtOrAfter { offset: 24 }, true)
+    assert wrapped.current is .Some(found) && found.index == 1 && found.bytes.start == 0 && found.bytes.end == 3
+    let wrapped_before = editor_find_in_matches(matches.view_of(), .Before { offset: 0 }, true)
+    assert wrapped_before.current is .Some(found) && found.index == 4 && found.bytes.start == 20 && found.bytes.end == 23
+    let found_before = editor_find_in_matches(matches.view_of(), .Before { offset: 6 }, true)
+    assert found_before.current is .Some(found) && found.index == 2 && found.bytes.start == 5 && found.bytes.end == 8
+    let found_after = editor_find_in_matches(matches.view_of(), .AtOrAfter { offset: 6 }, true)
+    assert found_after.current is .Some(found) && found.index == 3 && found.bytes.start == 12 && found.bytes.end == 15
+    let empty: Vec<EditorFindRange> = []
+    let none_after = editor_find_in_matches(empty.view_of(), .AtOrAfter { offset: 0 }, true)
+    assert none_after.current.is_none() && none_after.count == 0
+    let none_before = editor_find_in_matches(empty.view_of(), .Before { offset: 10 }, true)
+    assert none_before.current.is_none() && none_before.count == 0
+    let none_selection = editor_find_in_matches(empty.view_of(), .Selection { range: EditorFindRange { start: 0, end: 1 } }, true)
+    assert none_selection.current.is_none() && none_selection.count == 0
+}

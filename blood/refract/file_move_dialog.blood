@@ -1,0 +1,75 @@
+namespace refract
+
+@derive(std.Eq)
+priv struct FileMoveDialogProjection {
+    initial: str,
+    title: str,
+    label: str,
+    action: str,
+}
+
+priv fn file_move_dialog_projection(kind: EntryMoveKind, source: str) -> FileMoveDialogProjection {
+    if kind is .File {
+        return FileMoveDialogProjection {
+            initial: project_path_name(source),
+            title: "Rename file",
+            label: "File name",
+            action: "Rename",
+        }
+    }
+    FileMoveDialogProjection {
+        initial: source.clone(),
+        title: "Move or rename folder",
+        label: "New project path",
+        action: "Move",
+    }
+}
+
+priv fn file_move_submit_error(kind: EntryMoveKind, source: str, value: str) -> Option<str> {
+    let name = value.trim()
+    let source_path = normalize_project_path(source)
+    if source_path.is_none() { return .Some("Invalid file or folder path") }
+    let source_text: str = source_path?? ""
+    if kind is .File {
+        if name.is_empty() { return .Some("Enter a file name.") }
+        if name.contains("/") || name.contains("\\") {
+            return .Some("Enter a file name without a folder path.")
+        }
+        if !is_valid_project_component(name, true) {
+            if name.starts_with(".") {
+                return .Some("Choose a name that begins with a character other than a dot.")
+            }
+            return .Some("Choose a valid file name.")
+        }
+        let parent = project_path_parent_str(source_text)
+        let destination = project_path_join_component(parent, name)
+        if destination.is_none() { return .Some("Choose a valid file name.") }
+        let destination_text: str = destination?? ""
+        if destination_text == source_text { return .None }
+        return file_move_error(source_text, destination_text, kind)
+    }
+    if name.is_empty() { return .Some("Enter a new project path.") }
+    let destination = normalize_project_path(name)
+    if destination.is_none() { return .Some("Enter a valid project path.") }
+    let destination_text: str = destination?? ""
+    if destination_text == source_text { return .None }
+    file_move_error(source_text, destination_text, kind)
+}
+
+priv fn file_move_submit_destination(kind: EntryMoveKind, source: str, value: str) -> Option<str> {
+    if file_move_submit_error(kind, source, value).is_some() { return .None }
+    let name = value.trim()
+    let source_text: str = normalize_project_path(source)?? ""
+    if kind is .File {
+        let parent = project_path_parent_str(source_text)
+        return project_path_join_component(parent, name)
+    }
+    normalize_project_path(name)
+}
+
+priv fn file_move_submit_no_op(kind: EntryMoveKind, source: str, value: str) -> bool {
+    let destination = file_move_submit_destination(kind, source, value)
+    if destination.is_none() { return false }
+    let source_text: str = normalize_project_path(source)?? ""
+    (destination?? "") == source_text
+}

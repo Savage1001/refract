@@ -1,0 +1,93 @@
+namespace refract
+
+// Pure in-memory routing projections of native/src/commands_view.rs.
+// Focus, window dispatch, editor mutation, and file I/O are not implied.
+@derive(Copy, std.Eq)
+priv enum CommandsToggleProjection {
+    Dismiss,
+    Open,
+    Unavailable,
+}
+
+priv fn commands_toggle_projection(
+    open: bool,
+    from_toolbar: bool,
+    restore_pending: bool,
+    entry_write_pending: bool,
+    active_editor_present: bool
+) -> CommandsToggleProjection {
+    if open && from_toolbar { return .Dismiss }
+    if restore_pending || entry_write_pending || !active_editor_present { return .Unavailable }
+    .Open
+}
+
+@derive(Copy, std.Eq)
+priv enum CommandsInputProjection {
+    Ignore,
+    Update,
+    Dismiss,
+    ChangeOnly,
+    Idle,
+}
+
+priv fn commands_input_projection(
+    active_editor_same: bool,
+    change: bool,
+    blur: bool,
+    open: bool
+) -> CommandsInputProjection {
+    if !active_editor_same { return .Ignore }
+    if blur { return .Dismiss }
+    if change && open { return .Update }
+    if change { return .ChangeOnly }
+    .Idle
+}
+
+@derive(Copy, std.Eq)
+priv enum CommandsEscapeProjection {
+    Marked,
+    CloseCommands,
+    LeaveOnTabAndCloseFind,
+    LeaveOnTab,
+}
+
+priv fn commands_escape_projection(
+    marked_text: bool,
+    commands_open: bool,
+    find_visible: bool
+) -> CommandsEscapeProjection {
+    if marked_text { return .Marked }
+    if commands_open { return .CloseCommands }
+    if find_visible { return .LeaveOnTabAndCloseFind }
+    .LeaveOnTab
+}
+
+@derive(Copy, std.Eq)
+priv enum CommandsTabProjection {
+    Accept,
+    LeaveForward,
+    LeaveBackward,
+    Indent,
+    IndentBlocked,
+    Idle,
+}
+
+priv fn commands_tab_projection(
+    commands_open: bool,
+    leave_on_tab: bool,
+    backward: bool,
+    active_editor_present: bool,
+    restore_pending: bool,
+    entry_write_pending: bool
+) -> CommandsTabProjection {
+    if commands_open { return .Accept }
+    if leave_on_tab {
+        if backward { return .LeaveBackward }
+        return .LeaveForward
+    }
+    if active_editor_present {
+        if restore_pending || entry_write_pending { return .IndentBlocked }
+        return .Indent
+    }
+    .Idle
+}

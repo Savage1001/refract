@@ -1,0 +1,146 @@
+namespace refract
+
+priv fn sidebar_test_height(value: Option<f32>) -> f32 {
+    if value is .Some(height) { return height }
+    -1.0
+}
+
+test "ports disclosure chevron openness and rotation" {
+    assert sidebar_disclosure_chevron_openness(false, false, 100.0, 50.0) == 0.0
+    assert sidebar_disclosure_chevron_openness(true, false, 100.0, 50.0) == 1.0
+    assert sidebar_disclosure_chevron_openness(false, true, 100.0, 25.0) == 0.25
+    assert sidebar_disclosure_chevron_openness(true, true, 0.0, 50.0) == 1.0
+    assert sidebar_disclosure_chevron_openness(false, true, 100.0, 200.0) == 1.0
+    assert sidebar_disclosure_chevron_openness(false, true, 100.0, -1.0) == 0.0
+    assert sidebar_disclosure_rotation(0.0) == 0.0
+    assert sidebar_disclosure_rotation(1.0) > 1.5
+}
+
+test "ports disclosure motion sampling and pause" {
+    let motion = SidebarDisclosureMotion {
+        target: .Outline,
+        extent: 100.0,
+        from: 0.0,
+        to: 100.0,
+        start: 0.0,
+        frame_time: 0.0,
+        paused_at: .None,
+    }
+    assert sidebar_test_height(sidebar_disclosure_motion_height(motion, 0.0)) == 0.0
+    let middle = sidebar_test_height(sidebar_disclosure_motion_height(motion, 0.1))
+    assert middle > 0.0 && middle < 100.0
+    assert sidebar_disclosure_motion_height(motion, 0.2).is_none()
+    let paused = SidebarDisclosureMotion {
+        target: .Outline,
+        extent: 100.0,
+        from: 0.0,
+        to: 100.0,
+        start: 0.0,
+        frame_time: 0.0,
+        paused_at: .Some(0.1),
+    }
+    paused.paused_at = .Some(0.1)
+    assert sidebar_test_height(sidebar_disclosure_motion_height(paused, 0.19)) == middle
+}
+
+test "ports disclosure start gates and retargeting" {
+    let opening = sidebar_disclosure_start_projection(.Outline, .None, false, false, true, 100.0, false, true, 0.0)
+    assert opening is .Some(motion) && motion.from == 0.0 && motion.to == 100.0
+    assert sidebar_disclosure_start_projection(.Outline, .None, false, false, true, 100.0, true, true, 0.0).is_none()
+    assert sidebar_disclosure_start_projection(.Outline, .None, false, false, true, 100.0, false, false, 0.0).is_none()
+    assert sidebar_disclosure_start_projection(.Outline, .None, false, false, true, 0.4, false, true, 0.0).is_none()
+    let previous = SidebarDisclosureMotion {
+        target: .Outline,
+        extent: 100.0,
+        from: 0.0,
+        to: 100.0,
+        start: 0.0,
+        frame_time: 0.0,
+        paused_at: .None,
+    }
+    let same = sidebar_disclosure_start_projection(.Outline, .Some(previous), true, true, true, 100.0, false, true, 0.1)
+    assert same is .Some(motion) && motion.from > 0.0 && motion.from < 100.0
+    let mismatch = sidebar_disclosure_start_projection(.Outline, .Some(previous), false, true, true, 100.0, false, true, 0.1)
+    assert mismatch is .Some(motion) && motion.from == 0.0
+}
+
+test "ports disclosure frame cancellation and keyboard focus gates" {
+    let motion = SidebarDisclosureMotion {
+        target: .Outline,
+        extent: 100.0,
+        from: 0.0,
+        to: 100.0,
+        start: 0.0,
+        frame_time: 0.0,
+        paused_at: .None,
+    }
+    assert sidebar_disclosure_frame_projection(false, motion, false, true, true, true, false, false, false, 0.1) is .Idle
+    assert sidebar_disclosure_frame_projection(true, motion, true, true, true, true, false, false, false, 0.1) is .Cancel
+    assert sidebar_disclosure_frame_projection(true, motion, false, false, true, true, false, false, false, 0.1) is .Cancel
+    assert sidebar_disclosure_frame_projection(true, motion, false, true, false, true, false, false, false, 0.1) is .Cancel
+    assert sidebar_disclosure_frame_projection(true, motion, false, true, true, false, false, false, false, 0.1) is .Cancel
+    assert sidebar_disclosure_frame_projection(true, motion, false, true, true, true, true, true, false, 0.1) is .Cancel
+    let frame = sidebar_disclosure_frame_projection(true, motion, false, true, true, true, false, false, false, 0.1)
+    assert frame is .Frame(value) && value.request_animation && value.height > 0.0 && value.height < 100.0
+    let paused = SidebarDisclosureMotion {
+        target: .Outline,
+        extent: 100.0,
+        from: 0.0,
+        to: 100.0,
+        start: 0.0,
+        frame_time: 0.0,
+        paused_at: .Some(0.1),
+    }
+    paused.paused_at = .Some(0.1)
+    let paused_frame = sidebar_disclosure_frame_projection(true, paused, false, true, true, true, true, true, false, 0.19)
+    assert paused_frame is .Frame(value) && !value.request_animation
+    assert sidebar_disclosure_frame_projection(true, motion, false, true, true, true, false, false, false, 0.2) is .Cancel
+}
+
+test "ports disclosure hold and resume calculations" {
+    assert sidebar_disclosure_hold_projection(false, .None, 0.1).is_none()
+    assert sidebar_disclosure_hold_projection(true, .None, 0.1) is .Some(paused) && paused == 0.1
+    assert sidebar_disclosure_hold_projection(true, .Some(0.05), 0.1) is .Some(paused) && paused == 0.05
+    assert sidebar_disclosure_resume_start(true, .Some(0.1), 1.0, 0.15) is .Some(start) && start > 1.0 && start < 1.1
+    assert sidebar_disclosure_resume_start(true, .Some(0.1), 1.0, 0.05) is .Some(start) && start == 1.0
+    assert sidebar_disclosure_resume_start(false, .Some(0.1), 1.0, 0.15).is_none()
+    assert sidebar_disclosure_resume_start(true, .None, 1.0, 0.15).is_none()
+}
+
+test "ports disclosure settle and resume selection gates" {
+    let settled = sidebar_disclosure_settle_projection(true, true)
+    assert settled.settled && settled.notify_file_tree
+    let settle_absent = sidebar_disclosure_settle_projection(false, true)
+    assert !settle_absent.settled && !settle_absent.notify_file_tree
+    let idle = sidebar_disclosure_settle_projection(true, false)
+    assert !idle.settled && !idle.notify_file_tree
+    let resumed = sidebar_disclosure_resume_projection(true, true, .Some(0.1), 1.0, 0.15)
+    assert resumed.resumed && resumed.notify_file_tree
+    assert resumed.start is .Some(start) && start > 1.0 && start < 1.1
+    let clamped = sidebar_disclosure_resume_projection(true, true, .Some(0.1), 1.0, 0.05)
+    assert clamped.resumed && clamped.start is .Some(start) && start == 1.0
+    let no_pause = sidebar_disclosure_resume_projection(true, true, .None, 1.0, 0.15)
+    assert !no_pause.resumed && !no_pause.notify_file_tree && no_pause.start.is_none()
+    let inactive = sidebar_disclosure_resume_projection(true, false, .Some(0.1), 1.0, 0.15)
+    assert !inactive.resumed && !inactive.notify_file_tree && inactive.start.is_none()
+    let resume_absent = sidebar_disclosure_resume_projection(false, true, .Some(0.1), 1.0, 0.15)
+    assert !resume_absent.resumed && !resume_absent.notify_file_tree && resume_absent.start.is_none()
+}
+
+test "ports disclosure tree-change folder retention" {
+    let retained = sidebar_disclosure_tree_changed_projection(
+        ["sections", "sections/drafts", "main.tex", "missing"], file_tree_test_tree()
+    )
+    assert retained.retained_folders.len() == 2
+    assert retained.retained_folders[0] == "sections" && retained.retained_folders[1] == "sections/drafts"
+    let empty = sidebar_disclosure_tree_changed_projection([], file_tree_test_tree())
+    assert empty.retained_folders.is_empty()
+    let files_only: Vec<ProjectTreeNode> = [file_tree_test_file("main.tex", "main.tex", false)]
+    let removed = sidebar_disclosure_tree_changed_projection(["sections", "main.tex"], files_only)
+    assert removed.retained_folders.is_empty()
+    let cleared = sidebar_disclosure_tree_changed_projection(["sections", "main.tex"], [])
+    assert cleared.retained_folders.is_empty()
+    let empty_folder = file_tree_test_folder("empty", "empty", [])
+    let retained_empty = sidebar_disclosure_tree_changed_projection(["empty", "main.tex"], [empty_folder])
+    assert retained_empty.retained_folders.len() == 1 && retained_empty.retained_folders[0] == "empty"
+}

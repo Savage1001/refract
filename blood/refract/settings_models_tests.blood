@@ -1,0 +1,18 @@
+namespace refract
+
+priv fn settings_effort_is(actual: Option<str>, expected: str) -> bool {
+    if actual is .Some(found) { return found == expected }
+    false
+}
+
+test "prefers low then advertised default then reference order" {
+    let supported: Vec<str> = ["high", "low", "medium"]
+    assert settings_effort_is(settings_preferred_effort(supported, .Some("high")), "low")
+    let only_high: Vec<str> = ["high"]
+    assert settings_effort_is(settings_preferred_effort(only_high, .Some("unknown")), "high")
+    let default_medium: Vec<str> = ["high", "medium"]
+    assert settings_effort_is(settings_preferred_effort(default_medium, .Some("medium")), "medium")
+    let custom: Vec<str> = ["custom", "other"]
+    assert settings_effort_is(settings_preferred_effort(custom, .None), "custom")
+    assert settings_preferred_effort([], .None).is_none()
+}

@@ -1,0 +1,50 @@
+namespace refract
+
+priv const EDITOR_INDENT: str = "  "
+
+priv fn editor_reindent_lines(original: str, start: u64, selection: EditorFindRange, outdent: bool) -> Option<(str, EditorFindRange)> {
+    let lines = original.split("\n")
+    let replacement: str = ""
+    let mapped = selection
+    let offset = start
+    let index: u64 = 0
+    while index < lines.len() {
+        if index > 0 { replacement.push("\n") }
+        let line = lines[index]
+        let removed: u64 = 0
+        let added: str = ""
+        if outdent {
+            if line.starts_with("\t") {
+                removed = 1
+            } else {
+                let count: u64 = 0
+                while count < line.len() && count < EDITOR_INDENT.len() && line.byte(count) == 32 {
+                    count += 1
+                }
+                removed = count
+            }
+        } else {
+            added = EDITOR_INDENT
+        }
+        if selection.start >= offset {
+            let available = selection.start - offset
+            let consumed = if removed < available { removed } else { available }
+            mapped.start = mapped.start - consumed + added.len()
+        }
+        if selection.end >= offset {
+            let available = selection.end - offset
+            let consumed = if removed < available { removed } else { available }
+            mapped.end = mapped.end - consumed + added.len()
+        }
+        replacement.push(added)
+        let line_view = std.text.get_view(line, removed, line.len())
+        if line_view is .Some(view) {
+            replacement.push(view.to_owned())
+        } else {
+            return .None
+        }
+        offset += line.len() + 1
+        index += 1
+    }
+    if replacement != original { .Some((replacement, mapped)) } else { .None }
+}

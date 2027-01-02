@@ -1,0 +1,15 @@
+namespace refract
+
+test "counts quote matches and handles empty quotes" {
+    assert comments_quote_count("item item", "item") == 2
+    assert comments_quote_count("item", "") == 0
+    assert comments_quote_count("item item", "missing") == 0
+}
+
+test "makes attached anchors with bounded UTF16 context" {
+    let text = "Start context: item and rest"
+    let units = comment_utf16(text)
+    let anchor = comments_make_anchor(units, CommentRange { start: 15, end: 19 }, "abc")
+    assert anchor is .Some(found) && found.start == 15 && found.end == 19 && found.prefix == std.json.encode("Start context: ") && found.suffix == std.json.encode(" and rest") && found.source_hash == "abc" && found.status == "attached"
+    assert comments_make_anchor(units, CommentRange { start: 20, end: 19 }, "abc").is_none()
+}

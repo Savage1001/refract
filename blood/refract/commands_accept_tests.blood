@@ -1,0 +1,32 @@
+namespace refract
+
+test "ports commands acceptance text and caret projection" {
+    let text = r#"λ \TeX rest"#
+    let caret = r#"λ \Te"#.len()
+    let suggestions = suggest_latex(text, caret, false)
+    if suggestions is .Some(found) {
+        let projection = commands_accept_projection(found, 1, text, false, false, true)
+        assert projection is .Some(result) && result.new_text == r#"λ \textit{} rest"# && result.caret == 11
+    } else {
+        assert false
+    }
+}
+
+test "ports commands acceptance gates" {
+    let all = suggest_latex("plain", 4, true)
+    if all is .Some(found) {
+        assert commands_accept_projection(found, 2, "plain", true, false, true).is_none()
+        assert commands_accept_projection(found, 2, "plain", false, true, true).is_none()
+        assert commands_accept_projection(found, 2, "plain", false, false, false).is_none()
+        assert commands_accept_projection(found, 99, "plain", false, false, true).is_none()
+        let projection = commands_accept_projection(found, 2, "plain", false, false, true)
+        if projection is .Some(result) {
+            assert result.new_text == r#"plai\section{}n"#
+            assert result.caret == 13
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}

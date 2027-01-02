@@ -1,0 +1,146 @@
+namespace refract
+
+test "file creation labels and folder titles match native" {
+    let file = file_creation_projection(.File)
+    assert file.title == "Add to project" && file.destination_label == "Destination"
+    assert file.create_new_label == "Create new" && file.name_label == "File name" && file.create_label == "Create file"
+    assert file.upload_existing_label == "Upload existing"
+    assert file.file_mode_id == "create-file-mode" && file.file_mode_label == "File"
+    assert file.folder_mode_id == "create-folder-mode" && file.folder_mode_label == "Folder"
+    assert file.upload_files_id == "upload-files" && file.upload_files_label == "Upload file"
+    assert file.upload_folder_id == "upload-folder" && file.upload_folder_label == "Upload folder"
+    let folder = file_creation_projection(.Folder)
+    assert folder.name_label == "Folder name" && folder.create_label == "Create folder"
+    assert file_creation_folder_title("") == "Project root"
+    assert file_creation_folder_title("sections/drafts") == "sections/drafts"
+}
+
+test "file creation name validation and destination joins match native" {
+    assert file_creation_name_error("   ") is .Some(message) && message == "Enter a file or folder name."
+    assert file_creation_name_error("a/b") is .Some(message) && message == "Enter a file or folder name without a slash."
+    assert file_creation_name_error("a\\b") is .Some(message) && message == "Enter a file or folder name without a slash."
+    assert file_creation_name_error(".hidden") is .Some(message) && message == "Choose a name that begins with a character other than a dot."
+    assert file_creation_name_error("bad?") is .Some(message) && message == "Choose a valid file or folder name."
+    assert file_creation_name_error("paper.tex").is_none()
+    assert (file_creation_submit_path("sections", " paper.tex ")?? "missing") == "sections/paper.tex"
+    assert file_creation_submit_path("sections", "").is_none()
+    assert file_creation_submit_path("sections", "a/b").is_none()
+    assert file_creation_create_error(.File, "disk failed") == "Couldn’t create file. disk failed"
+    assert file_creation_create_error(.Folder, "disk failed") == "Couldn’t create folder. disk failed"
+    assert file_creation_upload_error(true, "disk failed") == "Couldn’t upload files. disk failed"
+    assert file_creation_upload_error(false, "disk failed") == "Couldn’t upload folder. disk failed"
+}
+
+test "ports file creation dialog gates and destination fallback" {
+    assert file_creation_dialog_open_gate(false, false, true, true)
+    assert !file_creation_dialog_open_gate(true, false, true, true)
+    assert !file_creation_dialog_open_gate(false, true, true, true)
+    assert !file_creation_dialog_open_gate(false, false, false, true)
+    assert !file_creation_dialog_open_gate(false, false, true, false)
+    assert file_creation_destination_folder("sections/drafts", true, true) == "sections/drafts"
+    assert file_creation_destination_folder("sections/drafts", false, true) == ""
+    assert file_creation_destination_folder("sections/drafts", true, false) == ""
+    assert file_creation_destination_folder("", true, true) == ""
+}
+
+test "ports file creation submit states in native order" {
+    assert file_creation_submit_projection(false, true, "paper.tex", "sections", true) is .Closed
+    assert file_creation_submit_projection(true, false, "paper.tex", "sections", true) is .Closed
+    let empty = file_creation_submit_projection(true, true, "  ", "sections", true)
+    assert empty is .Invalid(message) && message == "Enter a file or folder name."
+    let slash = file_creation_submit_projection(true, true, "a/b", "sections", true)
+    assert slash is .Invalid(message) && message == "Enter a file or folder name without a slash."
+    let join_invalid = file_creation_submit_projection(true, true, "paper.tex", "bad?", false)
+    assert join_invalid is .Invalid(message) && message == "Choose a valid file or folder name."
+    let ready = file_creation_submit_projection(true, true, " paper.tex ", "sections", false)
+    assert ready is .Ready(submission) && submission.path == "sections/paper.tex"
+    let busy = file_creation_submit_projection(true, true, "paper.tex", "sections", true)
+    assert busy is .Busy
+}
+
+test "ports file creation result routing flags" {
+    let file_ok = file_creation_result_projection(true, .File, true)
+    assert file_ok.update_tree && file_ok.invalidate_build && file_ok.expand_folders
+    assert file_ok.open_file && !file_ok.show_error
+    assert file_ok.refresh_thumbnails && file_ok.resume_after_write
+    let folder_ok = file_creation_result_projection(true, .Folder, true)
+    assert folder_ok.update_tree && folder_ok.invalidate_build && folder_ok.expand_folders
+    assert !folder_ok.open_file && !folder_ok.show_error
+    let file_error = file_creation_result_projection(false, .File, true)
+    assert file_error.update_tree && !file_error.invalidate_build && !file_error.expand_folders
+    assert !file_error.open_file && file_error.show_error
+    assert file_error.refresh_thumbnails && file_error.resume_after_write
+    let other_selection = file_creation_result_projection(true, .File, false)
+    assert !other_selection.update_tree && !other_selection.invalidate_build
+    assert !other_selection.expand_folders && !other_selection.open_file && !other_selection.show_error
+    assert other_selection.refresh_thumbnails && other_selection.resume_after_write
+}
+
+test "ports file creation upload pick gates" {
+    assert file_creation_upload_pick_projection(false, true, false) is .Skip
+    assert file_creation_upload_pick_projection(true, false, false) is .Skip
+    assert file_creation_upload_pick_projection(false, true, true) is .Skip
+    let busy = file_creation_upload_pick_projection(true, true, true)
+    assert busy is .Busy(message) && message == "Wait for the current project operation to finish."
+    assert file_creation_upload_pick_projection(true, true, false) is .Ready
+}
+
+test "ports file creation upload result routing" {
+    let applied = file_creation_upload_result_projection(.Applied, true, true, true)
+    assert applied.clear_entry_write && applied.update_tree && applied.clear_tree_task
+    assert applied.invalidate_build && applied.error_message.is_none()
+    assert applied.refresh_thumbnails && applied.resume_after_write
+    let applied_error = file_creation_upload_result_projection(.AppliedError("disk failed"), true, true, true)
+    assert applied_error.update_tree && applied_error.error_message is .Some(message) && message == "Couldn’t upload files. disk failed"
+    let folder_error = file_creation_upload_result_projection(.AppliedError("disk failed"), false, true, true)
+    assert folder_error.error_message is .Some(message) && message == "Couldn’t upload folder. disk failed"
+    let prompt_error = file_creation_upload_result_projection(.PromptError("prompt failed"), true, true, true)
+    assert !prompt_error.update_tree && !prompt_error.clear_tree_task && !prompt_error.invalidate_build
+    assert prompt_error.error_message is .Some(message) && message == "Couldn’t upload files. prompt failed"
+    let cancelled = file_creation_upload_result_projection(.Cancelled, true, true, true)
+    assert !cancelled.update_tree && cancelled.error_message.is_none()
+    assert cancelled.clear_entry_write && cancelled.refresh_thumbnails && cancelled.resume_after_write
+    let other_selection = file_creation_upload_result_projection(.AppliedError("disk failed"), true, true, false)
+    assert !other_selection.update_tree && other_selection.error_message.is_none()
+    assert other_selection.clear_entry_write && other_selection.refresh_thumbnails && other_selection.resume_after_write
+    let no_update = file_creation_upload_result_projection(.Applied, true, false, true)
+    assert !no_update.clear_entry_write && !no_update.update_tree && !no_update.clear_tree_task
+    assert !no_update.invalidate_build && no_update.error_message.is_none()
+    assert !no_update.refresh_thumbnails && !no_update.resume_after_write
+}
+
+priv fn file_creation_test_file(path: str) -> ProjectTreeNode {
+    ProjectTreeNode {
+        name: path.clone(),
+        path: path.clone(),
+        children: .None,
+        has_thumbnail: false,
+    }
+}
+
+priv fn file_creation_test_folder(path: str, children: Vec<ProjectTreeNode>) -> ProjectTreeNode {
+    ProjectTreeNode {
+        name: path.clone(),
+        path: path.clone(),
+        children: .Some(children.clone()),
+        has_thumbnail: false,
+    }
+}
+
+priv fn file_creation_test_tree() -> Vec<ProjectTreeNode> {
+    let paper = file_creation_test_file("sections/drafts/paper.tex")
+    let drafts = file_creation_test_folder("sections/drafts", [paper])
+    let intro = file_creation_test_file("sections/intro.tex")
+    let sections = file_creation_test_folder("sections", [intro, drafts])
+    [sections]
+}
+
+test "ports file creation folder choices and destination selection" {
+    let choices = file_creation_folder_choices(file_creation_test_tree())
+    assert choices.len() == 3 && choices[0] == "" && choices[1] == "sections" && choices[2] == "sections/drafts"
+    assert file_creation_destination_selection("sections/drafts", choices) == "sections/drafts"
+    assert file_creation_destination_selection("sections\\drafts", choices) == "sections/drafts"
+    assert file_creation_destination_selection("missing", choices) == ""
+    assert file_creation_destination_selection("bad?", choices) == ""
+    assert file_creation_destination_selection("", choices) == ""
+}

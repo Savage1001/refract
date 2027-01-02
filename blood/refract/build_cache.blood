@@ -1,0 +1,33 @@
+namespace refract
+
+priv struct BuildEnvironment {
+    name: str,
+    value: str,
+}
+
+priv fn tracked_environment_name(name: str) -> bool {
+    let upper = std.text.ascii_upper_str(name)
+    upper.starts_with("PATH") || upper.starts_with("BIBINPUTS") || upper.starts_with("BIBER")
+        || upper.starts_with("XDG_CONFIG_HOME") || upper.starts_with("APPDATA")
+        || upper.starts_with("BSTINPUTS") || upper.starts_with("TEX") || upper.starts_with("LUAINPUTS")
+        || upper.starts_with("OSFONTDIR") || upper.starts_with("FONTCONFIG")
+        || upper.starts_with("SOURCE_DATE_EPOCH") || upper.starts_with("FORCE_SOURCE_DATE")
+        || upper.starts_with("TZ") || upper.starts_with("WINDIR") || upper.starts_with("HOME")
+        || upper.starts_with("USERPROFILE") || upper.starts_with("LANG") || upper.starts_with("LANGUAGE")
+        || upper.starts_with("LC_")
+}
+
+priv fn compare_build_environment(left: BuildEnvironment, right: BuildEnvironment) -> std.Ordering {
+    let name_order = std.text.cmp(left.name, right.name)
+    if name_order != .Equal { return name_order }
+    std.text.cmp(left.value, right.value)
+}
+
+priv fn tracked_environment(variables: Vec<BuildEnvironment>) -> Vec<BuildEnvironment> {
+    let tracked: Vec<BuildEnvironment> = []
+    for variable in variables {
+        if tracked_environment_name(variable.name) { tracked.push(variable.clone()) }
+    }
+    tracked.sort_by({ (left: BuildEnvironment, right: BuildEnvironment) -> std.Ordering => compare_build_environment(left, right) })
+    tracked
+}

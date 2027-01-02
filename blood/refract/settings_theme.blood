@@ -1,0 +1,56 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum ThemePreference {
+    Light,
+    Dark,
+    System,
+}
+
+priv fn theme_preference_index(preference: ThemePreference) -> u64 {
+    match preference {
+        .Light => 0,
+        .Dark => 1,
+        .System => 2,
+    }
+}
+
+priv fn theme_preference_from_index(index: u64) -> ThemePreference {
+    if index == 0 { .Light }
+    else if index == 1 { .Dark }
+    else { .System }
+}
+
+priv fn theme_preference_shifted(preference: ThemePreference, forward: bool) -> ThemePreference {
+    let current = theme_preference_index(preference)
+    if forward {
+        theme_preference_from_index((current + 1) % 3)
+    } else {
+        theme_preference_from_index((current + 2) % 3)
+    }
+}
+
+priv fn theme_preference_label(preference: ThemePreference) -> str {
+    match preference {
+        .Light => "Light",
+        .Dark => "Dark",
+        .System => "Follow system",
+    }
+}
+
+priv fn theme_preference_is_system(preference: ThemePreference) -> bool {
+    preference is .System
+}
+
+priv fn theme_preference_explicit_dark(preference: ThemePreference) -> Option<bool> {
+    match preference {
+        .Light => .Some(false),
+        .Dark => .Some(true),
+        .System => .None,
+    }
+}
+
+priv fn theme_preference_resolved_dark(preference: ThemePreference, system_dark: bool) -> bool {
+    let explicit = theme_preference_explicit_dark(preference)
+    if explicit is .Some(dark) { dark } else { system_dark }
+}

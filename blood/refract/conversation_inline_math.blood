@@ -1,0 +1,164 @@
+namespace refract
+
+// Pure in-memory projection of native/src/conversation_view/inline_math.rs.
+// The candidate scanner is supplied source and protected byte ranges; Markdown
+// parsing, formula rendering, GPUI layout, and provider/network work are excluded.
+@derive(std.Eq)
+priv struct ConversationMathCandidate {
+    range: ConversationTextRange,
+    tex: str,
+    dollar_delimited: bool,
+}
+
+priv fn conversation_dollar_candidate(source: str, start: u64) -> Option<ConversationMathCandidate> {
+    if start >= source.len() || std.text.byte(source, start) != 36 { return .None }
+    let content_start: u64 = start + 1
+    let cursor: u64 = content_start
+    let units: u64 = 0
+    while cursor < source.len() {
+        let current = std.text.byte(source, cursor)
+        if current == 36 {
+            if units == 0 { return .None }
+            let tex: str = conversation_slice(source, content_start, cursor)
+            return .Some(ConversationMathCandidate {
+                range: ConversationTextRange { start: start, end: cursor + 1 },
+                tex: tex,
+                dollar_delimited: true,
+            })
+        } else if current == 92 {
+            let next: u64 = cursor + 1
+            if next >= source.len() { return .None }
+            let escaped = std.text.scalar_at(source, next)
+            if escaped == 10 || escaped == 13 { return .None }
+            cursor = next + pdf_text_char_bytes(escaped)
+            units += 1
+        } else if current == 10 || current == 13 {
+            return .None
+        } else {
+            let c = std.text.scalar_at(source, cursor)
+            cursor += pdf_text_char_bytes(c)
+            units += 1
+        }
+    }
+    .None
+}
+
+priv fn conversation_bracket_candidate(source: str, start: u64) -> Option<ConversationMathCandidate> {
+    if start + 1 >= source.len() || std.text.byte(source, start) != 92
+        || std.text.byte(source, start + 1) != 40
+    {
+        return .None
+    }
+    let content_start: u64 = start + 2
+    let cursor: u64 = content_start
+    while cursor < source.len() {
+        if std.text.byte(source, cursor) == 92 && cursor + 1 < source.len()
+            && std.text.byte(source, cursor + 1) == 41
+        {
+            if cursor == content_start { return .None }
+            let tex: str = conversation_slice(source, content_start, cursor)
+            return .Some(ConversationMathCandidate {
+                range: ConversationTextRange { start: start, end: cursor + 2 },
+                tex: tex,
+                dollar_delimited: false,
+            })
+        }
+        let c = std.text.scalar_at(source, cursor)
+        if c == 10 || c == 13 { return .None }
+        cursor += pdf_text_char_bytes(c)
+    }
+    .None
+}
+
+priv fn conversation_candidate_overlap(candidate: ConversationTextRange, protected: [ConversationTextRange]) -> bool {
+    let overlap = for protected_range in protected {
+        if protected_range.start < candidate.end && candidate.start < protected_range.end {
+            break true
+        }
+    } else { false }
+    overlap
+}
+
+priv fn conversation_odd_backslashes_before(text: str, start: u64) -> bool {
+    let count: u64 = 0
+    let cursor: u64 = start
+    while cursor > 0 && std.text.byte(text, cursor - 1) == 92 {
+        count += 1
+        cursor -= 1
+    }
+    count % 2 == 1
+}
+
+priv fn conversation_last_scalar(text: str) -> Option<u32> {
+    let index: u64 = 0
+    let last: Option<u32> = .None
+    while index < text.len() {
+        let c = std.text.scalar_at(text, index)
+        last = .Some(c)
+        index += pdf_text_char_bytes(c)
+    }
+    last
+}
+
+priv fn conversation_dollar_affinity(source: str, candidate: ConversationMathCandidate) -> bool {
+    let start: u64 = candidate.range.start
+    let end: u64 = candidate.range.end
+    let before_dollar: bool = start > 0 && std.text.byte(source, start - 1) == 36
+    let after_dollar: bool = end < source.len() && std.text.byte(source, end) == 36
+    let first_space: bool = !candidate.tex.is_empty()
+        && conversation_unicode_whitespace(std.text.scalar_at(candidate.tex, 0))
+    let last: Option<u32> = conversation_last_scalar(candidate.tex)
+    let last_space: bool = false
+    if last is .Some(c) {
+        last_space = conversation_unicode_whitespace(c)
+    }
+    before_dollar || after_dollar || first_space || last_space
+}
+
+priv fn conversation_inline_math_candidates(
+    source: str,
+    protected: [ConversationTextRange],
+    limit: u64
+) -> Vec<ConversationMathCandidate> {
+    let result: Vec<ConversationMathCandidate> = []
+    let search: u64 = 0
+    while search < source.len() && result.len() < limit {
+        let start: Option<u64> = .None
+        let cursor: u64 = search
+        while cursor < source.len() {
+            let current = std.text.byte(source, cursor)
+            if current == 36 || (current == 92 && cursor + 1 < source.len()
+                && std.text.byte(source, cursor + 1) == 40)
+            {
+                start = .Some(cursor)
+                break
+            }
+            cursor += 1
+        }
+        if start is .Some(at) {
+            let parsed: Option<ConversationMathCandidate> = .None
+            if std.text.byte(source, at) == 36 {
+                parsed = conversation_dollar_candidate(source, at)
+            } else {
+                parsed = conversation_bracket_candidate(source, at)
+            }
+            if parsed is .Some(candidate) {
+                let rejected = conversation_candidate_overlap(candidate.range, protected)
+                    || conversation_odd_backslashes_before(source, candidate.range.start)
+                    || (candidate.dollar_delimited && conversation_dollar_affinity(source, candidate))
+                if rejected {
+                    search = candidate.range.start + 1
+                } else {
+                    let end: u64 = candidate.range.end
+                    result.push(candidate)
+                    search = end
+                }
+            } else {
+                search = at + 1
+            }
+        } else {
+            break
+        }
+    }
+    result
+}

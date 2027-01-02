@@ -1,0 +1,25 @@
+namespace refract
+
+priv fn editor_test_reindent(actual: Option<(str, EditorFindRange)>) -> (str, EditorFindRange) {
+    if actual is .Some(found) { return found.clone() }
+    ("", EditorFindRange { start: 0, end: 0 })
+}
+
+test "indents lines and remaps the selection forward" {
+    let selection = EditorFindRange { start: 0, end: 8 }
+    let result = editor_test_reindent(editor_reindent_lines("one\n two", 0, selection, false))
+    assert result.0 == "  one\n   two"
+    assert result.1.start == 2 && result.1.end == 12
+}
+
+test "outdents spaces and tabs while remapping the selection" {
+    let selection = EditorFindRange { start: 0, end: 15 }
+    let result = editor_test_reindent(editor_reindent_lines("one\n two\n\tthree", 0, selection, true))
+    assert result.0 == "one\ntwo\nthree"
+    assert result.1.start == 0 && result.1.end == 13
+}
+
+test "reports unchanged outdent input as no replacement" {
+    let selection = EditorFindRange { start: 0, end: 10 }
+    assert editor_reindent_lines("plain\ntext", 0, selection, true).is_none()
+}

@@ -1,0 +1,23 @@
+namespace refract
+
+test "expanded folder collection finds every folder path" {
+    let expanded = file_tree_collect_expanded(file_tree_test_tree())
+    assert expanded.len() == 2 && expanded.contains_str("sections") && expanded.contains_str("sections/drafts")
+    assert !expanded.contains_str("main.tex")
+}
+
+test "raw visible folder extent follows row heights expansion and limit" {
+    let collapsed = file_tree_visible_folder_extent(file_tree_test_tree(), std.Set<str>.new(), 1000.0)
+    assert collapsed == 67.0
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("sections")
+    let one_level = file_tree_visible_folder_extent(file_tree_test_tree(), expanded, 1000.0)
+    assert one_level == 134.0
+    let both = std.Set<str>.new()
+    both.insert_str_view("sections")
+    both.insert_str_view("sections/drafts")
+    let all = file_tree_visible_folder_extent(file_tree_test_tree(), both, 1000.0)
+    assert all == 169.5
+    let limited = file_tree_visible_folder_extent(file_tree_test_tree(), both, 100.0)
+    assert limited == 100.0
+}

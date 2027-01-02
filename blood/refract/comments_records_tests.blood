@@ -1,0 +1,20 @@
+namespace refract
+
+test "decodes legacy comment records with defaults" {
+    let record = std.json.decode<CommentRecord>(r#"{"id":"one","file":"main.tex","text":"Clarify this"}"#)?
+    assert record.quote == ""
+    assert !record.resolved
+    assert record.replies.len() == 0
+    assert record.created is .None
+    assert record.anchor is .None
+    assert std.json.decode<CommentRecord>(std.json.encode<CommentRecord>(record))? == record
+}
+
+test "decodes replies and camelCase anchor fields" {
+    let record = std.json.decode<CommentRecord>(r#"{"id":"one","file":"main.tex","quote":"item","text":"Clarify","created":"2026-12-25T00:00:00Z","resolved":true,"replies":[{"text":"Reply"}],"anchor":{"start":0,"end":4,"prefix":"context","suffix":"suffix","sourceHash":"abc","status":"attached"}}"#)?
+    assert record.quote == "item"
+    assert record.resolved
+    assert record.replies.len() == 1 && record.replies[0].text == "Reply"
+    assert record.anchor is .Some(anchor) && anchor.start == 0 && anchor.end == 4 && anchor.source_hash == "abc" && anchor.status == "attached"
+    assert std.json.decode<CommentRecord>(std.json.encode<CommentRecord>(record))? == record
+}

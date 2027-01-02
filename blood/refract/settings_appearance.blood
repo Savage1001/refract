@@ -1,0 +1,80 @@
+namespace refract
+
+priv const SETTINGS_THEME_DURATION: f32 = 0.2
+
+@derive(Copy)
+priv struct ThemeThumbSlide {
+    from: f32,
+    to: u64,
+    started_at: f32,
+}
+
+priv fn settings_theme_ease_out_cubic(t: f32) -> f32 {
+    let clamped = std.f32.clamp(t, 0.0, 1.0)
+    let remaining = 1.0 - clamped
+    1.0 - remaining * remaining * remaining
+}
+
+priv fn settings_theme_elapsed(now: f32, started_at: f32) -> f32 {
+    if now > started_at { now - started_at } else { 0.0 }
+}
+
+priv fn settings_theme_thumb_offset(slide: ThemeThumbSlide, now: f32, reduce_motion: bool) -> f32 {
+    let target = slide.to.to_f64().to_f32()
+    if reduce_motion { return target }
+    let elapsed = settings_theme_elapsed(now, slide.started_at)
+    if elapsed >= SETTINGS_THEME_DURATION { return target }
+    let progress = settings_theme_ease_out_cubic(elapsed / SETTINGS_THEME_DURATION)
+    slide.from + (target - slide.from) * progress
+}
+
+priv fn settings_theme_thumb_active(slide: ThemeThumbSlide, now: f32, reduce_motion: bool) -> bool {
+    !reduce_motion && settings_theme_elapsed(now, slide.started_at) < SETTINGS_THEME_DURATION
+}
+
+priv fn settings_theme_thumb_change(previous: Option<ThemeThumbSlide>, previous_index: u64, target: ThemePreference, now: f32, reduce_motion: bool) -> Option<ThemeThumbSlide> {
+    if reduce_motion { return .None }
+    let from = previous_index.to_f64().to_f32()
+    if previous is .Some(slide) {
+        from = settings_theme_thumb_offset(slide, now, false)
+    }
+    .Some(ThemeThumbSlide {
+        from: from,
+        to: theme_preference_index(target),
+        started_at: now,
+    })
+}
+
+priv fn settings_theme_subtitle(preference: ThemePreference, system_dark: bool) -> str {
+    if preference is .System {
+        if system_dark { return "Follows your system appearance (currently Dark)." }
+        return "Follows your system appearance (currently Light)."
+    }
+    if preference is .Light { return "Always use light appearance." }
+    "Always use dark appearance."
+}
+
+priv fn settings_theme_icon(preference: ThemePreference) -> str {
+    match preference {
+        .Light => "refract/sun.svg",
+        .Dark => "refract/moon.svg",
+        .System => "refract/monitor.svg",
+    }
+}
+
+priv fn settings_theme_segment_id(preference: ThemePreference) -> str {
+    match preference {
+        .Light => "settings-theme-light",
+        .Dark => "settings-theme-dark",
+        .System => "settings-theme-system",
+    }
+}
+
+priv fn settings_theme_key_target(preference: ThemePreference, key: str, modified: bool) -> Option<ThemePreference> {
+    if modified { return .None }
+    if key == "right" || key == "down" { return .Some(theme_preference_shifted(preference, true)) }
+    if key == "left" || key == "up" { return .Some(theme_preference_shifted(preference, false)) }
+    if key == "home" { return .Some(.Light) }
+    if key == "end" { return .Some(.System) }
+    .None
+}

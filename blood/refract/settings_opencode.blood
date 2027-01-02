@@ -1,0 +1,48 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv struct OpenCodeState {
+    installed: bool,
+    supported: bool,
+    busy: bool,
+}
+
+@derive(std.Eq)
+priv struct OpenCodeDisplay {
+    status: str,
+    subtitle: str,
+    connected: bool,
+    active: bool,
+    install_visible: bool,
+    install_label: str,
+    accessibility_label: str,
+    disabled: bool,
+}
+
+priv fn opencode_projection(state: OpenCodeState) -> OpenCodeDisplay {
+    let status: str = ""
+    let subtitle: str = ""
+    if state.installed {
+        status = "Installed"
+        subtitle = "CLI detected on this device"
+    } else if state.supported {
+        status = "Not installed"
+        subtitle = "Install the OpenCode CLI to enable models"
+    } else {
+        status = "Unavailable"
+        subtitle = "Automatic installation is unavailable on this platform."
+    }
+    let install_visible = state.supported && !state.installed
+    let install_label = if state.busy { "Installing…" } else { "Install" }
+    let accessibility_label = if state.busy { "Installing OpenCode…" } else { "Install OpenCode" }
+    OpenCodeDisplay {
+        status: status,
+        subtitle: subtitle,
+        connected: state.installed,
+        active: state.installed,
+        install_visible: install_visible,
+        install_label: install_label,
+        accessibility_label: accessibility_label,
+        disabled: state.busy,
+    }
+}

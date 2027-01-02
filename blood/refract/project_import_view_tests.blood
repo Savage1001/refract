@@ -1,0 +1,59 @@
+namespace refract
+
+test "ports import button labels and readiness gates" {
+    assert project_import_button_label() == "Import ZIP"
+    assert project_import_button_selector() == "import-zip"
+    assert project_import_button_enabled(true)
+    assert !project_import_button_enabled(false)
+    assert project_import_pick_gate(true, false)
+    assert !project_import_pick_gate(true, true)
+    assert !project_import_pick_gate(false, false)
+}
+
+test "ports root titles and inspected archive choice plans" {
+    assert project_import_root_title(.Document("main.tex")) == "main.tex"
+    assert project_import_root_title(.All) == "Import all"
+    let direct = project_import_inspected_plan(["main.tex"], true, 7, 7, true)
+    assert direct.direct && !direct.present && !direct.superseded
+    assert direct.choices.len() == 1 && direct.selected.is_none() && !direct.open_dialog
+    let multiple = project_import_inspected_plan(["first.tex", "second.tex"], true, 7, 7, true)
+    assert !multiple.direct && multiple.present && !multiple.superseded
+    assert multiple.choices.len() == 3 && multiple.open_dialog
+    assert multiple.selected is .Some(choice) && choice is .Document(path) && path == "first.tex"
+    let hidden = project_import_inspected_plan(["first.tex", "second.tex"], false, 7, 7, false)
+    assert hidden.present && hidden.choices.len() == 2 && !hidden.open_dialog
+    let superseded = project_import_inspected_plan(["first.tex", "second.tex"], true, 7, 8, true)
+    assert superseded.superseded && !superseded.present && !superseded.open_dialog
+}
+
+test "ports pending import presentation and supersession gates" {
+    let hidden = project_import_pending_plan(.Some(7), 7, false, false, false)
+    assert hidden.wait && !hidden.clear_draft && !hidden.open_dialog
+    let dialog = project_import_pending_plan(.Some(7), 7, true, true, false)
+    assert dialog.wait && !dialog.clear_draft && !dialog.open_dialog
+    let absent = project_import_pending_plan(.None, 7, true, false, false)
+    assert absent.wait && !absent.clear_draft && !absent.open_dialog
+    let superseded = project_import_pending_plan(.Some(7), 8, true, false, false)
+    assert superseded.clear_draft && !superseded.open_dialog && !superseded.wait
+    let exiting = project_import_pending_plan(.Some(7), 7, true, false, true)
+    assert exiting.wait && !exiting.clear_draft && !exiting.open_dialog
+    let ready = project_import_pending_plan(.Some(7), 7, true, false, false)
+    assert ready.open_dialog && !ready.clear_draft && !ready.wait
+}
+
+test "ports submit root selection and post-import open readiness" {
+    let no_draft = project_import_submit_plan(false, .None, ["first.tex", "second.tex"])
+    assert no_draft.accepted && !no_draft.write && !no_draft.clear_draft && no_draft.roots.len() == 0
+    let invalid = project_import_submit_plan(true, .None, ["first.tex", "second.tex"])
+    assert !invalid.accepted && !invalid.write && !invalid.clear_draft
+    let document = project_import_submit_plan(true, .Some(.Document("second.tex")), ["first.tex", "second.tex"])
+    assert document.accepted && document.write && document.clear_draft
+    assert document.roots.len() == 1 && document.roots[0] == "second.tex"
+    let all = project_import_submit_plan(true, .Some(.All), ["first.tex", "second.tex"])
+    assert all.accepted && all.write && all.clear_draft && all.roots.len() == 2
+    assert project_import_open_gate(true, false, true, false)
+    assert !project_import_open_gate(false, false, true, false)
+    assert !project_import_open_gate(true, true, true, false)
+    assert !project_import_open_gate(true, false, false, false)
+    assert !project_import_open_gate(true, false, true, true)
+}

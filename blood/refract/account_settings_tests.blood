@@ -1,0 +1,149 @@
+namespace refract
+
+test "account mode labels and empty display match native settings" {
+    assert account_mode_title(.Account) == "ChatGPT account"
+    assert account_mode_title(.Cli) == "Codex CLI"
+    let empty = account_display_empty(.Account)
+    assert empty.mode is .Account && !empty.installed && !empty.signed_in
+    assert empty.email is .None && !empty.has_registration && empty.remembered is .None
+}
+
+test "account busy display includes shared work but exit waits only locally" {
+    let both = AccountBusyState { local: true, shared: true }
+    assert account_busy_displayed(both) && account_busy_blocks_exit(both)
+    let shared = AccountBusyState { local: false, shared: true }
+    assert account_busy_displayed(shared) && !account_busy_blocks_exit(shared)
+    let local = AccountBusyState { local: true, shared: false }
+    assert account_busy_displayed(local) && account_busy_blocks_exit(local)
+    let idle = AccountBusyState { local: false, shared: false }
+    assert !account_busy_displayed(idle) && !account_busy_blocks_exit(idle)
+}
+
+test "account connection status preserves native priority and labels" {
+    let cli = AccountDisplay { mode: .Cli, installed: false, signed_in: false, email: .None, has_registration: false, remembered: .None }
+    let cli_status = account_connection_status(cli)
+    assert cli_status.status == "CLI" && cli_status.subtitle == "Using local Codex CLI" && cli_status.connected
+    let setup = AccountDisplay { mode: .Account, installed: false, signed_in: true, email: .None, has_registration: false, remembered: .None }
+    let setup_status = account_connection_status(setup)
+    assert setup_status.status == "Setup needed" && setup_status.subtitle == "Download the Codex runtime to continue." && !setup_status.connected
+    let connected = AccountDisplay { mode: .Account, installed: true, signed_in: true, email: .None, has_registration: false, remembered: .None }
+    let connected_status = account_connection_status(connected)
+    assert connected_status.status == "Connected" && connected_status.subtitle == "Signed in to ChatGPT." && connected_status.connected
+    let named = AccountDisplay { mode: .Account, installed: true, signed_in: true, email: .Some("user"), has_registration: false, remembered: .None }
+    let named_status = account_connection_status(named)
+    assert named_status.status == "Connected" && named_status.subtitle == "Signed in as user" && named_status.connected
+    let signed_out = AccountDisplay { mode: .Account, installed: true, signed_in: false, email: .None, has_registration: false, remembered: .None }
+    let signed_out_status = account_connection_status(signed_out)
+    assert signed_out_status.status == "Not signed in" && signed_out_status.subtitle == "Connect your ChatGPT account to use Codex." && !signed_out_status.connected
+}
+
+test "ports account mode confirmation only for a changed selection" {
+    let changed = account_select_confirmation(.Account, .Some(.Cli))
+    assert changed is .Some(action) && action is .Select(mode) && mode == .Cli
+    assert account_select_confirmation(.Cli, .Some(.Cli)).is_none()
+    assert account_select_confirmation(.Account, .None).is_none()
+}
+
+test "ports account action gates and initial projections" {
+    let exiting = account_action_projection(true, false, true, .SignOut)
+    assert !exiting.accepted && exiting.mode.is_none() && exiting.message.is_empty()
+    assert !exiting.can_cancel && !exiting.work_pending && !exiting.percent_cleared
+    let working = account_action_projection(false, true, true, .SignIn { new_registration: true })
+    assert !working.accepted
+    let shared = account_action_projection(false, false, false, .Select(.Cli))
+    assert !shared.accepted
+    let selected = account_action_projection(false, false, true, .Select(.Cli))
+    assert selected.accepted && selected.mode is .Some(mode) && mode == .Cli
+    assert selected.message == "Updating Codex settings…"
+    assert !selected.can_cancel && selected.work_pending && selected.percent_cleared
+    let sign_in = account_action_projection(false, false, true, .SignIn { new_registration: true })
+    assert sign_in.accepted && sign_in.mode.is_none()
+    assert sign_in.message == "Preparing ChatGPT sign-in…"
+    assert sign_in.can_cancel && sign_in.work_pending && sign_in.percent_cleared
+    let no_registration = account_action_projection(false, false, true, .SignIn { new_registration: false })
+    assert no_registration.accepted && no_registration.can_cancel
+    assert no_registration.message == "Preparing ChatGPT sign-in…"
+    let sign_out = account_action_projection(false, false, true, .SignOut)
+    assert sign_out.accepted && sign_out.mode.is_none()
+    assert sign_out.message == "Signing out of ChatGPT…"
+    assert !sign_out.can_cancel && sign_out.work_pending && sign_out.percent_cleared
+}
+
+test "ports account cancellation, status events, and browser gates" {
+    assert account_cancel_requested(true, true)
+    assert !account_cancel_requested(false, true)
+    assert !account_cancel_requested(true, false)
+    let status = account_status_event("Downloading runtime", .Some(40))
+    assert status.message == "Downloading runtime" && status.percent is .Some(percent) && percent == 40
+    let complete = account_status_event("Done", .None)
+    assert complete.message == "Done" && complete.percent.is_none()
+    assert account_browser_gate(true, false)
+    assert !account_browser_gate(false, false)
+    assert !account_browser_gate(true, true)
+}
+
+test "ports account run messages and status application fallbacks" {
+    let notice = account_run_message(.Ok(.Some("Installed")))
+    assert notice is .Some(message) && message == "Installed"
+    assert account_run_message(.Ok(.None)).is_none()
+    assert account_run_message(.Interrupted).is_none()
+    let error = account_run_message(.Error("disk failed"))
+    assert error is .Some(message) && message == "disk failed"
+    let display = AccountDisplay { mode: .Cli, installed: true, signed_in: true, email: .None, has_registration: false, remembered: .None }
+    let applied = account_apply_status_projection(.Ok(display), false)
+    assert applied.display is .Some(shown) && shown.mode == .Cli
+    assert applied.selected_mode is .Some(mode) && mode == .Cli
+    assert applied.error_message.is_none()
+    let missing = account_apply_status_projection(.Err, false)
+    assert missing.display.is_none() && missing.selected_mode.is_none()
+    assert missing.error_message is .Some(message) && message == "Could not read Codex settings."
+    let preserved = account_apply_status_projection(.Err, true)
+    assert preserved.display.is_none() && preserved.selected_mode.is_none()
+    assert preserved.error_message.is_none()
+}
+
+test "ports account completion state and provider refresh gate" {
+    let ready = account_completion_projection(false)
+    assert ready.work_cleared && !ready.can_cancel && ready.percent_cleared
+    assert ready.refresh_provider && ready.resume_navigation
+    let exiting = account_completion_projection(true)
+    assert exiting.work_cleared && !exiting.can_cancel && exiting.percent_cleared
+    assert !exiting.refresh_provider && exiting.resume_navigation
+}
+
+test "ports account status refresh readiness gate" {
+    assert account_refresh_gate(false, false)
+    assert !account_refresh_gate(true, false)
+    assert !account_refresh_gate(false, true)
+    assert !account_refresh_gate(true, true)
+}
+
+test "ports shared account busy claim and release transitions" {
+    let first = account_try_claim_busy_projection(false)
+    assert first.busy && first.claimed && !first.released
+    let duplicate = account_try_claim_busy_projection(true)
+    assert duplicate.busy && !duplicate.claimed && !duplicate.released
+    let released = account_release_busy_projection()
+    assert !released.busy && !released.claimed && released.released
+    let second = account_try_claim_busy_projection(released.busy)
+    assert second.busy && second.claimed && !second.released
+}
+
+test "ports account runtime progress messages" {
+    let downloading = account_runtime_progress_projection(.Downloading(40))
+    assert downloading.message == "Downloading the Codex runtime…"
+    assert downloading.percent is .Some(percent) && percent == 40
+    let installing = account_runtime_progress_projection(.Installing)
+    assert installing.message == "Installing the Codex runtime…" && installing.percent.is_none()
+}
+
+test "ports account sign-in browser and sign-out messages" {
+    assert account_sign_in_status_message() == "Finish signing in in your browser."
+    let browser = account_browser_event_projection("https://example.test/auth", true, false)
+    assert browser.allowed && browser.url == "https://example.test/auth"
+    let blocked = account_browser_event_projection("https://example.test/auth", true, true)
+    assert !blocked.allowed && blocked.url == "https://example.test/auth"
+    let notice = account_sign_out_notice(false)
+    assert notice is .Some(message) && message == "Signed out on this device. You can also disconnect Refract in ChatGPT Settings."
+    assert account_sign_out_notice(true).is_none()
+}

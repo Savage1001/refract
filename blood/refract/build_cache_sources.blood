@@ -1,0 +1,36 @@
+namespace refract
+
+priv const BUILD_LARGE_FIGURE_BYTES: u64 = 8 * 1024 * 1024
+
+priv struct BuildSource {
+    name: str,
+    contents: Vec<u8>,
+    size: u64,
+    bibliography: bool,
+    figure: bool,
+}
+
+priv fn compare_build_source(left: BuildSource, right: BuildSource) -> std.Ordering {
+    std.text.cmp(left.name, right.name)
+}
+
+priv fn build_other_sources(mut sources: Vec<BuildSource>) -> [u8; 32] {
+    sources.sort_by({ (left: BuildSource, right: BuildSource) -> std.Ordering => compare_build_source(left, right) })
+    let hash = std.hash.Blake3.new()
+    for source in sources {
+        if !source.bibliography {
+            std.hash.Blake3.update(mut hash, std.bytes.of_str(source.name))
+            std.hash.Blake3.update(mut hash, [0])
+            std.hash.Blake3.update(mut hash, source.contents)
+        }
+    }
+    hash.finish()
+}
+
+priv fn build_has_large_figures(sources: Vec<BuildSource>) -> bool {
+    let total: u64 = 0
+    for source in sources {
+        if source.figure { total = std.u64.saturating_add(total, source.size) }
+    }
+    total >= BUILD_LARGE_FIGURE_BYTES
+}

@@ -1,0 +1,28 @@
+namespace refract
+
+// Pure in-memory projection of native/src/editor_find_view.rs open_find.
+// Editor focus, input focus, deferred actions, windows, and file I/O are not implied.
+@derive(std.Eq)
+priv struct EditorFindOpenProjection {
+    visible: bool,
+    anchor: u64,
+    query_seed: Option<str>,
+}
+
+priv fn editor_find_open_projection(
+    active_editor_present: bool,
+    editor_focused: bool,
+    selection: EditorFindRange,
+    selected_text: str
+) -> Option<EditorFindOpenProjection> {
+    if !active_editor_present { return .None }
+    let seed: Option<str> = .None
+    if editor_focused && selection.start != selection.end && !selected_text.contains("\n") {
+        seed = .Some(selected_text.clone())
+    }
+    .Some(EditorFindOpenProjection {
+        visible: true,
+        anchor: selection.start,
+        query_seed: seed,
+    })
+}

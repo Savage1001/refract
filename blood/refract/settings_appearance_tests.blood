@@ -1,0 +1,56 @@
+namespace refract
+
+test "settings theme subtitles name resolved and explicit appearances" {
+    assert settings_theme_subtitle(.System, true) == "Follows your system appearance (currently Dark)."
+    assert settings_theme_subtitle(.System, false) == "Follows your system appearance (currently Light)."
+    assert settings_theme_subtitle(.Light, true) == "Always use light appearance."
+    assert settings_theme_subtitle(.Dark, false) == "Always use dark appearance."
+}
+
+test "settings theme icons and segment ids match native controls" {
+    assert settings_theme_icon(.Light) == "refract/sun.svg"
+    assert settings_theme_icon(.Dark) == "refract/moon.svg"
+    assert settings_theme_icon(.System) == "refract/monitor.svg"
+    assert settings_theme_segment_id(.Light) == "settings-theme-light"
+    assert settings_theme_segment_id(.Dark) == "settings-theme-dark"
+    assert settings_theme_segment_id(.System) == "settings-theme-system"
+}
+
+test "theme ease clamps and settles with a cubic curve" {
+    assert settings_theme_ease_out_cubic(-1.0) == 0.0
+    assert settings_theme_ease_out_cubic(0.0) == 0.0
+    assert settings_theme_ease_out_cubic(0.5) == 0.875
+    assert settings_theme_ease_out_cubic(1.0) == 1.0
+    assert settings_theme_ease_out_cubic(2.0) == 1.0
+}
+
+test "theme thumb samples numeric time and honors reduced motion" {
+    let slide = ThemeThumbSlide { from: 0.0, to: 2, started_at: 0.0 }
+    assert settings_theme_thumb_offset(slide, 0.0, false) == 0.0
+    assert settings_theme_thumb_offset(slide, 0.1, false) == 1.75
+    assert settings_theme_thumb_offset(slide, 1.0, false) == 2.0
+    assert settings_theme_thumb_offset(slide, 0.1, true) == 2.0
+    assert settings_theme_thumb_active(slide, 0.1, false)
+    assert !settings_theme_thumb_active(slide, 1.0, false)
+    assert !settings_theme_thumb_active(slide, 0.1, true)
+}
+
+test "theme thumb reversal starts from the sampled position" {
+    let previous = ThemeThumbSlide { from: 0.0, to: 2, started_at: 0.0 }
+    let changed = settings_theme_thumb_change(.Some(previous), 2, .Light, 0.1, false)
+    assert changed is .Some(slide) && slide.from == 1.75 && slide.to == 0 && slide.started_at == 0.1
+    let initial = settings_theme_thumb_change(.None, 2, .Dark, 20.0, false)
+    assert initial is .Some(slide) && slide.from == 2.0 && slide.to == 1 && slide.started_at == 20.0
+    assert settings_theme_thumb_change(.Some(previous), 2, .Light, 0.1, true) is .None
+}
+
+test "theme key targets preserve navigation and modifier filtering" {
+    assert settings_theme_key_target(.Light, "right", false) is .Some(right_target) && right_target is .Dark
+    assert settings_theme_key_target(.Dark, "down", false) is .Some(down_target) && down_target is .System
+    assert settings_theme_key_target(.Dark, "left", false) is .Some(left_target) && left_target is .Light
+    assert settings_theme_key_target(.Light, "up", false) is .Some(up_target) && up_target is .System
+    assert settings_theme_key_target(.Dark, "home", false) is .Some(home_target) && home_target is .Light
+    assert settings_theme_key_target(.Light, "end", false) is .Some(end_target) && end_target is .System
+    assert settings_theme_key_target(.Light, "enter", false) is .None
+    assert settings_theme_key_target(.Light, "right", true) is .None
+}

@@ -1,0 +1,76 @@
+namespace refract
+
+// Pure in-memory projections of native/src/asset_view.rs; no rasterization, file I/O, or GPUI elements.
+@derive(std.Eq)
+priv struct AssetPdfProjection {
+    visible_page: u32,
+    previous_enabled: bool,
+    next_enabled: bool,
+    page_text: str,
+    loading_text: Option<str>,
+}
+
+priv fn asset_pdf_visible_page(page: u32, pending: Option<u32>) -> u32 {
+    if pending is .Some(pending_page) { return pending_page + 1 }
+    page + 1
+}
+
+priv fn asset_pdf_page_text(visible_page: u32, count: u32) -> str {
+    let text: str = "Page "
+    std.text.push_u64(mut text, visible_page.to_u64())
+    text.push(" of ")
+    std.text.push_u64(mut text, count.to_u64())
+    text
+}
+
+priv fn asset_pdf_loading_text(visible_page: u32) -> str {
+    let text: str = "Loading page "
+    std.text.push_u64(mut text, visible_page.to_u64())
+    text.push("…")
+    text
+}
+
+priv fn asset_pdf_projection(page: u32, count: u32, pending: Option<u32>) -> AssetPdfProjection {
+    let visible = asset_pdf_visible_page(page, pending)
+    let previous = pending.is_none() && visible > 1
+    let next = pending.is_none() && visible < count
+    let loading: Option<str> = .None
+    if pending.is_some() { loading = .Some(asset_pdf_loading_text(visible)) }
+    AssetPdfProjection {
+        visible_page: visible,
+        previous_enabled: previous,
+        next_enabled: next,
+        page_text: asset_pdf_page_text(visible, count),
+        loading_text: loading,
+    }
+}
+
+priv fn asset_pdf_target(page: u32, count: u32, delta: i32) -> u32 requires count > 0 {
+    let sum = page.to_i64() + delta.to_i64()
+    let target: u32 = if sum < 0 { 0 } else if sum > 4_294_967_295 { 4_294_967_295 } else { sum.to_u32() }
+    let last = count - 1
+    if target > last { last } else { target }
+}
+
+priv fn asset_pdf_step_request(pending: Option<u32>, page: u32, count: u32, delta: i32) -> Option<u32> requires count > 0 {
+    if pending.is_some() { return .None }
+    let target = asset_pdf_target(page, count, delta)
+    if page == target { return .None }
+    .Some(target)
+}
+
+priv fn asset_preview_image_error_message() -> str {
+    "Could not preview this image."
+}
+
+priv fn asset_preview_pdf_error_message(error: str) -> str {
+    let message: str = "Could not preview PDF: "
+    message.push(error)
+    message
+}
+
+priv fn asset_preview_render_error_message(error: str) -> str {
+    let message: str = "Could not render this page: "
+    message.push(error)
+    message
+}

@@ -1,0 +1,222 @@
+namespace refract
+
+// Pure in-memory projections of native/src/sidebar_disclosure.rs.
+// Window visibility, focus handles, SVG painting, and animation requests are inputs only.
+@derive(Copy, std.Eq)
+priv enum SidebarDisclosureTarget {
+    Outline,
+    Folder,
+}
+
+@derive(Copy)
+priv struct SidebarDisclosureMotion {
+    target: SidebarDisclosureTarget,
+    extent: f32,
+    from: f32,
+    to: f32,
+    start: f32,
+    frame_time: f32,
+    paused_at: Option<f32>,
+}
+
+@derive(Copy)
+priv struct SidebarDisclosureFrame {
+    height: f32,
+    extent: f32,
+    request_animation: bool,
+}
+
+@derive(Copy)
+priv enum SidebarDisclosureFrameProjection {
+    Idle,
+    Cancel,
+    Frame(SidebarDisclosureFrame),
+}
+
+priv fn sidebar_disclosure_chevron_openness(
+    expanded: bool,
+    frame_present: bool,
+    extent: f32,
+    height: f32
+) -> f32 {
+    if frame_present && extent > 0.0 {
+        return std.f32.clamp(height / extent, 0.0, 1.0)
+    }
+    if expanded { 1.0 } else { 0.0 }
+}
+
+priv fn sidebar_disclosure_rotation(openness: f32) -> f32 {
+    openness * 1.5707963267948966
+}
+
+priv fn sidebar_disclosure_motion_height(
+    motion: SidebarDisclosureMotion,
+    now: f32
+) -> Option<f32> {
+    let sample_at: f32 = now
+    if motion.paused_at is .Some(paused) { sample_at = paused }
+    let progress = workspace_layout_progress(motion.start, sample_at)
+    if progress is .Some(progress) {
+        .Some(workspace_motion_mix(motion.from, motion.to, progress))
+    } else {
+        .None
+    }
+}
+
+priv fn sidebar_disclosure_start_projection(
+    target: SidebarDisclosureTarget,
+    previous: Option<SidebarDisclosureMotion>,
+    same_target: bool,
+    same_geometry: bool,
+    expanding: bool,
+    extent: f32,
+    reduce_motion: bool,
+    visible: bool,
+    now: f32
+) -> Option<SidebarDisclosureMotion> {
+    if reduce_motion || !visible { return .None }
+    let fallback: f32 = if expanding { 0.0 } else { extent }
+    let from: f32 = fallback
+    if previous is .Some(old) {
+        if same_target && same_geometry {
+            let sampled = sidebar_disclosure_motion_height(old, now)
+            if sampled is .Some(value) { from = value }
+        }
+    }
+    let to: f32 = if expanding { extent } else { 0.0 }
+    if std.f32.abs(from - to) < 0.5 { return .None }
+    .Some(SidebarDisclosureMotion {
+        target: target,
+        extent: extent,
+        from: from,
+        to: to,
+        start: now,
+        frame_time: now,
+        paused_at: .None,
+    })
+}
+
+priv fn sidebar_disclosure_frame_projection(
+    active: bool,
+    motion: SidebarDisclosureMotion,
+    reduce_motion: bool,
+    visible: bool,
+    same_geometry: bool,
+    outline_measured: bool,
+    last_input_was_keyboard: bool,
+    sidebar_focused: bool,
+    trigger_focused: bool,
+    now: f32
+) -> SidebarDisclosureFrameProjection {
+    if !active { return .Idle }
+    let paused: bool = motion.paused_at.is_some()
+    let outline_waiting: bool = false
+    if !outline_measured {
+        if motion.target is .Outline { outline_waiting = true }
+    }
+    if reduce_motion || !visible || !same_geometry || outline_waiting ||
+        (!paused && last_input_was_keyboard && sidebar_focused && !trigger_focused) {
+        return .Cancel
+    }
+    let sampled = sidebar_disclosure_motion_height(motion, now)
+    if sampled is .Some(height) {
+        return .Frame(SidebarDisclosureFrame {
+            height: height,
+            extent: motion.extent,
+            request_animation: !paused,
+        })
+    }
+    .Cancel
+}
+
+priv fn sidebar_disclosure_hold_projection(
+    active: bool,
+    paused_at: Option<f32>,
+    frame_time: f32
+) -> Option<f32> {
+    if active && paused_at.is_none() { return .Some(frame_time) }
+    paused_at
+}
+
+priv fn sidebar_disclosure_resume_start(
+    active: bool,
+    paused_at: Option<f32>,
+    start: f32,
+    now: f32
+) -> Option<f32> {
+    if active {
+        if paused_at is .Some(paused) {
+            let elapsed: f32 = if now > paused { now - paused } else { 0.0 }
+            return .Some(start + elapsed)
+        }
+    }
+    .None
+}
+
+// Pure projection of native/src/main.rs settle_sidebar_disclosure selection and notification gates.
+@derive(Copy, std.Eq)
+priv struct SidebarDisclosureSettleProjection {
+    settled: bool,
+    notify_file_tree: bool,
+}
+
+priv fn sidebar_disclosure_settle_projection(
+    selection_present: bool,
+    active: bool
+) -> SidebarDisclosureSettleProjection {
+    let settled: bool = selection_present && active
+    return SidebarDisclosureSettleProjection {
+        settled: settled,
+        notify_file_tree: settled,
+    }
+}
+
+// Pure projection of native/src/main.rs resume_sidebar_disclosure selection and notification gates.
+// The App clock and file-tree update are caller-supplied inputs, not effects of this projection.
+@derive(Copy, std.Eq)
+priv struct SidebarDisclosureResumeProjection {
+    resumed: bool,
+    notify_file_tree: bool,
+    start: Option<f32>,
+}
+
+priv fn sidebar_disclosure_resume_projection(
+    selection_present: bool,
+    active: bool,
+    paused_at: Option<f32>,
+    start: f32,
+    now: f32
+) -> SidebarDisclosureResumeProjection {
+    let resumed_start: Option<f32> = .None
+    if selection_present {
+        resumed_start = sidebar_disclosure_resume_start(active, paused_at, start, now)
+    }
+    let resumed: bool = resumed_start.is_some()
+    return SidebarDisclosureResumeProjection {
+        resumed: resumed,
+        notify_file_tree: resumed,
+        start: resumed_start,
+    }
+}
+
+// Pure projection of native/src/sidebar_disclosure.rs tree_changed folder-key retention.
+// Folder path keys are caller-supplied data; focus handles, motion, window visibility,
+// notification, painting, filesystem operations, and App/window effects are not implied.
+@derive(std.Eq)
+priv struct SidebarDisclosureTreeChangedProjection {
+    retained_folders: Vec<str>,
+}
+
+priv fn sidebar_disclosure_tree_changed_projection(
+    folders: Vec<str>,
+    entries: Vec<ProjectTreeNode>
+) -> SidebarDisclosureTreeChangedProjection {
+    let retained = folders.clone()
+    if !retained.is_empty() {
+        let expanded = file_tree_collect_expanded(entries)
+        retained.retain({ (path: str) -> bool => expanded.contains_str(path) })
+    }
+    return SidebarDisclosureTreeChangedProjection {
+        retained_folders: retained,
+    }
+}

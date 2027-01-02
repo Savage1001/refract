@@ -1,0 +1,48 @@
+namespace refract
+
+priv fn native_manual_repeat(text: str, count: u64) -> str {
+    let result: str = ""
+    let index: u64 = 0
+    while index < count {
+        result.push(text)
+        index += 1
+    }
+    result
+}
+
+test "joins simple manual title context without an omission marker" {
+    let messages: Vec<NativeMessage> = [
+        native_context_message(.User, "Question", []),
+        native_context_message(.Assistant, "Answer", []),
+    ]
+    assert native_title_context_manual(messages) == "USER:\nQuestion\n\nASSISTANT:\nAnswer"
+}
+
+test "retains opening and recent context within the regeneration budget" {
+    let messages: Vec<NativeMessage> = [
+        native_context_message(.User, "Original request", []),
+        native_context_message(.User, "Old tangent", []),
+    ]
+    let index: u64 = 0
+    while index < 8 {
+        let text = "Follow-up "
+        text.push(std.text.show(index))
+        text.push(" ")
+        text.push(native_manual_repeat("??", 2000))
+        messages.push(native_context_message(.User, text, []))
+        index += 1
+    }
+    let recent = "Recent answer "
+    recent.push(native_manual_repeat("x", 4000))
+    recent.push(" final result")
+    messages.push(native_context_message(.Assistant, recent, []))
+
+    let context = native_title_context_manual(messages)
+    assert utf16_len(context) <= NATIVE_TITLE_CONTEXT_LIMIT
+    assert context.starts_with("[Earlier content truncated]\n\n")
+    assert context.contains("Original request")
+    assert !context.contains("Old tangent")
+    assert context.contains("Follow-up 7")
+    assert context.contains("Recent answer")
+    assert context.ends_with("final result")
+}

@@ -1,0 +1,34 @@
+namespace refract
+
+@derive(std.Eq)
+priv struct EditorDocument {
+    saved: str,
+    current: str,
+    saved_hash: [u8; 32],
+    saved_len: u64,
+    dirty: bool,
+    save_error: Option<str>,
+    revision: u64,
+    saved_revision: u64,
+}
+
+priv fn source_digest(source: str) -> ([u8; 32], u64) {
+    (std.hash.blake3(source), source.len())
+}
+
+priv fn editor_matches_saved(document: EditorDocument) -> bool {
+    document.current == document.saved
+}
+
+priv fn editor_mark_saved(document: EditorDocument) -> EditorDocument {
+    EditorDocument {
+        saved: document.saved.clone(),
+        current: document.current.clone(),
+        saved_hash: document.saved_hash,
+        saved_len: document.saved_len,
+        dirty: false,
+        save_error: document.save_error.clone(),
+        revision: document.revision,
+        saved_revision: document.revision,
+    }
+}

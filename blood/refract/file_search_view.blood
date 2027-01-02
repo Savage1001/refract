@@ -1,0 +1,63 @@
+namespace refract
+
+@derive(std.Eq)
+priv struct FileSearchInputProjection {
+    placeholder: str,
+    aria_label: str,
+    clean_on_escape: bool,
+    clear_id: str,
+    clear_visible: bool,
+}
+
+priv fn file_search_input_projection(query: str) -> FileSearchInputProjection {
+    FileSearchInputProjection {
+        placeholder: "Search files",
+        aria_label: "Search project",
+        clean_on_escape: true,
+        clear_id: "clear-file-search",
+        clear_visible: !query.is_empty(),
+    }
+}
+
+priv fn file_search_result_summary(count: u64) -> str {
+    if count == 1 { return "1 result" }
+    let label: str = ""
+    std.text.push_u64(mut label, count)
+    label.push(" results")
+    label
+}
+
+priv fn file_search_empty_message() -> str {
+    "No matches. Try another search."
+}
+
+priv fn file_search_error_message(error: str) -> str {
+    let message: str = "Couldn’t search project files: "
+    message.push(error)
+    message
+}
+
+priv fn file_search_hit_location(file: str, line: u32) -> str {
+    let location: str = file.clone()
+    location.push(":")
+    std.text.push_u64(mut location, line.to_u64())
+    location
+}
+
+priv fn file_search_scalar_utf16_units(c: u32) -> u64 {
+    if c > 0xFFFF { 2 } else { 1 }
+}
+
+priv fn file_search_character_column(line: str, utf16_column: u64) -> u32 {
+    let offset: u64 = 0
+    let count: u32 = 0
+    let byte: u64 = 0
+    while byte < line.len() {
+        let c = std.text.scalar_at(line, byte)
+        offset += file_search_scalar_utf16_units(c)
+        if offset > utf16_column { break }
+        count += 1
+        byte += pdf_text_char_bytes(c)
+    }
+    count
+}

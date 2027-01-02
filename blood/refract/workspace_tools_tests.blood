@@ -1,0 +1,77 @@
+namespace refract
+
+priv fn workspace_test_selection(
+    tool: Option<WorkspaceTool>,
+    last_tool: WorkspaceTool,
+    expansion: Option<WorkspaceToolsExpansion>,
+    comparisons: u64
+) -> WorkspaceToolSelection {
+    WorkspaceToolSelection {
+        tool: tool,
+        last_tool: last_tool,
+        tools_expansion: expansion,
+        comparison_count: comparisons,
+    }
+}
+
+test "ports workspace tool labels and identifiers" {
+    assert workspace_tool_label(.ProjectInfo) == "Project Info"
+    assert workspace_tool_label(.Versions) == "Versions"
+    assert workspace_tool_label(.Comments) == "Comments"
+    assert workspace_tool_label(.Logs) == "Logs"
+    assert workspace_tool_id(.ProjectInfo) == "tool-info"
+    assert workspace_tool_id(.Versions) == "tool-versions"
+    assert workspace_tool_id(.Comments) == "tool-comments"
+    assert workspace_tool_id(.Logs) == "tool-logs"
+}
+
+test "ports expansion update and toggle gates" {
+    let default = workspace_tool_selection_default()
+    assert default.tool.is_none() && default.last_tool == .Logs
+    assert !workspace_tools_expanded(default.tools_expansion)
+    let opened = workspace_tools_expansion_update(.None, .Manual, true, false)
+    assert opened is .Some(reason) && reason == .Manual
+    let compact = workspace_tools_expansion_update(.None, .Manual, true, true)
+    assert compact.is_none()
+    let existing = workspace_tools_expansion_update(.Some(.Logs), .Manual, true, false)
+    assert existing is .Some(reason) && reason == .Logs
+    let closed = workspace_tools_expansion_update(.Some(.Comparison), .Comparison, false, false)
+    assert closed.is_none()
+    let other = workspace_tools_expansion_update(.Some(.Logs), .Comparison, false, false)
+    assert other is .Some(reason) && reason == .Logs
+    assert workspace_toggle_expansion(.None) is .Some(reason) && reason == .Manual
+    assert workspace_toggle_expansion(.Some(.Manual)).is_none()
+    assert workspace_toggle_expansion(.Some(.Comparison)).is_none()
+}
+
+test "ports comparison clearing and tool selection transitions" {
+    let cleared = workspace_test_selection(.None, .Logs, .Some(.Comparison), 2)
+    workspace_clear_comparisons(mut cleared)
+    assert cleared.comparison_count == 0 && cleared.tools_expansion.is_none()
+    let manual = workspace_test_selection(.None, .Logs, .Some(.Manual), 2)
+    workspace_clear_comparisons(mut manual)
+    assert manual.comparison_count == 0 && manual.tools_expansion is .Some(reason) && reason == .Manual
+    let selected = workspace_tool_selection_default()
+    assert workspace_select_tool(mut selected, .ProjectInfo)
+    assert selected.tool is .Some(tool) && tool == .ProjectInfo
+    assert selected.last_tool == .ProjectInfo && selected.comparison_count == 0
+    assert !workspace_select_tool(mut selected, .ProjectInfo)
+    let versions = workspace_test_selection(.Some(.Comments), .Comments, .Some(.Manual), 2)
+    assert workspace_select_tool(mut versions, .Versions)
+    assert versions.tool is .Some(tool) && tool == .Versions
+    assert versions.last_tool == .Versions && versions.comparison_count == 2
+    assert versions.tools_expansion is .Some(reason) && reason == .Manual
+    let comments = workspace_test_selection(.Some(.Versions), .Versions, .Some(.Comparison), 2)
+    assert workspace_select_tool(mut comments, .Comments)
+    assert comments.comparison_count == 0 && comments.tools_expansion.is_none()
+}
+
+test "ports close-tool state without loading or motion side effects" {
+    let closed = workspace_test_selection(.Some(.Comments), .Comments, .Some(.Manual), 2)
+    assert workspace_close_tools(mut closed)
+    assert closed.tool.is_none() && closed.last_tool == .Comments
+    assert closed.comparison_count == 0 && closed.tools_expansion.is_none()
+    let empty = workspace_tool_selection_default()
+    assert !workspace_close_tools(mut empty)
+    assert empty.tool.is_none() && empty.comparison_count == 0
+}

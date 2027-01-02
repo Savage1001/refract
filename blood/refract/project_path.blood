@@ -1,0 +1,130 @@
+namespace refract
+
+priv fn is_invalid_byte(b: u8) -> bool {
+    b <= 31 || b == 127 || b == 34 || b == 42 || b == 47 || b == 58 || b == 60 || b == 62 || b == 63 || b == 92 || b == 124
+}
+
+priv fn is_refract_reserved(name: str) -> bool {
+    name.lower().starts_with(".refract")
+}
+
+priv fn is_valid_project_component(name: str, reject_leading_dot: bool) -> bool {
+    if name.is_empty() || name.len() > 255 { return false }
+    if name == "." || name == ".." { return false }
+    if reject_leading_dot && name.starts_with(".") { return false }
+    if name.ends_with(".") || name.ends_with(" ") { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        if is_invalid_byte(name.byte(i)) { return false }
+        i += 1
+    }
+    let lower = name.lower()
+    if is_refract_reserved(lower) { return false }
+    let pieces = lower.split(".")
+    let device = pieces.get(0)?? lower
+    if device == "con" || device == "prn" || device == "aux" || device == "nul" { return false }
+    if device.starts_with("com") {
+        let suffix = device.strip_prefix("com")?? ""
+        if suffix == "1" || suffix == "2" || suffix == "3" || suffix == "4" || suffix == "5" || suffix == "6" || suffix == "7" || suffix == "8" || suffix == "9" || suffix == "¹" || suffix == "²" || suffix == "³" { return false }
+    }
+    if device.starts_with("lpt") {
+        let suffix = device.strip_prefix("lpt")?? ""
+        if suffix == "1" || suffix == "2" || suffix == "3" || suffix == "4" || suffix == "5" || suffix == "6" || suffix == "7" || suffix == "8" || suffix == "9" || suffix == "¹" || suffix == "²" || suffix == "³" { return false }
+    }
+    true
+}
+
+priv fn is_valid_archive_component(name: str) -> bool {
+    is_valid_project_component(name, false)
+}
+
+priv fn normalize_project_path(value: str) -> Option<str> {
+    let normalized = value.replace("\\", "/")
+    if normalized.is_empty() { return .Some("") }
+    let parts = normalized.split("/")
+    if parts.len() > 128 { return .None }
+    for part in parts {
+        if !is_valid_project_component(part, true) { return .None }
+    }
+    .Some(normalized)
+}
+
+priv fn project_path_is_root(path: str) -> bool {
+    path.is_empty()
+}
+
+priv fn project_path_depth(path: str) -> u64 {
+    if path.is_empty() { return 0 }
+    path.split("/").len()
+}
+
+priv fn project_path_components(path: str) -> Vec<str> {
+    if path.is_empty() { return [] }
+    path.split("/")
+}
+
+priv fn project_path_name(path: str) -> str {
+    if path.is_empty() { return "" }
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn project_path_parent_str(path: str) -> str {
+    if path.is_empty() { return "" }
+    let parts = path.split("/")
+    if parts.len() < 2 { return "" }
+    let parents = []
+    let index: u64 = 0
+    while index + 1 < parts.len() {
+        parents.push(parts[index].clone())
+        index += 1
+    }
+    std.text.join(parents, "/")
+}
+
+priv fn project_path_parent(path: str) -> Option<str> {
+    if path.is_empty() { return .None }
+    .Some(project_path_parent_str(path))
+}
+
+priv fn project_path_ancestors(path: str) -> Vec<str> {
+    if path.is_empty() { return [] }
+    let parts = path.split("/")
+    let ancestors = []
+    let prefix: str = ""
+    let index: u64 = 0
+    while index + 1 < parts.len() {
+        if !prefix.is_empty() { prefix.push("/") }
+        prefix.push(parts[index].clone())
+        ancestors.push(prefix.clone())
+        index += 1
+    }
+    ancestors
+}
+
+priv fn project_path_join_component(base: str, name: str) -> Option<str> {
+    if !is_valid_project_component(name, true) { return .None }
+    if base.is_empty() { return normalize_project_path(name) }
+    if project_path_depth(base) + 1 > 128 { return .None }
+    normalize_project_path(std.text.concat(std.text.concat(base, "/"), name))
+}
+
+priv fn project_path_join(base: str, relative: str) -> Option<str> {
+    if relative.is_empty() { return .Some(base.clone()) }
+    if base.is_empty() { return .Some(relative.clone()) }
+    if project_path_depth(base) + project_path_depth(relative) > 128 { return .None }
+    normalize_project_path(std.text.concat(std.text.concat(base, "/"), relative))
+}
+
+priv fn project_path_strip_prefix(path: str, prefix: str) -> Option<str> {
+    if prefix.is_empty() { return .Some(path.clone()) }
+    if path == prefix { return .Some("") }
+    if !path.starts_with(prefix) { return .None }
+    let rest = path[prefix.len()..]
+    if !rest.starts_with("/") { return .None }
+    normalize_project_path(rest[1..].clone())
+}
+
+priv fn project_path_starts_with_path(path: str, prefix: str) -> bool {
+    project_path_strip_prefix(path, prefix).is_some()
+}

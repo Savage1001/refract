@@ -1,0 +1,178 @@
+namespace refract
+
+@derive(Copy) priv struct PdfTextBounds {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+@derive(Copy) priv struct PdfTextRange {
+    start: u64,
+    end: u64,
+}
+
+@derive(Copy) priv struct PdfGlyphText {
+    bounds: PdfTextBounds,
+    text_start: u64,
+    text_len: u64,
+    separator: Option<u32>,
+    vertical: bool,
+    forward: bool,
+}
+
+@derive(Copy) priv struct PdfLineBand {
+    top: f32,
+    bottom: f32,
+    range: PdfTextRange,
+}
+
+priv struct PdfTextPage {
+    glyphs: Vec<PdfGlyphText>,
+    line_bands: Vec<PdfLineBand>,
+    text_buf: str,
+}
+
+priv fn pdf_text_page_new() -> PdfTextPage {
+    PdfTextPage {
+        glyphs: [],
+        line_bands: [],
+        text_buf: "",
+    }
+}
+
+priv fn pdf_text_bounded_range(range: PdfTextRange, limit: u64) -> PdfTextRange {
+    let end = if range.end < limit { range.end } else { limit }
+    let start = if range.start < end { range.start } else { end }
+    PdfTextRange { start: start, end: end }
+}
+
+priv fn pdf_text_starts_whitespace(text: str) -> bool {
+    for c: u32 in text.chars() { return std.text.is_whitespace(std.text.Char(c)) }
+    false
+}
+
+priv fn pdf_text_ends_whitespace(text: str) -> bool {
+    let last: u32 = 0
+    let found = false
+    for c: u32 in text.chars() {
+        last = c
+        found = true
+    }
+    found && std.text.is_whitespace(std.text.Char(last))
+}
+
+priv fn pdf_glyph_text(page: PdfTextPage, glyph: PdfGlyphText) -> Option<str> {
+    let start = glyph.text_start
+    let end = start + glyph.text_len
+    if end > page.text_buf.len() { return .None }
+    let view = std.text.get_view(page.text_buf, start, end)
+    if view is .Some(view) { .Some(view.to_owned()) } else { .None }
+}
+
+priv fn pdf_text_page_push(mut page: PdfTextPage, glyph: PdfGlyphText) {
+    let index = page.glyphs.len()
+    let bounds = glyph.bounds
+    let starts_line = if glyph.separator is .Some(separator) && separator == 10 {
+        true
+    } else if index > 0 {
+        let previous = page.glyphs[index - 1]
+        let shift = if glyph.vertical {
+            std.f32.abs((bounds.left + bounds.right - previous.bounds.left - previous.bounds.right) / 2.0)
+        } else {
+            std.f32.abs((bounds.top + bounds.bottom - previous.bounds.top - previous.bounds.bottom) / 2.0)
+        }
+        let height = if glyph.vertical {
+            std.f32.max(bounds.right - bounds.left, previous.bounds.right - previous.bounds.left)
+        } else {
+            std.f32.max(bounds.bottom - bounds.top, previous.bounds.bottom - previous.bounds.top)
+        }
+        shift > height * 0.5
+    } else {
+        false
+    }
+    if page.line_bands.len() > 0 && !starts_line {
+        let band_index = page.line_bands.len() - 1
+        let band = page.line_bands[band_index]
+        page.line_bands[band_index] = PdfLineBand {
+            top: std.f32.min(band.top, bounds.top),
+            bottom: std.f32.max(band.bottom, bounds.bottom),
+            range: PdfTextRange { start: band.range.start, end: index + 1 },
+        }
+    } else {
+        page.line_bands.push(PdfLineBand {
+            top: bounds.top,
+            bottom: bounds.bottom,
+            range: PdfTextRange { start: index, end: index + 1 },
+        })
+    }
+    page.glyphs.push(glyph)
+}
+
+priv fn pdf_text_page_text(page: PdfTextPage, range: PdfTextRange) -> str {
+    let bounded = pdf_text_bounded_range(range, page.glyphs.len())
+    let text: str = ""
+    let index = bounded.start
+    while index < bounded.end {
+        let glyph = page.glyphs[index]
+        let piece = pdf_glyph_text(page, glyph)
+        if piece is .Some(piece) {
+            if glyph.separator is .Some(separator)
+                && !text.is_empty()
+                && (separator == 10 || !pdf_text_ends_whitespace(text))
+                && !pdf_text_starts_whitespace(piece)
+            {
+                text.push(std.text.from_scalar(separator))
+            }
+            text.push(piece)
+        }
+        index += 1
+    }
+    text
+}
+
+priv fn pdf_text_distance(bounds: PdfTextBounds, x: f32, y: f32) -> f32 {
+    let dx = std.f32.max(std.f32.max(bounds.left - x, x - bounds.right), 0.0)
+    let dy = std.f32.max(std.f32.max(bounds.top - y, y - bounds.bottom), 0.0)
+    dx * dx + dy * dy
+}
+
+priv fn pdf_text_glyph_at(page: PdfTextPage, x: f32, y: f32, allow_outside: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_distance: f32 = std.f32.INFINITY
+    let index: u64 = 0
+    while index < page.glyphs.len() {
+        let glyph = page.glyphs[index]
+        let distance = pdf_text_distance(glyph.bounds, x, y)
+        if distance == 0.0 { return .Some(index) }
+        if allow_outside {
+            let better = if best is .Some(best_index) {
+                distance < best_distance || (distance == best_distance && index < best_index)
+            } else {
+                true
+            }
+            if better {
+                best = .Some(index)
+                best_distance = distance
+            }
+        }
+        index += 1
+    }
+    if allow_outside { best } else { .None }
+}
+
+priv fn pdf_text_caret(page: PdfTextPage, x: f32, y: f32, allow_outside: bool) -> Option<u64> {
+    let found = pdf_text_glyph_at(page, x, y, allow_outside)
+    if found is .Some(index) {
+        let glyph = page.glyphs[index]
+        let bounds = glyph.bounds
+        let past_midpoint = if glyph.vertical {
+            y >= (bounds.top + bounds.bottom) / 2.0
+        } else {
+            x >= (bounds.left + bounds.right) / 2.0
+        }
+        .Some(index + if past_midpoint == glyph.forward { 1 } else { 0 })
+    } else {
+        .None
+    }
+}

@@ -1,0 +1,3228 @@
+namespace refract
+
+// Pure in-memory projection of native/src/project_thumbnails.rs scan ordering.
+// Worker scheduling, rasterization, thumbnail loading, and cache I/O are not implied.
+priv fn project_thumbnail_id_present(projects: Vec<str>, id: str) -> bool {
+    for project in projects {
+        if project == id { return true }
+    }
+    false
+}
+
+priv fn project_thumbnail_scan_queue(
+    projects: Vec<str>,
+    visible: Vec<str>,
+    rendered_order: Vec<str>
+) -> Vec<str> {
+    let seen = std.Set<str>.new()
+    let queue: Vec<str> = []
+    for id in rendered_order {
+        if project_thumbnail_id_present(projects, id) && seen.insert_str_view(id) {
+            queue.push(id.clone())
+        }
+    }
+    for id in visible {
+        if seen.insert_str_view(id) { queue.push(id.clone()) }
+    }
+    for id in projects {
+        if seen.insert_str_view(id) { queue.push(id.clone()) }
+    }
+    queue
+}
+
+priv const PROJECT_THUMBNAIL_MAX_ENTRIES: u64 = 60
+
+@derive(std.Eq)
+priv enum ProjectThumbnailOutcome {
+    Missing,
+    Present(str),
+}
+
+priv struct ProjectThumbnailScanState {
+    next: u64,
+    entries: std.Set<str>,
+    pending: std.Map<u64, ProjectThumbnailOutcome>,
+}
+
+@derive(std.Eq)
+priv struct ProjectThumbnailScanProjection {
+    admitted: bool,
+    closed: bool,
+    enqueue_count: u64,
+    batch: Vec<str>,
+}
+
+// Pure ThumbnailScan::accept projection; channels, workers, and scanning are not implied.
+priv fn project_thumbnail_scan_accept(
+    mut state: ProjectThumbnailScanState,
+    seq: u64,
+    outcome: ProjectThumbnailOutcome
+) -> ProjectThumbnailScanProjection {
+    if seq < state.next || state.entries.len() == PROJECT_THUMBNAIL_MAX_ENTRIES {
+        return ProjectThumbnailScanProjection {
+            admitted: false,
+            closed: false,
+            enqueue_count: 0,
+            batch: [],
+        }
+    }
+    state.pending.insert(seq, outcome.clone())
+    let start = state.next
+    let batch: Vec<str> = []
+    let closed: bool = false
+    while state.entries.len() < PROJECT_THUMBNAIL_MAX_ENTRIES {
+        let .Some(removed) = state.pending.remove(state.next) else { break }
+        state.next += 1
+        if removed is .Present(id) {
+            state.entries.insert_str_view(id)
+            batch.push(id.clone())
+        }
+    }
+    if state.entries.len() == PROJECT_THUMBNAIL_MAX_ENTRIES {
+        closed = true
+        state.pending = std.Map<u64, ProjectThumbnailOutcome>.new()
+    }
+    let enqueue_count: u64 = if closed { 0 } else { state.next - start }
+    ProjectThumbnailScanProjection {
+        admitted: true,
+        closed: closed,
+        enqueue_count: enqueue_count,
+        batch: batch,
+    }
+}
+
+// Pure projection of native Scan::drop and ProjectThumbnails::is_current_scan.
+// Caller-supplied presence and identity gates keep tasks, channels, windows, and App effects out.
+priv fn project_thumbnail_scan_drop_projection(scan_present: bool) -> bool {
+    return scan_present
+}
+
+priv fn project_thumbnail_is_current_scan_projection(
+    scan_present: bool,
+    same_cancel: bool
+) -> bool {
+    return scan_present && same_cancel
+}
+
+// Pure projection of native scan replacement and drop-cancellation identity.
+// Caller-supplied presence and identity gates keep tasks, channels, windows, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailScanReplacementProjection {
+    drop_cancel_requested: bool,
+    replacement_installed: bool,
+    current_identity: bool,
+}
+
+priv fn project_thumbnail_scan_replacement_projection(
+    previous_present: bool,
+    replacement_present: bool,
+    same_replacement_cancel: bool
+) -> ProjectThumbnailScanReplacementProjection {
+    let drop_cancel_requested = project_thumbnail_scan_drop_projection(previous_present)
+    let replacement_installed = replacement_present
+    let current_identity = project_thumbnail_is_current_scan_projection(
+        replacement_present, same_replacement_cancel
+    )
+    return ProjectThumbnailScanReplacementProjection {
+        drop_cancel_requested: drop_cancel_requested,
+        replacement_installed: replacement_installed,
+        current_identity: current_identity,
+    }
+}
+
+// Pure projection of native refresh_project_thumbnails selection and projects-result gates.
+// Caller-supplied gates keep App, window, painting, and thumbnail effects out.
+priv fn project_thumbnail_refresh_gate_projection(
+    selection_present: bool,
+    projects_ok: bool
+) -> bool {
+    return !selection_present && projects_ok
+}
+
+// Pure projection of native refresh existing-entry reuse and migration-flag selection.
+// Caller-supplied loaded, pending, and cache gates keep loading, windows, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailRefreshExistingProjection {
+    reuse_existing: bool,
+    load_cache: bool,
+    migrated_from_legacy: bool,
+}
+
+priv fn project_thumbnail_refresh_existing_projection(
+    loaded: bool,
+    pending_migration: bool,
+    cache_migrated: bool
+) -> ProjectThumbnailRefreshExistingProjection {
+    let reuse_existing = loaded
+    return ProjectThumbnailRefreshExistingProjection {
+        reuse_existing: reuse_existing,
+        load_cache: !reuse_existing,
+        migrated_from_legacy: if reuse_existing { pending_migration } else { cache_migrated },
+    }
+}
+
+// Pure projection of the native refresh cache-load cancellation, publish update,
+// and notification guards.
+// Caller-supplied load, cancellation, and update-error gates keep executors, windows,
+// and App effects out; notify_requested is data only.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailCacheLoadGuardProjection {
+    publish_cached: bool,
+    cancelled_before_publish: bool,
+    update_attempted: bool,
+    publish_applied: bool,
+    notify_requested: bool,
+}
+
+priv fn project_thumbnail_cache_load_guard_projection(
+    cache_loaded: bool,
+    cancelled: bool,
+    update_error: bool
+) -> ProjectThumbnailCacheLoadGuardProjection {
+    let update_attempted = cache_loaded && !cancelled
+    let publish_applied = update_attempted && !update_error
+    return ProjectThumbnailCacheLoadGuardProjection {
+        publish_cached: update_attempted,
+        cancelled_before_publish: cache_loaded && cancelled,
+        update_attempted: update_attempted,
+        publish_applied: publish_applied,
+        notify_requested: publish_applied,
+    }
+}
+
+// Pure projection of native refresh-loop update, error, cap, and cancellation gates.
+// Caller-supplied gates keep channels, UI updates, executors, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailRefreshLoopProjection {
+    update_attempted: bool,
+    cancel_on_error: bool,
+    stop: bool,
+    commit_gate: bool,
+}
+
+priv fn project_thumbnail_refresh_loop_projection(
+    batch_present: bool,
+    update_error: bool,
+    scan_capped: bool,
+    cancelled: bool
+) -> ProjectThumbnailRefreshLoopProjection {
+    let update_attempted = batch_present
+    let cancel_on_error = batch_present && update_error
+    let stop = cancel_on_error || scan_capped || cancelled
+    return ProjectThumbnailRefreshLoopProjection {
+        update_attempted: update_attempted,
+        cancel_on_error: cancel_on_error,
+        stop: stop,
+        commit_gate: !cancelled && !cancel_on_error,
+    }
+}
+
+// Pure projection of native streamed-merge current-scan and notification gates.
+// Caller-supplied batch, identity, and update-error gates keep channels, windows,
+// painting, and App effects out; notify_requested is data only.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailStreamedMergeProjection {
+    merge_applied: bool,
+    notify_requested: bool,
+    cancel_on_update_error: bool,
+}
+
+priv fn project_thumbnail_streamed_merge_projection(
+    batch_present: bool,
+    current_scan: bool,
+    update_error: bool
+) -> ProjectThumbnailStreamedMergeProjection {
+    let merge_applied = batch_present && current_scan && !update_error
+    return ProjectThumbnailStreamedMergeProjection {
+        merge_applied: merge_applied,
+        notify_requested: merge_applied,
+        cancel_on_update_error: batch_present && update_error,
+    }
+}
+
+// Pure projection of native thumbnail_worker cancellation, closed-send, and result-send gates.
+// Caller-supplied gates keep channels, workers, PDF loading, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailWorkerGateProjection {
+    load: bool,
+    send: bool,
+    stopped: bool,
+}
+
+priv fn project_thumbnail_worker_gate_projection(
+    cancelled: bool,
+    send_closed: bool,
+    send_error: bool
+) -> ProjectThumbnailWorkerGateProjection {
+    let stopped_before_load = cancelled || send_closed
+    let load = !stopped_before_load
+    let send = load && !send_error
+    return ProjectThumbnailWorkerGateProjection {
+        load: load,
+        send: send,
+        stopped: stopped_before_load || (load && send_error),
+    }
+}
+
+// Pure projection of native worker cached-outcome fallback and miss reporting.
+// Caller-supplied presence gates keep PDF loading, channels, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailWorkerOutcomeProjection {
+    cached_fallback: bool,
+    outcome_present: bool,
+    report_miss: bool,
+    send_attempted: bool,
+}
+
+priv fn project_thumbnail_worker_outcome_projection(
+    cached_present: bool,
+    load_failed: bool,
+    loaded_present: bool
+) -> ProjectThumbnailWorkerOutcomeProjection {
+    let cached_fallback = load_failed && cached_present
+    let outcome_present = if load_failed { cached_present } else { loaded_present }
+    return ProjectThumbnailWorkerOutcomeProjection {
+        cached_fallback: cached_fallback,
+        outcome_present: outcome_present,
+        report_miss: !outcome_present,
+        send_attempted: true,
+    }
+}
+
+// Pure projection of native worker wakeup and join gates.
+// Caller-supplied channel and worker presence keeps tasks, channels, and App effects out;
+// no actual drop, wake, or await is implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailWorkerWakeProjection {
+    receive_dropped: bool,
+    jobs_dropped: bool,
+    wake_requested: bool,
+    join_attempted: bool,
+    join_count: u64,
+}
+
+priv fn project_thumbnail_worker_wake_projection(
+    receive_present: bool,
+    jobs_present: bool,
+    worker_count: u64
+) -> ProjectThumbnailWorkerWakeProjection {
+    let receive_dropped = receive_present
+    let jobs_dropped = jobs_present
+    let wake_requested = receive_dropped && jobs_dropped
+    let join_attempted = wake_requested && worker_count > 0
+    let join_count = if join_attempted { worker_count } else { 0 }
+    return ProjectThumbnailWorkerWakeProjection {
+        receive_dropped: receive_dropped,
+        jobs_dropped: jobs_dropped,
+        wake_requested: wake_requested,
+        join_attempted: join_attempted,
+        join_count: join_count,
+    }
+}
+
+// Pure PdfStamp/ThumbnailRecord projections; metadata, hashing, PNG, and cache I/O are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailStamp {
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    byte_len: u64,
+}
+
+priv fn project_thumbnail_stamp_from_modified(
+    before_epoch: bool,
+    secs: i64,
+    nanos: u32,
+    byte_len: u64
+) -> ProjectThumbnailStamp {
+    if !before_epoch {
+        return ProjectThumbnailStamp {
+            mtime_secs: secs,
+            mtime_nanos: nanos,
+            byte_len: byte_len,
+        }
+    }
+    if nanos == 0 {
+        return ProjectThumbnailStamp {
+            mtime_secs: 0 - secs,
+            mtime_nanos: 0,
+            byte_len: byte_len,
+        }
+    }
+    ProjectThumbnailStamp {
+        mtime_secs: 0 - secs - 1,
+        mtime_nanos: 1_000_000_000 - nanos,
+        byte_len: byte_len,
+    }
+}
+
+priv fn project_thumbnail_record_matches(
+    record: ProjectThumbnailStamp,
+    stamp: ProjectThumbnailStamp
+) -> bool {
+    record == stamp
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailWithStampProjection {
+    reused: bool,
+    stamp: ProjectThumbnailStamp,
+}
+
+priv fn project_thumbnail_with_stamp_projection(
+    record: ProjectThumbnailStamp,
+    stamp: ProjectThumbnailStamp
+) -> ProjectThumbnailWithStampProjection {
+    if project_thumbnail_record_matches(record, stamp) {
+        return ProjectThumbnailWithStampProjection { reused: true, stamp: record }
+    }
+    ProjectThumbnailWithStampProjection { reused: false, stamp: stamp }
+}
+
+// Pure projection of native pdf_stamp path construction and symlink_metadata gates.
+// Caller-supplied presence and type gates keep filesystem reads and PDF effects out.
+priv fn project_thumbnail_pdf_stamp_path(root: str, project_id: str) -> str {
+    let build_dir = std.path.join(std.path.join(root, project_id), ".refract-build")
+    return std.path.join(build_dir, "main.pdf")
+}
+
+priv fn project_thumbnail_pdf_stamp_gate_projection(
+    project_id_valid: bool,
+    build_metadata_present: bool,
+    build_is_dir: bool,
+    build_is_symlink: bool,
+    pdf_metadata_present: bool,
+    pdf_is_file: bool,
+    pdf_is_symlink: bool
+) -> bool {
+    return project_id_valid && build_metadata_present && build_is_dir && !build_is_symlink
+        && pdf_metadata_present && pdf_is_file && !pdf_is_symlink
+}
+
+// Pure projection of native/src/project_thumbnails.rs load_thumbnail reuse and
+// cancellation data. Caller-supplied presence and match gates keep PDF reads, hashing,
+// rasterization, metadata, cache I/O, window, painting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailLoadProjection {
+    cached_stamp_reuse: bool,
+    pdf_missing: bool,
+    digest_reuse: bool,
+    fallback_stamp: bool,
+    cancelled_before_render: bool,
+    render_gate: bool,
+}
+
+priv fn project_thumbnail_load_projection(
+    existing_present: bool,
+    stamp_present: bool,
+    stamp_matches: bool,
+    pdf_present: bool,
+    digest_matches: bool,
+    cancelled: bool
+) -> ProjectThumbnailLoadProjection {
+    let cached_stamp_reuse = existing_present && stamp_present && stamp_matches
+    let pdf_missing = !cached_stamp_reuse && !pdf_present
+    let digest_reuse = !cached_stamp_reuse && pdf_present && existing_present && digest_matches
+    let fallback_stamp = !cached_stamp_reuse && pdf_present && !stamp_present
+    let cancelled_before_render = !cached_stamp_reuse && !digest_reuse && pdf_present && cancelled
+    let render_gate = !cached_stamp_reuse && !digest_reuse && pdf_present && !cancelled
+    return ProjectThumbnailLoadProjection {
+        cached_stamp_reuse: cached_stamp_reuse,
+        pdf_missing: pdf_missing,
+        digest_reuse: digest_reuse,
+        fallback_stamp: fallback_stamp,
+        cancelled_before_render: cancelled_before_render,
+        render_gate: render_gate,
+    }
+}
+
+// Pure projection of the native Windows WINDOWS_THUMBNAIL_RENDER guard scope.
+// This is distinct from the cache save lock. Caller-supplied guard, poison, and
+// cancellation gates keep mutexes, rasterization, PNG encoding, window, painting,
+// and App effects out; encoding is only scoped data, not an implemented effect.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailWindowsRasterProjection {
+    poison_recovered: bool,
+    cancelled_before_dispatch: bool,
+    interrupted: bool,
+    dispatch_gate: bool,
+    encode_scope_unlocked: bool,
+}
+
+priv fn project_thumbnail_windows_raster_projection(
+    guard_acquired: bool,
+    poisoned: bool,
+    cancelled: bool
+) -> ProjectThumbnailWindowsRasterProjection {
+    let poison_recovered = guard_acquired && poisoned
+    let cancelled_before_dispatch = guard_acquired && cancelled
+    let dispatch_gate = guard_acquired && !cancelled
+    let encode_scope_unlocked = dispatch_gate
+    return ProjectThumbnailWindowsRasterProjection {
+        poison_recovered: poison_recovered,
+        cancelled_before_dispatch: cancelled_before_dispatch,
+        interrupted: cancelled_before_dispatch,
+        dispatch_gate: dispatch_gate,
+        encode_scope_unlocked: encode_scope_unlocked,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs worker-count and scan enqueue
+// numeric data. Caller-supplied queue lengths and channel state keep workers, channels,
+// rasterization, cache I/O, window, painting, and App effects out.
+priv const PROJECT_THUMBNAIL_MAX_WORKERS: u64 = 4
+priv const PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD: u64 = 16
+priv const PROJECT_THUMBNAIL_CHANNEL_CAPACITY: u64 = 8
+priv const PROJECT_THUMBNAIL_BATCH_SIZE: u64 = 4
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailEnqueueProjection {
+    admitted: u64,
+    closed: bool,
+}
+
+priv fn project_thumbnail_worker_count(queue_len: u64) -> u64 {
+    if queue_len < PROJECT_THUMBNAIL_MAX_WORKERS { return queue_len }
+    return PROJECT_THUMBNAIL_MAX_WORKERS
+}
+
+priv fn project_thumbnail_scan_enqueue_projection(
+    remaining: u64,
+    count: u64,
+    channel_closed: bool
+) -> ProjectThumbnailEnqueueProjection {
+    let admitted: u64 = if channel_closed {
+        0
+    } else {
+        if remaining < count { remaining } else { count }
+    }
+    let remaining_after = remaining - admitted
+    return ProjectThumbnailEnqueueProjection {
+        admitted: admitted,
+        closed: remaining_after == 0,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs cache records, change/save
+// decisions, and legacy fallback data. Caller-supplied IDs, records, and presence gates
+// keep cache/file/PNG decoding, hashing, filesystem I/O, window, painting, and App effects
+// out of this projection.
+priv fn project_thumbnail_cache_id_byte_valid(b: u8) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || b == 45 || b == 95
+}
+
+priv fn project_thumbnail_cache_id_valid(id: str) -> bool {
+    if id.is_empty() { return false }
+    let index: u64 = 0
+    while index < id.len() {
+        if !project_thumbnail_cache_id_byte_valid(id.byte(index)) { return false }
+        index += 1
+    }
+    return true
+}
+
+@derive(std.Eq)
+priv struct ProjectThumbnailCacheRecord {
+    id: str,
+    digest: [u8; 32],
+    png_digest: [u8; 32],
+    stamp: ProjectThumbnailStamp,
+}
+
+priv fn project_thumbnail_cache_changed_projection(
+    previous: std.Map<str, ProjectThumbnailCacheRecord>,
+    current: std.Map<str, ProjectThumbnailCacheRecord>
+) -> bool {
+    if previous.len() != current.len() { return true }
+    let keys = current.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let current_found = current.lookup_str(id)
+        let previous_found = previous.lookup_str(id)
+        if current_found is .Some(value) {
+            if previous_found is .None { return true }
+            if previous_found is .Some(old) && old != value { return true }
+        }
+        index += 1
+    }
+    return false
+}
+
+priv fn project_thumbnail_should_save_projection(
+    migrated_from_legacy: bool,
+    changed: bool
+) -> bool {
+    return migrated_from_legacy || changed
+}
+
+priv fn project_thumbnail_png_write_projection(
+    rewrite_pngs: bool,
+    previous_present: bool,
+    digest_changed: bool,
+    path_present: bool
+) -> bool {
+    let changed = !previous_present || digest_changed
+    return rewrite_pngs || changed || !path_present
+}
+
+// Pure projection of native/src/project_thumbnails.rs save_cache PNG atomic-write errors.
+// Builds on the existing PNG-write decision projection. Role 0 is write success and role 1
+// is a write error; the outcome is ignored when no write is attempted, and other roles are
+// invalid when an attempt is gated. A write error propagates and blocks later PNG writes,
+// the index write, and removals. Caller-supplied role gates keep filesystem writes and App
+// effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailCachePngWriteErrorProjection {
+    attempted: bool,
+    png_write_succeeded: bool,
+    error_propagated: bool,
+    later_png_writes_blocked: bool,
+    index_write_blocked: bool,
+    removals_blocked: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_cache_png_write_error_projection(
+    rewrite_pngs: bool,
+    previous_present: bool,
+    digest_changed: bool,
+    path_present: bool,
+    write_role: u64
+) -> ProjectThumbnailCachePngWriteErrorProjection {
+    let attempted = project_thumbnail_png_write_projection(
+        rewrite_pngs, previous_present, digest_changed, path_present
+    )
+    let succeeded = write_role == 0
+    let failed = write_role == 1
+    let valid = !attempted || succeeded || failed
+    let png_write_succeeded = attempted && valid && succeeded
+    let error_propagated = attempted && valid && failed
+    let later_png_writes_blocked = error_propagated
+    let index_write_blocked = error_propagated
+    let removals_blocked = error_propagated
+    return ProjectThumbnailCachePngWriteErrorProjection {
+        attempted: attempted,
+        png_write_succeeded: png_write_succeeded,
+        error_propagated: error_propagated,
+        later_png_writes_blocked: later_png_writes_blocked,
+        index_write_blocked: index_write_blocked,
+        removals_blocked: removals_blocked,
+        valid: valid,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailLoadCacheProjection {
+    split_reused: bool,
+    legacy_fallback: bool,
+    migrated_from_legacy: bool,
+}
+
+priv fn project_thumbnail_load_cache_projection(
+    split_present: bool,
+    legacy_present: bool
+) -> ProjectThumbnailLoadCacheProjection {
+    if split_present {
+        return ProjectThumbnailLoadCacheProjection {
+            split_reused: true,
+            legacy_fallback: false,
+            migrated_from_legacy: false,
+        }
+    }
+    return ProjectThumbnailLoadCacheProjection {
+        split_reused: false,
+        legacy_fallback: true,
+        migrated_from_legacy: legacy_present,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs load_split_cache index failure.
+// Role 0 is success and role 1 is failure for each stage; other roles are invalid.
+// Open failure skips decoding; either failure rejects the split index. Caller-supplied
+// role gates keep filesystem and JSON I/O, record loading, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailSplitIndexFailureProjection {
+    open_attempted: bool,
+    open_succeeded: bool,
+    decode_attempted: bool,
+    decode_succeeded: bool,
+    split_present: bool,
+    index_rejected: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_split_index_open_decode_failure_projection(
+    open_role: u64,
+    decode_role: u64
+) -> ProjectThumbnailSplitIndexFailureProjection {
+    let open_succeeded = open_role == 0
+    let open_failed = open_role == 1
+    let open_valid = open_succeeded || open_failed
+    let decode_succeeded = decode_role == 0
+    let decode_failed = decode_role == 1
+    let decode_valid = decode_succeeded || decode_failed
+    let valid = open_valid && decode_valid
+    let open_attempted = valid
+    let open_ok = valid && open_succeeded
+    let decode_attempted = open_ok
+    let decode_ok = decode_attempted && valid && decode_succeeded
+    let open_error = valid && open_failed
+    let decode_error = valid && open_ok && decode_failed
+    let split_present = decode_ok
+    let index_rejected = open_error || decode_error
+    return ProjectThumbnailSplitIndexFailureProjection {
+        open_attempted: open_attempted,
+        open_succeeded: open_ok,
+        decode_attempted: decode_attempted,
+        decode_succeeded: decode_ok,
+        split_present: split_present,
+        index_rejected: index_rejected,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs load_legacy_cache record filtering.
+// Decode role 0 is success and role 1 is a base64 error; other roles are invalid.
+// An invalid ID skips decoding, while a decode error skips the record. Caller-supplied
+// gates keep filesystem, base64, image decoding, rasterization, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailLegacyRecordFilterProjection {
+    id_gate: bool,
+    decode_attempted: bool,
+    decode_succeeded: bool,
+    decode_failed: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_legacy_record_filter_projection(
+    id_valid: bool,
+    decode_role: u64
+) -> ProjectThumbnailLegacyRecordFilterProjection {
+    let decode_succeeded = decode_role == 0
+    let decode_failed = decode_role == 1
+    let decode_valid = decode_succeeded || decode_failed
+    let valid = decode_valid
+    let id_gate = valid && id_valid
+    let decode_attempted = valid && id_valid
+    let decode_ok = decode_attempted && decode_succeeded
+    let decode_error = decode_attempted && decode_failed
+    return ProjectThumbnailLegacyRecordFilterProjection {
+        id_gate: id_gate,
+        decode_attempted: decode_attempted,
+        decode_succeeded: decode_ok,
+        decode_failed: decode_error,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs load_legacy_cache open/decode fallback.
+// Role 0 is success and role 1 is failure for each stage; other roles are invalid.
+// A failed open skips decoding; a failed decode defaults to an empty record list.
+// Caller-supplied role gates keep filesystem and JSON I/O, image decoding, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailLegacyFallbackProjection {
+    open_attempted: bool,
+    open_succeeded: bool,
+    decode_attempted: bool,
+    decode_succeeded: bool,
+    records_defaulted: bool,
+    entries_empty: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_legacy_open_decode_fallback_projection(
+    open_role: u64,
+    decode_role: u64
+) -> ProjectThumbnailLegacyFallbackProjection {
+    let open_succeeded = open_role == 0
+    let open_failed = open_role == 1
+    let open_valid = open_succeeded || open_failed
+    let decode_succeeded = decode_role == 0
+    let decode_failed = decode_role == 1
+    let decode_valid = decode_succeeded || decode_failed
+    let valid = open_valid && decode_valid
+    let open_attempted = valid
+    let open_ok = valid && open_succeeded
+    let decode_attempted = open_ok
+    let decode_ok = decode_attempted && valid && decode_succeeded
+    let open_error = valid && open_failed
+    let decode_error = valid && open_ok && decode_failed
+    let records_defaulted = open_error || decode_error
+    let entries_empty = records_defaulted
+    return ProjectThumbnailLegacyFallbackProjection {
+        open_attempted: open_attempted,
+        open_succeeded: open_ok,
+        decode_attempted: decode_attempted,
+        decode_succeeded: decode_ok,
+        records_defaulted: records_defaulted,
+        entries_empty: entries_empty,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs load_split_cache record capping.
+// Caller-supplied record IDs are considered only through MAX_ENTRIES; later records
+// are not examined. Filesystem I/O, image decoding, rasterization, and App effects
+// are not implied.
+priv fn project_thumbnail_cache_load_record_cap_projection(
+    records: Vec<str>
+) -> Vec<str> {
+    let considered: Vec<str> = []
+    for record in records {
+        if considered.len() >= PROJECT_THUMBNAIL_MAX_ENTRIES { break }
+        considered.push(record.clone())
+    }
+    considered
+}
+
+// Pure projection of native/src/project_thumbnails.rs load_split_cache PNG gates.
+// Caller-supplied ID, open, metadata, length, and read gates keep path construction,
+// filesystem I/O, image decoding, rasterization, window, painting, and App effects out.
+// Metadata lengths above MAX_PNG_BYTES skip the read; exact-limit reads remain gated.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailCacheLoadPngGateProjection {
+    path_gate: bool,
+    open_attempted: bool,
+    open_gate: bool,
+    metadata_attempted: bool,
+    metadata_gate: bool,
+    size_gate: bool,
+    read_attempted: bool,
+    read_gate: bool,
+    oversize_skipped: bool,
+}
+
+priv fn project_thumbnail_cache_load_png_gate_projection(
+    id_valid: bool,
+    open_present: bool,
+    metadata_present: bool,
+    png_len: u64,
+    read_present: bool
+) -> ProjectThumbnailCacheLoadPngGateProjection {
+    let path_gate = id_valid
+    let open_attempted = path_gate
+    let open_gate = open_attempted && open_present
+    let metadata_attempted = open_gate
+    let metadata_gate = metadata_attempted && metadata_present
+    let size_gate = metadata_gate && png_len <= PROJECT_THUMBNAIL_MAX_PNG_BYTES
+    let read_attempted = size_gate
+    let read_gate = read_attempted && read_present
+    let oversize_skipped = metadata_gate && png_len > PROJECT_THUMBNAIL_MAX_PNG_BYTES
+    return ProjectThumbnailCacheLoadPngGateProjection {
+        path_gate: path_gate,
+        open_attempted: open_attempted,
+        open_gate: open_gate,
+        metadata_attempted: metadata_attempted,
+        metadata_gate: metadata_gate,
+        size_gate: size_gate,
+        read_attempted: read_attempted,
+        read_gate: read_gate,
+        oversize_skipped: oversize_skipped,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs cache_dir_for path selection.
+// Parent roles 0/1/2 are absent, present nonempty, and present empty; stem roles
+// 0/1/2/3 are absent, present UTF-8 nonempty, present empty, and non-UTF-8.
+// Caller-supplied components and role gates keep path decoding, filesystem I/O,
+// window, painting, PDF/rasterization, and App effects out of this projection.
+@derive(std.Eq)
+priv struct ProjectThumbnailCacheDirSelectionProjection {
+    parent_gate: bool,
+    stem_gate: bool,
+    parent_default: bool,
+    stem_default: bool,
+    join_attempted: bool,
+    cache_dir: str,
+    valid: bool,
+}
+
+priv fn project_thumbnail_cache_dir_selection_projection(
+    parent_role: u64,
+    parent: str,
+    stem_role: u64,
+    stem: str
+) -> ProjectThumbnailCacheDirSelectionProjection {
+    let parent_absent = parent_role == 0
+    let parent_present = parent_role == 1
+    let parent_empty = parent_role == 2
+    let parent_valid = parent_absent || parent_present || parent_empty
+    let stem_absent = stem_role == 0
+    let stem_present = stem_role == 1
+    let stem_empty = stem_role == 2
+    let stem_non_utf8 = stem_role == 3
+    let stem_valid = stem_absent || stem_present || stem_empty || stem_non_utf8
+    let valid = parent_valid && stem_valid
+    let parent_gate = valid && parent_present
+    let stem_gate = valid && stem_present
+    let parent_default = valid && (parent_absent || parent_empty)
+    let stem_default = valid && (stem_absent || stem_empty || stem_non_utf8)
+    let join_attempted = valid
+    let selected_parent = if parent_gate { parent.clone() } else { "." }
+    let selected_stem = if stem_gate { stem.clone() } else { "thumbnails" }
+    let cache_dir = if valid { std.path.join(selected_parent, selected_stem) } else { "" }
+    return ProjectThumbnailCacheDirSelectionProjection {
+        parent_gate: parent_gate,
+        stem_gate: stem_gate,
+        parent_default: parent_default,
+        stem_default: stem_default,
+        join_attempted: join_attempted,
+        cache_dir: cache_dir,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs thumbnail_from_png acceptance.
+// Caller-supplied digest and decode gates keep hashing, PNG decoding, image framing,
+// cache I/O, window, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngProjection {
+    digest_match: bool,
+    decode_gate: bool,
+    accepted: bool,
+}
+
+priv fn project_thumbnail_png_accept_projection(
+    png_digest_matches: bool,
+    decode_present: bool
+) -> ProjectThumbnailPngProjection {
+    let decode_gate = png_digest_matches
+    let accepted = png_digest_matches && decode_present
+    return ProjectThumbnailPngProjection {
+        digest_match: png_digest_matches,
+        decode_gate: decode_gate,
+        accepted: accepted,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs cache-save sync-mode data.
+// Write role 0 is a PNG and role 1 is the index commit-point write; other roles
+// are invalid. Caller-supplied role gates keep atomic writes, syncing, and App
+// effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailCacheSyncModeProjection {
+    sync_all: bool,
+    commit_point: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_cache_sync_mode_projection(
+    write_role: u64
+) -> ProjectThumbnailCacheSyncModeProjection {
+    let png = write_role == 0
+    let index = write_role == 1
+    let valid = png || index
+    let sync_all = valid && index
+    let commit_point = valid && index
+    return ProjectThumbnailCacheSyncModeProjection {
+        sync_all: sync_all,
+        commit_point: commit_point,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs cache-save index serialization.
+// Role 0 is serialization success and role 1 is serialization error; other roles
+// are invalid. A serialization error propagates and blocks the index write and
+// subsequent PNG/legacy removals. Caller-supplied role gates keep JSON encoding,
+// atomic writes, removals, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailIndexSerializationProjection {
+    serialized: bool,
+    error_propagated: bool,
+    index_write_blocked: bool,
+    removals_blocked: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_index_serialization_projection(
+    serialization_role: u64
+) -> ProjectThumbnailIndexSerializationProjection {
+    let succeeded = serialization_role == 0
+    let failed = serialization_role == 1
+    let valid = succeeded || failed
+    let serialized = valid && succeeded
+    let error_propagated = valid && failed
+    let index_write_blocked = error_propagated
+    let removals_blocked = error_propagated
+    return ProjectThumbnailIndexSerializationProjection {
+        serialized: serialized,
+        error_propagated: error_propagated,
+        index_write_blocked: index_write_blocked,
+        removals_blocked: removals_blocked,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs save_cache ordering data.
+// Caller-supplied project order, entry records, PNG-path presence, and the entry cap keep
+// path checks, filesystem writes, decoding, cache I/O, window, painting, and App effects out.
+priv fn project_thumbnail_cache_save_order_projection(
+    projects: Vec<str>,
+    entries: std.Map<str, ProjectThumbnailCacheRecord>,
+    png_path_present: bool
+) -> Vec<str> {
+    let ordered: Vec<str> = []
+    for project in projects {
+        if ordered.len() >= PROJECT_THUMBNAIL_MAX_ENTRIES { break }
+        if png_path_present && entries.contains_str(project) {
+            ordered.push(project.clone())
+        }
+    }
+    return ordered
+}
+
+// Pure projection of native/src/project_thumbnails.rs save_cache directory creation.
+// Role 0 is create-dir success and role 1 is a create-dir error; other roles are invalid.
+// A create-dir error propagates and blocks PNG writes, the index write, and removals.
+// Caller-supplied role gates keep directory creation, ordered collection, filesystem
+// writes, removals, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailCacheCreateDirErrorProjection {
+    directory_created: bool,
+    error_propagated: bool,
+    png_writes_blocked: bool,
+    index_write_blocked: bool,
+    removals_blocked: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_cache_create_dir_error_projection(
+    create_dir_role: u64
+) -> ProjectThumbnailCacheCreateDirErrorProjection {
+    let succeeded = create_dir_role == 0
+    let failed = create_dir_role == 1
+    let valid = succeeded || failed
+    let directory_created = valid && succeeded
+    let error_propagated = valid && failed
+    let png_writes_blocked = error_propagated
+    let index_write_blocked = error_propagated
+    let removals_blocked = error_propagated
+    return ProjectThumbnailCacheCreateDirErrorProjection {
+        directory_created: directory_created,
+        error_propagated: error_propagated,
+        png_writes_blocked: png_writes_blocked,
+        index_write_blocked: index_write_blocked,
+        removals_blocked: removals_blocked,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs save_cache index atomic-write errors.
+// Role 0 is index-write success and role 1 is an index-write error; other roles are invalid.
+// An index-write error propagates and blocks stale-PNG cleanup and legacy-file removal.
+// Caller-supplied role gates keep JSON encoding, atomic writes, directory iteration, removals,
+// and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailCacheIndexWriteErrorProjection {
+    index_write_succeeded: bool,
+    error_propagated: bool,
+    png_cleanup_blocked: bool,
+    legacy_removal_blocked: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_cache_index_write_error_projection(
+    index_write_role: u64
+) -> ProjectThumbnailCacheIndexWriteErrorProjection {
+    let succeeded = index_write_role == 0
+    let failed = index_write_role == 1
+    let valid = succeeded || failed
+    let index_write_succeeded = valid && succeeded
+    let error_propagated = valid && failed
+    let png_cleanup_blocked = error_propagated
+    let legacy_removal_blocked = error_propagated
+    return ProjectThumbnailCacheIndexWriteErrorProjection {
+        index_write_succeeded: index_write_succeeded,
+        error_propagated: error_propagated,
+        png_cleanup_blocked: png_cleanup_blocked,
+        legacy_removal_blocked: legacy_removal_blocked,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs cache-save read-dir errors.
+// Role 0 is read-dir success and role 1 is a read-dir error that is ignored.
+// A read-dir error skips cleanup without propagating. Caller-supplied role gates
+// keep directory iteration, per-entry errors, removals, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailReadDirErrorProjection {
+    read_dir_succeeded: bool,
+    ignored_error: bool,
+    cleanup_attempted: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_read_dir_error_projection(
+    read_dir_role: u64
+) -> ProjectThumbnailReadDirErrorProjection {
+    let succeeded = read_dir_role == 0
+    let failed = read_dir_role == 1
+    let valid = succeeded || failed
+    let read_dir_succeeded = valid && succeeded
+    let ignored_error = valid && failed
+    let cleanup_attempted = read_dir_succeeded
+    return ProjectThumbnailReadDirErrorProjection {
+        read_dir_succeeded: read_dir_succeeded,
+        ignored_error: ignored_error,
+        cleanup_attempted: cleanup_attempted,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs cache-save directory entries.
+// Role 0 is a valid entry and role 1 is an entry error skipped by flatten;
+// other roles are invalid. Caller-supplied role gates keep directory iteration,
+// path decoding, removals, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailDirectoryEntryErrorProjection {
+    entry_considered: bool,
+    ignored_error: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_directory_entry_error_projection(
+    entry_role: u64
+) -> ProjectThumbnailDirectoryEntryErrorProjection {
+    let valid_entry = entry_role == 0
+    let entry_error = entry_role == 1
+    let valid = valid_entry || entry_error
+    let entry_considered = valid && valid_entry
+    let ignored_error = valid && entry_error
+    return ProjectThumbnailDirectoryEntryErrorProjection {
+        entry_considered: entry_considered,
+        ignored_error: ignored_error,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs cache-save current-ID set.
+// Caller-supplied ordered IDs are collected into a set for stale-PNG membership;
+// duplicates are deduplicated. Directory iteration, path checks, filesystem I/O,
+// window, painting, and App effects are not implied.
+priv fn project_thumbnail_current_id_set_projection(
+    ordered_ids: Vec<str>
+) -> std.Set<str> {
+    let current = std.Set<str>.new()
+    for id in ordered_ids {
+        let _inserted = current.insert(id.clone())
+    }
+    return current
+}
+
+// Pure projection of native/src/project_thumbnails.rs stale-PNG removal decision data.
+// Caller-supplied read-dir, extension, stem-presence, and current-membership gates keep
+// directory iteration, path decoding, filesystem removal, window, painting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailStalePngDecisionProjection {
+    considered: bool,
+    valid_stem: bool,
+    current_present: bool,
+    remove: bool,
+}
+
+priv fn project_thumbnail_stale_png_decision_projection(
+    read_dir_gate: bool,
+    extension_png: bool,
+    stem_present: bool,
+    stem: str,
+    current_present: bool
+) -> ProjectThumbnailStalePngDecisionProjection {
+    let considered = read_dir_gate && extension_png && stem_present
+    let valid_stem = considered && project_thumbnail_cache_id_valid(stem)
+    let remove = valid_stem && !current_present
+    return ProjectThumbnailStalePngDecisionProjection {
+        considered: considered,
+        valid_stem: valid_stem,
+        current_present: current_present,
+        remove: remove,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs stale-PNG removal errors.
+// Role 0 is removal success and role 1 is removal error; the error is ignored.
+// The outcome is ignored when the caller-supplied removal gate is false; other
+// roles are invalid when an attempt is gated. Filesystem removal and App effects
+// are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailStalePngRemovalErrorProjection {
+    attempted: bool,
+    removed: bool,
+    ignored_error: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_stale_png_removal_error_projection(
+    remove_gate: bool,
+    remove_outcome: u64
+) -> ProjectThumbnailStalePngRemovalErrorProjection {
+    let attempted = remove_gate
+    let succeeded = remove_outcome == 0
+    let failed = remove_outcome == 1
+    let valid = !attempted || succeeded || failed
+    let removed = attempted && valid && succeeded
+    let ignored_error = attempted && valid && failed
+    return ProjectThumbnailStalePngRemovalErrorProjection {
+        attempted: attempted,
+        removed: removed,
+        ignored_error: ignored_error,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs legacy-file removal decision data.
+// Outcome 0 is success, 1 is NotFound, and 2 is another error; the outcome is ignored
+// when paths are equal. Caller-supplied gates keep filesystem removal and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailLegacyRemovalDecisionProjection {
+    attempted: bool,
+    succeeded: bool,
+    not_found_ignored: bool,
+    error_propagated: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_legacy_removal_decision_projection(
+    paths_differ: bool,
+    remove_outcome: u64
+) -> ProjectThumbnailLegacyRemovalDecisionProjection {
+    let attempted = paths_differ
+    let valid = !attempted || remove_outcome <= 2
+    let succeeded = attempted && valid && remove_outcome == 0
+    let not_found_ignored = attempted && valid && remove_outcome == 1
+    let error_propagated = attempted && valid && remove_outcome == 2
+    return ProjectThumbnailLegacyRemovalDecisionProjection {
+        attempted: attempted,
+        succeeded: succeeded,
+        not_found_ignored: not_found_ignored,
+        error_propagated: error_propagated,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs atomic-write sync/persist
+// decision data. Prior-step, sync, and persist-outcome gates are caller-supplied;
+// outcome 0 is persist success and 1 is persist error, ignored when persist is not
+// attempted. Directory creation, staging, flushing, syncing, persisting, and App
+// effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailAtomicWriteDecisionProjection {
+    sync_attempted: bool,
+    persist_attempted: bool,
+    persisted: bool,
+    error_propagated: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_atomic_write_sync_persist_projection(
+    prior_steps_succeeded: bool,
+    sync_all: bool,
+    sync_succeeded: bool,
+    persist_outcome: u64
+) -> ProjectThumbnailAtomicWriteDecisionProjection {
+    let sync_attempted = prior_steps_succeeded && sync_all
+    let sync_gate = !sync_all || sync_succeeded
+    let persist_attempted = prior_steps_succeeded && sync_gate
+    let persisted = persist_attempted && persist_outcome == 0
+    let early_error = !prior_steps_succeeded
+    let sync_error = sync_attempted && !sync_succeeded
+    let persist_error = persist_attempted && persist_outcome == 1
+    let error_propagated = early_error || sync_error || persist_error
+    let valid = !persist_attempted || persist_outcome <= 1
+    return ProjectThumbnailAtomicWriteDecisionProjection {
+        sync_attempted: sync_attempted,
+        persist_attempted: persist_attempted,
+        persisted: persisted,
+        error_propagated: error_propagated,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs atomic-write parent selection.
+// Role 0 is no parent, role 1 is a present nonempty parent, and role 2 is a
+// present empty parent; other roles are invalid. Roles 0 and 2 select the default
+// "."; role 1 uses the caller-supplied parent. Path decoding, directory creation,
+// staging, and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailAtomicParentDecisionProjection {
+    parent_gate: bool,
+    use_default: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_atomic_parent_decision_projection(
+    parent_role: u64
+) -> ProjectThumbnailAtomicParentDecisionProjection {
+    let absent = parent_role == 0
+    let present_nonempty = parent_role == 1
+    let present_empty = parent_role == 2
+    let valid = absent || present_nonempty || present_empty
+    let parent_gate = valid && present_nonempty
+    let use_default = valid && (absent || present_empty)
+    return ProjectThumbnailAtomicParentDecisionProjection {
+        parent_gate: parent_gate,
+        use_default: use_default,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs write_file_atomically staging/persist paths.
+// Builds on the existing parent-selection projection. Target role 0 is absent and role 1 is
+// present; other roles are invalid. The selected parent gates staging, while a present target
+// gates persist. Caller-supplied role gates keep directory creation, tempfile creation,
+// writing, syncing, persisting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailAtomicStagingPersistPathProjection {
+    staging_parent_gate: bool,
+    persist_target_gate: bool,
+    default_parent: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_atomic_staging_persist_path_projection(
+    parent_role: u64,
+    target_role: u64
+) -> ProjectThumbnailAtomicStagingPersistPathProjection {
+    let parent = project_thumbnail_atomic_parent_decision_projection(parent_role)
+    let target_absent = target_role == 0
+    let target_present = target_role == 1
+    let target_valid = target_absent || target_present
+    let valid = parent.valid && target_valid
+    let staging_parent_gate = valid && (parent.parent_gate || parent.use_default)
+    let persist_target_gate = valid && target_present
+    let default_parent = valid && parent.use_default
+    return ProjectThumbnailAtomicStagingPersistPathProjection {
+        staging_parent_gate: staging_parent_gate,
+        persist_target_gate: persist_target_gate,
+        default_parent: default_parent,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs atomic-write early-step errors.
+// Role 0 is success; roles 1-4 are create-dir, stage, write, and flush errors;
+// other roles are invalid. Caller-supplied role gates keep directory creation,
+// staging, writing, flushing, syncing, persisting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailAtomicEarlyStepProjection {
+    create_dir_error: bool,
+    stage_error: bool,
+    write_error: bool,
+    flush_error: bool,
+    error_propagated: bool,
+    later_steps_blocked: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_atomic_early_step_projection(
+    early_role: u64
+) -> ProjectThumbnailAtomicEarlyStepProjection {
+    let valid = early_role <= 4
+    let create_dir_failed = valid && early_role == 1
+    let stage_failed = valid && early_role == 2
+    let write_failed = valid && early_role == 3
+    let flush_failed = valid && early_role == 4
+    let error_propagated = valid && early_role != 0
+    let later_steps_blocked = error_propagated
+    return ProjectThumbnailAtomicEarlyStepProjection {
+        create_dir_error: create_dir_failed,
+        stage_error: stage_failed,
+        write_error: write_failed,
+        flush_error: flush_failed,
+        error_propagated: error_propagated,
+        later_steps_blocked: later_steps_blocked,
+        valid: valid,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs raster request and decode-limit
+// numeric data. Rasterization, decoding, cache I/O, window, painting, and App effects are
+// not implied.
+priv const PROJECT_THUMBNAIL_RASTER_LIMIT: u64 = 320
+priv const PROJECT_THUMBNAIL_CACHE_BYTES: u64 = 2_000_000
+priv const PROJECT_THUMBNAIL_MAX_PNG_BYTES: u64 = 4_000_000
+priv const PROJECT_THUMBNAIL_RASTER_WIDTH: f32 = 180.0
+priv const PROJECT_THUMBNAIL_RASTER_HEIGHT: f32 = 256.0
+priv const PROJECT_THUMBNAIL_RASTER_PIXEL_BUDGET: u64 = 80_000
+priv const PROJECT_THUMBNAIL_RASTER_DISPLAY_SCALE: f32 = 1.0
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailRasterRequestProjection {
+    width: f32,
+    height: f32,
+    pixel_budget: u64,
+    display_scale: f32,
+}
+
+priv fn project_thumbnail_raster_request_projection() -> ProjectThumbnailRasterRequestProjection {
+    return ProjectThumbnailRasterRequestProjection {
+        width: PROJECT_THUMBNAIL_RASTER_WIDTH,
+        height: PROJECT_THUMBNAIL_RASTER_HEIGHT,
+        pixel_budget: PROJECT_THUMBNAIL_RASTER_PIXEL_BUDGET,
+        display_scale: PROJECT_THUMBNAIL_RASTER_DISPLAY_SCALE,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailDecodeLimitsProjection {
+    max_width: u64,
+    max_height: u64,
+    max_alloc: u64,
+}
+
+priv fn project_thumbnail_decode_limits_projection() -> ProjectThumbnailDecodeLimitsProjection {
+    return ProjectThumbnailDecodeLimitsProjection {
+        max_width: PROJECT_THUMBNAIL_RASTER_LIMIT,
+        max_height: PROJECT_THUMBNAIL_RASTER_LIMIT,
+        max_alloc: PROJECT_THUMBNAIL_RASTER_LIMIT * PROJECT_THUMBNAIL_RASTER_LIMIT * 4,
+    }
+}
+
+// Pure projection of native encode_thumbnail_png validation and branch data.
+// Caller-supplied overflow gates keep allocation, compression, PNG writing, PDF
+// rasterization, window, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngEncodeProjection {
+    valid: bool,
+    row_len: u64,
+    expected_len: u64,
+    swap_gate: bool,
+    direct_gate: bool,
+}
+
+priv fn project_thumbnail_png_encode_projection(
+    width: u64,
+    height: u64,
+    byte_len: u64,
+    row_len_overflow: bool,
+    expected_len_overflow: bool,
+    swap_red_blue: bool
+) -> ProjectThumbnailPngEncodeProjection {
+    let row_len: u64 = if row_len_overflow { 0 } else { width * 4 }
+    let expected_len: u64 = if row_len_overflow || expected_len_overflow {
+        0
+    } else {
+        row_len * height
+    }
+    let valid = width != 0 && height != 0 && !row_len_overflow
+        && !expected_len_overflow && byte_len == expected_len
+    let swap_gate = valid && swap_red_blue
+    let direct_gate = valid && !swap_red_blue
+    return ProjectThumbnailPngEncodeProjection {
+        valid: valid,
+        row_len: row_len,
+        expected_len: expected_len,
+        swap_gate: swap_gate,
+        direct_gate: direct_gate,
+    }
+}
+
+// Pure BGRA-to-RGBA pixel mapping; no pixel buffer, compression, or PNG effect is implied.
+priv fn project_thumbnail_png_pixel_projection(
+    blue: u8,
+    green: u8,
+    red: u8,
+    alpha: u8,
+    swap_red_blue: bool
+) -> [u8; 4] {
+    if swap_red_blue { return [red, green, blue, alpha] }
+    return [blue, green, red, alpha]
+}
+
+// Pure projection of native PNG signature, IHDR layout, chunk kinds, and scanline
+// filter data. Big-endian conversion is data only; compression, CRC writing, PNG
+// output, rasterization, window, painting, and App effects are not implied.
+priv const PROJECT_THUMBNAIL_PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+priv const PROJECT_THUMBNAIL_PNG_IHDR_LEN: u64 = 13
+priv const PROJECT_THUMBNAIL_PNG_SCANLINE_FILTER: u8 = 0
+priv const PROJECT_THUMBNAIL_PNG_IHDR_KIND: [u8; 4] = [73, 72, 68, 82]
+priv const PROJECT_THUMBNAIL_PNG_IDAT_KIND: [u8; 4] = [73, 68, 65, 84]
+priv const PROJECT_THUMBNAIL_PNG_IEND_KIND: [u8; 4] = [73, 69, 78, 68]
+
+priv fn project_thumbnail_png_u32_be_projection(value: u32) -> [u8; 4] {
+    let mask: u32 = 255
+    let b0: u8 = ((value >> 24) & mask).to_u8()
+    let b1: u8 = ((value >> 16) & mask).to_u8()
+    let b2: u8 = ((value >> 8) & mask).to_u8()
+    let b3: u8 = (value & mask).to_u8()
+    return [b0, b1, b2, b3]
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngLayoutProjection {
+    signature: [u8; 8],
+    ihdr_len: u64,
+    width_be: [u8; 4],
+    height_be: [u8; 4],
+    bit_depth: u8,
+    color_type: u8,
+    compression: u8,
+    filter: u8,
+    interlace: u8,
+    scanline_filter: u8,
+}
+
+priv fn project_thumbnail_png_layout_projection(
+    width: u32,
+    height: u32
+) -> ProjectThumbnailPngLayoutProjection {
+    return ProjectThumbnailPngLayoutProjection {
+        signature: PROJECT_THUMBNAIL_PNG_SIGNATURE,
+        ihdr_len: PROJECT_THUMBNAIL_PNG_IHDR_LEN,
+        width_be: project_thumbnail_png_u32_be_projection(width),
+        height_be: project_thumbnail_png_u32_be_projection(height),
+        bit_depth: 8,
+        color_type: 6,
+        compression: 0,
+        filter: 0,
+        interlace: 0,
+        scanline_filter: PROJECT_THUMBNAIL_PNG_SCANLINE_FILTER,
+    }
+}
+
+// Pure projection of native PNG chunk length/CRC and allocation-capacity data.
+// Big-endian and CRC32 are data only; allocation, compression, CRC/PNG writing,
+// rasterization, window, painting, and App effects are not implied.
+priv fn project_thumbnail_png_u64_low32_be_projection(value: u64) -> [u8; 4] {
+    let mask: u64 = 4294967295
+    let byte_mask: u64 = 255
+    let low = value & mask
+    let b0: u8 = ((low >> 24) & byte_mask).to_u8()
+    let b1: u8 = ((low >> 16) & byte_mask).to_u8()
+    let b2: u8 = ((low >> 8) & byte_mask).to_u8()
+    let b3: u8 = (low & byte_mask).to_u8()
+    return [b0, b1, b2, b3]
+}
+
+priv fn project_thumbnail_png_crc32_byte_projection(crc: u64, byte: u64) -> u64 {
+    let value = crc ^ byte
+    let index: u64 = 0
+    while index < 8 {
+        let mask: u64 = if (value & 1) != 0 { 0xEDB88320 } else { 0 }
+        value = (value >> 1) ^ mask
+        index += 1
+    }
+    value
+}
+
+priv fn project_thumbnail_png_crc32_projection(bytes: Vec<u8>) -> u64 {
+    let crc: u64 = 0xFFFFFFFF
+    for byte in bytes {
+        crc = project_thumbnail_png_crc32_byte_projection(crc, byte.to_u64())
+    }
+    crc ^ 0xFFFFFFFF
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngChunkProjection {
+    length_be: [u8; 4],
+    kind: [u8; 4],
+    data_len: u64,
+    crc: u64,
+    crc_be: [u8; 4],
+}
+
+priv fn project_thumbnail_png_chunk_projection(
+    kind: [u8; 4],
+    data: Vec<u8>
+) -> ProjectThumbnailPngChunkProjection {
+    let data_len = data.len()
+    let length_be = project_thumbnail_png_u64_low32_be_projection(data_len)
+    let crc: u64 = 0xFFFFFFFF
+    let index: u64 = 0
+    while index < 4 {
+        crc = project_thumbnail_png_crc32_byte_projection(crc, kind[index].to_u64())
+        index += 1
+    }
+    for byte in data {
+        crc = project_thumbnail_png_crc32_byte_projection(crc, byte.to_u64())
+    }
+    let sum = crc ^ 0xFFFFFFFF
+    let crc_be = project_thumbnail_png_u64_low32_be_projection(sum)
+    return ProjectThumbnailPngChunkProjection {
+        length_be: length_be,
+        kind: kind,
+        data_len: data_len,
+        crc: sum,
+        crc_be: crc_be,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngCapacityProjection {
+    png_capacity: u64,
+    ihdr_capacity: u64,
+    row_capacity: u64,
+}
+
+priv fn project_thumbnail_png_capacity_projection(
+    expected_len: u64,
+    row_len: u64
+) -> ProjectThumbnailPngCapacityProjection {
+    return ProjectThumbnailPngCapacityProjection {
+        png_capacity: expected_len / 2 + 64,
+        ihdr_capacity: PROJECT_THUMBNAIL_PNG_IHDR_LEN,
+        row_capacity: row_len + 1,
+    }
+}
+
+// Pure projection of native PNG scanline row construction, chunks_exact counts,
+// and compression-gate data. Row/Vec allocation, compressor.write_all/finish,
+// PNG output, rasterization, window, painting, and App effects are not implied.
+priv struct ProjectThumbnailPngScanlineProjection {
+    row: Vec<u8>,
+    scanline_len: u64,
+    compression_gate: bool,
+}
+
+priv fn project_thumbnail_png_scanline_projection(
+    scanline: Vec<u8>,
+    swap_red_blue: bool
+) -> ProjectThumbnailPngScanlineProjection {
+    let scanline_len = scanline.len()
+    let row: Vec<u8> = [PROJECT_THUMBNAIL_PNG_SCANLINE_FILTER]
+    if swap_red_blue {
+        let index: u64 = 0
+        while index + 4 <= scanline.len() {
+            let pixel = project_thumbnail_png_pixel_projection(
+                scanline[index], scanline[index + 1], scanline[index + 2], scanline[index + 3], true
+            )
+            row.push(pixel[0])
+            row.push(pixel[1])
+            row.push(pixel[2])
+            row.push(pixel[3])
+            index += 4
+        }
+    } else {
+        let index: u64 = 0
+        while index < scanline.len() {
+            row.push(scanline[index])
+            index += 1
+        }
+    }
+    return ProjectThumbnailPngScanlineProjection {
+        row: row,
+        scanline_len: scanline_len,
+        compression_gate: true,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngScanlineCountProjection {
+    complete: u64,
+    remainder: u64,
+}
+
+priv fn project_thumbnail_png_scanline_count_projection(
+    byte_len: u64,
+    row_len: u64,
+    row_len_nonzero: bool
+) -> ProjectThumbnailPngScanlineCountProjection {
+    if !row_len_nonzero || row_len == 0 {
+        return ProjectThumbnailPngScanlineCountProjection { complete: 0, remainder: byte_len }
+    }
+    return ProjectThumbnailPngScanlineCountProjection {
+        complete: byte_len / row_len,
+        remainder: byte_len % row_len,
+    }
+}
+
+// Pure projection of native PNG output-buffer assembly and compression results.
+// Caller-supplied compression success keeps zlib compression and file/output effects out.
+priv fn project_thumbnail_png_append_chunk(
+    mut output: Vec<u8>,
+    kind: [u8; 4],
+    data: Vec<u8>
+) {
+    let chunk = project_thumbnail_png_chunk_projection(kind, data)
+    let index: u64 = 0
+    while index < 4 {
+        output.push(chunk.length_be[index])
+        index += 1
+    }
+    index = 0
+    while index < 4 {
+        output.push(kind[index])
+        index += 1
+    }
+    index = 0
+    while index < data.len() {
+        output.push(data[index])
+        index += 1
+    }
+    index = 0
+    while index < 4 {
+        output.push(chunk.crc_be[index])
+        index += 1
+    }
+}
+
+priv fn project_thumbnail_png_ihdr_data_projection(
+    width: u32,
+    height: u32
+) -> Vec<u8> {
+    let layout = project_thumbnail_png_layout_projection(width, height)
+    let data: Vec<u8> = []
+    let index: u64 = 0
+    while index < 4 {
+        data.push(layout.width_be[index])
+        index += 1
+    }
+    index = 0
+    while index < 4 {
+        data.push(layout.height_be[index])
+        index += 1
+    }
+    data.push(layout.bit_depth)
+    data.push(layout.color_type)
+    data.push(layout.compression)
+    data.push(layout.filter)
+    data.push(layout.interlace)
+    return data
+}
+
+priv struct ProjectThumbnailPngOutputProjection {
+    output: Vec<u8>,
+    completed: bool,
+    compression_gate: bool,
+}
+
+priv fn project_thumbnail_png_output_projection(
+    width: u32,
+    height: u32,
+    compressed: Vec<u8>,
+    compression_succeeded: bool
+) -> ProjectThumbnailPngOutputProjection {
+    if !compression_succeeded {
+        return ProjectThumbnailPngOutputProjection {
+            output: [],
+            completed: false,
+            compression_gate: false,
+        }
+    }
+    let output: Vec<u8> = []
+    let index: u64 = 0
+    while index < 8 {
+        output.push(PROJECT_THUMBNAIL_PNG_SIGNATURE[index])
+        index += 1
+    }
+    let ihdr_data = project_thumbnail_png_ihdr_data_projection(width, height)
+    project_thumbnail_png_append_chunk(mut output, PROJECT_THUMBNAIL_PNG_IHDR_KIND, ihdr_data)
+    project_thumbnail_png_append_chunk(mut output, PROJECT_THUMBNAIL_PNG_IDAT_KIND, compressed)
+    let empty: Vec<u8> = []
+    project_thumbnail_png_append_chunk(mut output, PROJECT_THUMBNAIL_PNG_IEND_KIND, empty)
+    return ProjectThumbnailPngOutputProjection {
+        output: output,
+        completed: true,
+        compression_gate: true,
+    }
+}
+
+// Pure projection of native PNG compression level and feed/finish gates.
+// Caller-supplied row/feed/finish gates keep zlib encoder and compression effects out.
+priv const PROJECT_THUMBNAIL_PNG_COMPRESSION_LEVEL: u32 = 1
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngCompressionProjection {
+    level: u32,
+    feed_attempted: bool,
+    finish_attempted: bool,
+    completed: bool,
+}
+
+priv fn project_thumbnail_png_compression_projection(
+    row_present: bool,
+    feed_succeeded: bool,
+    finish_succeeded: bool
+) -> ProjectThumbnailPngCompressionProjection {
+    let feed_attempted = row_present
+    let finish_attempted = !row_present || feed_succeeded
+    let completed = finish_attempted && finish_succeeded
+    return ProjectThumbnailPngCompressionProjection {
+        level: PROJECT_THUMBNAIL_PNG_COMPRESSION_LEVEL,
+        feed_attempted: feed_attempted,
+        finish_attempted: finish_attempted,
+        completed: completed,
+    }
+}
+
+// Pure projection of native zlib stream header/trailer and compression results.
+// Caller-supplied deflate bytes and success keep deflate/zlib encoder effects out;
+// the header and Adler32 trailer are pure data.
+priv const PROJECT_THUMBNAIL_PNG_ZLIB_HEADER: [u8; 2] = [120, 1]
+
+priv fn project_thumbnail_png_adler32_projection(bytes: Vec<u8>) -> u64 {
+    let s1: u64 = 1
+    let s2: u64 = 0
+    for byte in bytes {
+        s1 = (s1 + byte.to_u64()) % 65521
+        s2 = (s2 + s1) % 65521
+    }
+    (s2 << 16) | s1
+}
+
+priv struct ProjectThumbnailPngZlibProjection {
+    stream: Vec<u8>,
+    completed: bool,
+}
+
+priv fn project_thumbnail_png_zlib_projection(
+    input: Vec<u8>,
+    deflate: Vec<u8>,
+    compression_succeeded: bool
+) -> ProjectThumbnailPngZlibProjection {
+    if !compression_succeeded {
+        return ProjectThumbnailPngZlibProjection { stream: [], completed: false }
+    }
+    let adler = project_thumbnail_png_adler32_projection(input)
+    let trailer = project_thumbnail_png_u64_low32_be_projection(adler)
+    let stream: Vec<u8> = []
+    let header_index: u64 = 0
+    while header_index < 2 {
+        stream.push(PROJECT_THUMBNAIL_PNG_ZLIB_HEADER[header_index])
+        header_index += 1
+    }
+    let index: u64 = 0
+    while index < deflate.len() {
+        stream.push(deflate[index])
+        index += 1
+    }
+    index = 0
+    while index < 4 {
+        stream.push(trailer[index])
+        index += 1
+    }
+    return ProjectThumbnailPngZlibProjection { stream: stream, completed: true }
+}
+
+// Pure projection of RFC 1951 deflate block headers and bit-packing gates.
+// Caller-supplied fit gates keep bitstream overflow and Huffman/deflate compression
+// effects out; least-significant-bit packing is data only.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateBlockProjection {
+    bfinal: bool,
+    btype: u64,
+    header_bits: u64,
+}
+
+priv fn project_thumbnail_png_deflate_block_projection(
+    bfinal: bool,
+    btype: u64
+) -> ProjectThumbnailPngDeflateBlockProjection {
+    let final_bit: u64 = if bfinal { 1 } else { 0 }
+    let header_bits = final_bit | (btype << 1)
+    return ProjectThumbnailPngDeflateBlockProjection {
+        bfinal: bfinal,
+        btype: btype,
+        header_bits: header_bits,
+    }
+}
+
+// Pure RFC 1951 fixed-Huffman code-length data. Caller-supplied gates keep
+// Huffman code generation, deflate compression, and bitstream effects out.
+priv fn project_thumbnail_png_deflate_fixed_litlen_code_length_projection(symbol: u64) -> u64 {
+    if symbol <= 143 { return 8 }
+    if symbol <= 255 { return 9 }
+    if symbol <= 279 { return 7 }
+    if symbol <= 287 { return 8 }
+    return 0
+}
+
+priv fn project_thumbnail_png_deflate_fixed_distance_code_length_projection(symbol: u64) -> u64 {
+    if symbol < 32 { return 5 }
+    return 0
+}
+
+// Pure RFC 1951 fixed-Huffman code-length count data. Counts include
+// construction-only symbols; canonical code generation and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+    length: u64,
+    count: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_fixed_litlen_code_length_count_projection(
+    length: u64
+) -> ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+    if length == 7 {
+        return ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+            length: length,
+            count: 24,
+            valid: true,
+        }
+    }
+    if length == 8 {
+        return ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+            length: length,
+            count: 152,
+            valid: true,
+        }
+    }
+    if length == 9 {
+        return ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+            length: length,
+            count: 112,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+        length: 0,
+        count: 0,
+        valid: false,
+    }
+}
+
+priv fn project_thumbnail_png_deflate_fixed_distance_code_length_count_projection(
+    length: u64
+) -> ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+    if length == 5 {
+        return ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+            length: length,
+            count: 32,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedCodeLengthCountProjection {
+        length: 0,
+        count: 0,
+        valid: false,
+    }
+}
+
+// Pure RFC 1951 fixed-Huffman canonical next-code offset data. Offsets are
+// data only; code assignment, tree generation, and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+    length: u64,
+    offset: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_fixed_litlen_next_code_offset_projection(
+    length: u64
+) -> ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+    if length >= 1 && length <= 7 {
+        return ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+            length: length,
+            offset: 0,
+            valid: true,
+        }
+    }
+    if length == 8 {
+        return ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+            length: length,
+            offset: 48,
+            valid: true,
+        }
+    }
+    if length == 9 {
+        return ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+            length: length,
+            offset: 400,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+        length: 0,
+        offset: 0,
+        valid: false,
+    }
+}
+
+priv fn project_thumbnail_png_deflate_fixed_distance_next_code_offset_projection(
+    length: u64
+) -> ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+    if length >= 1 && length <= 5 {
+        return ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+            length: length,
+            offset: 0,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedNextCodeOffsetProjection {
+        length: 0,
+        offset: 0,
+        valid: false,
+    }
+}
+
+// Pure RFC 1951 fixed-Huffman canonical symbol-order data. Ranks are sorted
+// by code length then symbol; construction-only symbols are included.
+// Code assignment, tree generation, bitstream packing, and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+    symbol: u64,
+    length: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_fixed_litlen_symbol_order_projection(
+    rank: u64
+) -> ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+    if rank < 24 {
+        return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+            symbol: 256 + rank,
+            length: 7,
+            valid: true,
+        }
+    }
+    if rank < 168 {
+        return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+            symbol: rank - 24,
+            length: 8,
+            valid: true,
+        }
+    }
+    if rank < 176 {
+        return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+            symbol: 280 + rank - 168,
+            length: 8,
+            valid: true,
+        }
+    }
+    if rank < 288 {
+        return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+            symbol: 144 + rank - 176,
+            length: 9,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+        symbol: 0,
+        length: 0,
+        valid: false,
+    }
+}
+
+priv fn project_thumbnail_png_deflate_fixed_distance_symbol_order_projection(
+    rank: u64
+) -> ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+    if rank < 32 {
+        return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+            symbol: rank,
+            length: 5,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedSymbolOrderProjection {
+        symbol: 0,
+        length: 0,
+        valid: false,
+    }
+}
+
+// Pure RFC 1951 fixed-Huffman canonical code data. Construction-only symbols
+// 286-287 and distance 30-31 are included; bitstream packing, tree generation,
+// compression, and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateFixedCanonicalProjection {
+    length: u64,
+    code: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_fixed_litlen_canonical_projection(
+    symbol: u64
+) -> ProjectThumbnailPngDeflateFixedCanonicalProjection {
+    let length = project_thumbnail_png_deflate_fixed_litlen_code_length_projection(symbol)
+    if length == 0 {
+        return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+            length: 0,
+            code: 0,
+            valid: false,
+        }
+    }
+    if symbol <= 143 {
+        return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+            length: length,
+            code: 48 + symbol,
+            valid: true,
+        }
+    }
+    if symbol <= 255 {
+        return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+            length: length,
+            code: 400 + symbol - 144,
+            valid: true,
+        }
+    }
+    if symbol <= 279 {
+        return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+            length: length,
+            code: symbol - 256,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+        length: length,
+        code: 192 + symbol - 280,
+        valid: true,
+    }
+}
+
+priv fn project_thumbnail_png_deflate_fixed_distance_canonical_projection(
+    symbol: u64
+) -> ProjectThumbnailPngDeflateFixedCanonicalProjection {
+    let length = project_thumbnail_png_deflate_fixed_distance_code_length_projection(symbol)
+    if length == 0 {
+        return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+            length: 0,
+            code: 0,
+            valid: false,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+        length: length,
+        code: symbol,
+        valid: true,
+    }
+}
+
+// Pure RFC 1951 length/distance base and extra-bit data. Only value-bearing
+// codes are projected; Huffman generation, bitstream reading/writing, LZ77
+// copying, deflate compression, and App effects are not implied.
+priv const PROJECT_THUMBNAIL_PNG_DEFLATE_LENGTH_BASES: [u64; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59,
+    67, 83, 99, 115, 131, 163, 195, 227, 258,
+]
+priv const PROJECT_THUMBNAIL_PNG_DEFLATE_LENGTH_EXTRA_BITS: [u64; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+    4, 4, 4, 4, 5, 5, 5, 5, 0,
+]
+priv const PROJECT_THUMBNAIL_PNG_DEFLATE_DISTANCE_BASES: [u64; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385,
+    513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+]
+priv const PROJECT_THUMBNAIL_PNG_DEFLATE_DISTANCE_EXTRA_BITS: [u64; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
+    9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+]
+
+// Pure RFC 1951 table maxima. Code 284 is listed as 227-257; alternate
+// encodings and decoder, bitstream, LZ77, and App effects are not implied.
+priv const PROJECT_THUMBNAIL_PNG_DEFLATE_LENGTH_MAXIMA: [u64; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 22, 26, 30, 34, 42, 50, 58, 66,
+    82, 98, 114, 130, 162, 194, 226, 257, 258,
+]
+priv const PROJECT_THUMBNAIL_PNG_DEFLATE_DISTANCE_MAXIMA: [u64; 30] = [
+    1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512,
+    768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768,
+]
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateExtraBitsProjection {
+    base: u64,
+    extra_bits: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_length_extra_bits_projection(
+    code: u64
+) -> ProjectThumbnailPngDeflateExtraBitsProjection {
+    if code < 257 || code > 285 {
+        return ProjectThumbnailPngDeflateExtraBitsProjection {
+            base: 0,
+            extra_bits: 0,
+            valid: false,
+        }
+    }
+    let index = code - 257
+    let base = PROJECT_THUMBNAIL_PNG_DEFLATE_LENGTH_BASES[index]
+    let extra_bits = PROJECT_THUMBNAIL_PNG_DEFLATE_LENGTH_EXTRA_BITS[index]
+    return ProjectThumbnailPngDeflateExtraBitsProjection {
+        base: base,
+        extra_bits: extra_bits,
+        valid: true,
+    }
+}
+
+priv fn project_thumbnail_png_deflate_distance_extra_bits_projection(
+    code: u64
+) -> ProjectThumbnailPngDeflateExtraBitsProjection {
+    if code >= 30 {
+        return ProjectThumbnailPngDeflateExtraBitsProjection {
+            base: 0,
+            extra_bits: 0,
+            valid: false,
+        }
+    }
+    let base = PROJECT_THUMBNAIL_PNG_DEFLATE_DISTANCE_BASES[code]
+    let extra_bits = PROJECT_THUMBNAIL_PNG_DEFLATE_DISTANCE_EXTRA_BITS[code]
+    return ProjectThumbnailPngDeflateExtraBitsProjection {
+        base: base,
+        extra_bits: extra_bits,
+        valid: true,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateValueRangeProjection {
+    minimum: u64,
+    maximum: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_length_value_range_projection(
+    code: u64
+) -> ProjectThumbnailPngDeflateValueRangeProjection {
+    if code < 257 || code > 285 {
+        return ProjectThumbnailPngDeflateValueRangeProjection {
+            minimum: 0,
+            maximum: 0,
+            valid: false,
+        }
+    }
+    let index = code - 257
+    let minimum = PROJECT_THUMBNAIL_PNG_DEFLATE_LENGTH_BASES[index]
+    let maximum = PROJECT_THUMBNAIL_PNG_DEFLATE_LENGTH_MAXIMA[index]
+    return ProjectThumbnailPngDeflateValueRangeProjection {
+        minimum: minimum,
+        maximum: maximum,
+        valid: true,
+    }
+}
+
+priv fn project_thumbnail_png_deflate_distance_value_range_projection(
+    code: u64
+) -> ProjectThumbnailPngDeflateValueRangeProjection {
+    if code >= 30 {
+        return ProjectThumbnailPngDeflateValueRangeProjection {
+            minimum: 0,
+            maximum: 0,
+            valid: false,
+        }
+    }
+    let minimum = PROJECT_THUMBNAIL_PNG_DEFLATE_DISTANCE_BASES[code]
+    let maximum = PROJECT_THUMBNAIL_PNG_DEFLATE_DISTANCE_MAXIMA[code]
+    return ProjectThumbnailPngDeflateValueRangeProjection {
+        minimum: minimum,
+        maximum: maximum,
+        valid: true,
+    }
+}
+
+// Pure RFC 1951 dynamic direct code-length alphabet data. Only symbols 0-15
+// are projected; repeat symbols 16-18 stay in the separate repeat projection.
+// Bitstream reading, repeat expansion, dynamic Huffman generation, and App
+// effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateDirectCodeLengthProjection {
+    symbol: u64,
+    code_length: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_direct_code_length_projection(
+    symbol: u64
+) -> ProjectThumbnailPngDeflateDirectCodeLengthProjection {
+    if symbol <= 15 {
+        return ProjectThumbnailPngDeflateDirectCodeLengthProjection {
+            symbol: symbol,
+            code_length: symbol,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateDirectCodeLengthProjection {
+        symbol: 0,
+        code_length: 0,
+        valid: false,
+    }
+}
+
+// Pure RFC 1951 dynamic direct code-length sequence value data. Empty
+// sequences and non-direct symbols are rejected; repeat symbols stay in their
+// separate projections. Bitstream reading, repeat expansion, dynamic Huffman
+// generation, and App effects are not implied.
+@derive(std.Eq)
+priv struct ProjectThumbnailPngDeflateDirectSequenceProjection {
+    values: Vec<u64>,
+    count: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_direct_sequence_projection(
+    symbols: Vec<u64>,
+    direct_gate: bool
+) -> ProjectThumbnailPngDeflateDirectSequenceProjection {
+    let empty: Vec<u64> = []
+    let values: Vec<u64> = []
+    if !direct_gate || symbols.len() == 0 {
+        return ProjectThumbnailPngDeflateDirectSequenceProjection {
+            values: empty,
+            count: 0,
+            valid: false,
+        }
+    }
+    for symbol in symbols {
+        let direct = project_thumbnail_png_deflate_direct_code_length_projection(symbol)
+        if !direct.valid {
+            return ProjectThumbnailPngDeflateDirectSequenceProjection {
+                values: empty,
+                count: 0,
+                valid: false,
+            }
+        }
+        values.push(direct.code_length)
+    }
+    return ProjectThumbnailPngDeflateDirectSequenceProjection {
+        values: values,
+        count: values.len(),
+        valid: true,
+    }
+}
+
+// Pure RFC 1951 dynamic code-length repeat data. Bitstream reading/writing,
+// dynamic Huffman generation, LZ77, compression, and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateCodeLengthRepeatProjection {
+    minimum: u64,
+    maximum: u64,
+    extra_bits: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_code_length_repeat_projection(
+    symbol: u64
+) -> ProjectThumbnailPngDeflateCodeLengthRepeatProjection {
+    if symbol == 16 {
+        return ProjectThumbnailPngDeflateCodeLengthRepeatProjection {
+            minimum: 3,
+            maximum: 6,
+            extra_bits: 2,
+            valid: true,
+        }
+    }
+    if symbol == 17 {
+        return ProjectThumbnailPngDeflateCodeLengthRepeatProjection {
+            minimum: 3,
+            maximum: 10,
+            extra_bits: 3,
+            valid: true,
+        }
+    }
+    if symbol == 18 {
+        return ProjectThumbnailPngDeflateCodeLengthRepeatProjection {
+            minimum: 11,
+            maximum: 138,
+            extra_bits: 7,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateCodeLengthRepeatProjection {
+        minimum: 0,
+        maximum: 0,
+        extra_bits: 0,
+        valid: false,
+    }
+}
+
+// Pure RFC 1951 dynamic repeat extra-value range data. Only extra-value
+// ranges are projected; bitstream reading, repeat expansion, dynamic Huffman
+// generation, and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateRepeatExtraValueRangeProjection {
+    minimum: u64,
+    maximum: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_repeat_extra_value_range_projection(
+    symbol: u64
+) -> ProjectThumbnailPngDeflateRepeatExtraValueRangeProjection {
+    if symbol == 16 {
+        return ProjectThumbnailPngDeflateRepeatExtraValueRangeProjection {
+            minimum: 0,
+            maximum: 3,
+            valid: true,
+        }
+    }
+    if symbol == 17 {
+        return ProjectThumbnailPngDeflateRepeatExtraValueRangeProjection {
+            minimum: 0,
+            maximum: 7,
+            valid: true,
+        }
+    }
+    if symbol == 18 {
+        return ProjectThumbnailPngDeflateRepeatExtraValueRangeProjection {
+            minimum: 0,
+            maximum: 127,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateRepeatExtraValueRangeProjection {
+        minimum: 0,
+        maximum: 0,
+        valid: false,
+    }
+}
+
+// Pure RFC 1951 dynamic header field data. Bitstream reading/writing, dynamic
+// Huffman generation, LZ77, compression, and App effects are not implied.
+@derive(std.Eq)
+priv struct ProjectThumbnailPngDeflateDynamicHeaderProjection {
+    hlit_bits: u64,
+    hlit_base: u64,
+    hlit_maximum: u64,
+    hdist_bits: u64,
+    hdist_base: u64,
+    hdist_maximum: u64,
+    hclen_bits: u64,
+    hclen_base: u64,
+    hclen_maximum: u64,
+    code_length_bits: u64,
+    code_length_order: [u64; 19],
+}
+
+priv fn project_thumbnail_png_deflate_dynamic_header_projection() -> ProjectThumbnailPngDeflateDynamicHeaderProjection {
+    return ProjectThumbnailPngDeflateDynamicHeaderProjection {
+        hlit_bits: 5,
+        hlit_base: 257,
+        hlit_maximum: 286,
+        hdist_bits: 5,
+        hdist_base: 1,
+        hdist_maximum: 32,
+        hclen_bits: 4,
+        hclen_base: 4,
+        hclen_maximum: 19,
+        code_length_bits: 3,
+        code_length_order: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15],
+    }
+}
+
+// Pure RFC 1951 code-length sequence arithmetic. Caller-supplied encoded header
+// values keep bitstream reading, repeat expansion, dynamic Huffman generation,
+// LZ77, compression, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateCodeLengthSequenceProjection {
+    litlen_count: u64,
+    distance_count: u64,
+    total_count: u64,
+    boundary: u64,
+    repeat_cross_boundary: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_code_length_sequence_projection(
+    hlit_encoded: u64,
+    hdist_encoded: u64
+) -> ProjectThumbnailPngDeflateCodeLengthSequenceProjection {
+    let valid = hlit_encoded <= 29 && hdist_encoded <= 31
+    if !valid {
+        return ProjectThumbnailPngDeflateCodeLengthSequenceProjection {
+            litlen_count: 0,
+            distance_count: 0,
+            total_count: 0,
+            boundary: 0,
+            repeat_cross_boundary: false,
+            valid: false,
+        }
+    }
+    let litlen_count = hlit_encoded + 257
+    let distance_count = hdist_encoded + 1
+    let total_count = litlen_count + distance_count
+    return ProjectThumbnailPngDeflateCodeLengthSequenceProjection {
+        litlen_count: litlen_count,
+        distance_count: distance_count,
+        total_count: total_count,
+        boundary: litlen_count,
+        repeat_cross_boundary: true,
+        valid: true,
+    }
+}
+
+// Pure RFC 1951 code-length sequence position arithmetic. Caller-supplied
+// encoded header values and fit gate keep bitstream reading, repeat expansion,
+// dynamic Huffman generation, excess-length decoder behavior, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateCodeLengthPositionProjection {
+    position: u64,
+    next_position: u64,
+    boundary: u64,
+    crosses_boundary: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_code_length_position_projection(
+    hlit_encoded: u64,
+    hdist_encoded: u64,
+    position: u64,
+    repeat_length: u64,
+    fits_gate: bool
+) -> ProjectThumbnailPngDeflateCodeLengthPositionProjection {
+    let sequence = project_thumbnail_png_deflate_code_length_sequence_projection(hlit_encoded, hdist_encoded)
+    if !sequence.valid || !fits_gate || repeat_length == 0 || repeat_length > 138 || position >= sequence.total_count {
+        return ProjectThumbnailPngDeflateCodeLengthPositionProjection {
+            position: 0,
+            next_position: 0,
+            boundary: 0,
+            crosses_boundary: false,
+            valid: false,
+        }
+    }
+    let next_position = position + repeat_length
+    if next_position > sequence.total_count {
+        return ProjectThumbnailPngDeflateCodeLengthPositionProjection {
+            position: 0,
+            next_position: 0,
+            boundary: 0,
+            crosses_boundary: false,
+            valid: false,
+        }
+    }
+    let crosses_boundary = position < sequence.boundary && next_position > sequence.boundary
+    return ProjectThumbnailPngDeflateCodeLengthPositionProjection {
+        position: position,
+        next_position: next_position,
+        boundary: sequence.boundary,
+        crosses_boundary: crosses_boundary,
+        valid: true,
+    }
+}
+
+// Pure RFC 1951 stored-block LEN/NLEN data. Caller-supplied alignment gate
+// keeps bitstream skipping, byte alignment, literal copying, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateStoredBlockProjection {
+    len: u64,
+    nlen: u64,
+    literal_count: u64,
+    len_bits: u64,
+    nlen_bits: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_stored_len_projection(
+    len: u64,
+    alignment_gate: bool
+) -> ProjectThumbnailPngDeflateStoredBlockProjection {
+    let valid = alignment_gate && len <= 65535
+    if !valid {
+        return ProjectThumbnailPngDeflateStoredBlockProjection {
+            len: 0,
+            nlen: 0,
+            literal_count: 0,
+            len_bits: 0,
+            nlen_bits: 0,
+            valid: false,
+        }
+    }
+    let nlen = len ^ 65535
+    return ProjectThumbnailPngDeflateStoredBlockProjection {
+        len: len,
+        nlen: nlen,
+        literal_count: len,
+        len_bits: 16,
+        nlen_bits: 16,
+        valid: true,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateBitsProjection {
+    byte: u64,
+    bit_offset: u64,
+    byte_full: bool,
+    accepted: bool,
+}
+
+priv fn project_thumbnail_png_deflate_bits_projection(
+    current: u64,
+    bits: u64,
+    bit_count: u64,
+    bit_offset: u64,
+    fits_current: bool
+) -> ProjectThumbnailPngDeflateBitsProjection {
+    let next_offset = bit_offset + bit_count
+    let bit_limit: u64 = if bit_count < 8 { 1 << bit_count } else { 256 }
+    let valid = fits_current && bit_offset < 8 && bit_count > 0
+        && next_offset <= 8 && bits < bit_limit
+    if !valid {
+        return ProjectThumbnailPngDeflateBitsProjection {
+            byte: current,
+            bit_offset: bit_offset,
+            byte_full: false,
+            accepted: false,
+        }
+    }
+    let byte_full = next_offset == 8
+    let next = if byte_full { 0 } else { next_offset }
+    let byte = current | ((bits << bit_offset) & 255)
+    return ProjectThumbnailPngDeflateBitsProjection {
+        byte: byte,
+        bit_offset: next,
+        byte_full: byte_full,
+        accepted: true,
+    }
+}
+
+// Pure projection of native/src/project_thumbnails.rs set_entries, merge_entries,
+// and finish_scan data. Caller-supplied same-image gates keep GPUI image release,
+// windows, painting, filesystem writes, and App effects out of this projection.
+priv struct ProjectThumbnailLiveState {
+    entries: std.Map<str, ProjectThumbnailCacheRecord>,
+    released: Vec<str>,
+    loaded: bool,
+    migrated_from_legacy: bool,
+    persisted: std.Map<str, ProjectThumbnailCacheRecord>,
+}
+
+priv fn project_thumbnail_copy_records(
+    source: std.Map<str, ProjectThumbnailCacheRecord>
+) -> std.Map<str, ProjectThumbnailCacheRecord> {
+    let copied = std.Map<str, ProjectThumbnailCacheRecord>.new()
+    let keys = source.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let found = source.lookup_str(id)
+        if found is .Some(record) {
+            copied.insert(id.clone(), record.clone())
+        }
+        index += 1
+    }
+    copied
+}
+
+priv fn project_thumbnail_same_image_gate(
+    same_image: std.Map<str, bool>,
+    id: str,
+    current_present: bool
+) -> bool {
+    if !current_present { return false }
+    let found = same_image.lookup_str(id)
+    if found is .Some(value) { return value }
+    return false
+}
+
+priv fn project_thumbnail_release_ids(
+    previous: std.Map<str, ProjectThumbnailCacheRecord>,
+    current: std.Map<str, ProjectThumbnailCacheRecord>,
+    same_image: std.Map<str, bool>,
+    released: Vec<str>,
+    replaced_only: bool
+) -> Vec<str> {
+    let projected = released.clone()
+    let keys = if replaced_only { current.keys_view() } else { previous.keys_view() }
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let release = if replaced_only {
+            previous.contains_str(id)
+                && !project_thumbnail_same_image_gate(same_image, id, true)
+        } else {
+            !project_thumbnail_same_image_gate(same_image, id, current.contains_str(id))
+        }
+        if release { projected.push(id.clone()) }
+        index += 1
+    }
+    projected
+}
+
+priv fn project_thumbnail_set_entries_projection(
+    state: ProjectThumbnailLiveState,
+    next: std.Map<str, ProjectThumbnailCacheRecord>,
+    same_image: std.Map<str, bool>
+) -> ProjectThumbnailLiveState {
+    let released = project_thumbnail_release_ids(
+        state.entries, next, same_image, state.released, false
+    )
+    return ProjectThumbnailLiveState {
+        entries: project_thumbnail_copy_records(next),
+        released: released,
+        loaded: true,
+        migrated_from_legacy: state.migrated_from_legacy,
+        persisted: project_thumbnail_copy_records(state.persisted),
+    }
+}
+
+priv fn project_thumbnail_merge_entries_projection(
+    state: ProjectThumbnailLiveState,
+    batch: std.Map<str, ProjectThumbnailCacheRecord>,
+    same_image: std.Map<str, bool>
+) -> ProjectThumbnailLiveState {
+    let merged = project_thumbnail_copy_records(state.entries)
+    let keys = batch.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let found = batch.lookup_str(id)
+        if found is .Some(record) {
+            merged.insert(id.clone(), record.clone())
+        }
+        index += 1
+    }
+    let released = project_thumbnail_release_ids(
+        state.entries, batch, same_image, state.released, true
+    )
+    return ProjectThumbnailLiveState {
+        entries: merged,
+        released: released,
+        loaded: true,
+        migrated_from_legacy: state.migrated_from_legacy,
+        persisted: project_thumbnail_copy_records(state.persisted),
+    }
+}
+
+priv fn project_thumbnail_finish_scan_projection(
+    state: ProjectThumbnailLiveState,
+    scanned: std.Map<str, ProjectThumbnailCacheRecord>,
+    same_image: std.Map<str, bool>,
+    saved: bool
+) -> ProjectThumbnailLiveState {
+    let released = project_thumbnail_release_ids(
+        state.entries, scanned, same_image, state.released, false
+    )
+    let persisted = if saved {
+        project_thumbnail_copy_records(scanned)
+    } else {
+        project_thumbnail_copy_records(state.persisted)
+    }
+    let migrated_from_legacy = if saved { false } else { state.migrated_from_legacy }
+    return ProjectThumbnailLiveState {
+        entries: project_thumbnail_copy_records(scanned),
+        released: released,
+        loaded: true,
+        migrated_from_legacy: migrated_from_legacy,
+        persisted: persisted,
+    }
+}
+
+// Pure projection of the native finish-scan update, current-scan, and notification gates.
+// Caller-supplied guard, identity, and update-error gates keep UI and App effects out.
+// notify_requested is data only; no cx.notify/App effect is implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailFinishUpdateProjection {
+    update_attempted: bool,
+    finish_applied: bool,
+    clear_scan: bool,
+    notify_requested: bool,
+}
+
+priv fn project_thumbnail_finish_update_projection(
+    guard_cancelled: bool,
+    current_scan: bool,
+    update_error: bool
+) -> ProjectThumbnailFinishUpdateProjection {
+    let update_attempted = !guard_cancelled
+    let finish_applied = update_attempted && current_scan && !update_error
+    return ProjectThumbnailFinishUpdateProjection {
+        update_attempted: update_attempted,
+        finish_applied: finish_applied,
+        clear_scan: finish_applied,
+        notify_requested: finish_applied,
+    }
+}
+
+// Pure projection of native ProjectThumbnails::release_replaced draining.
+// Caller-supplied drop-error gates are observed without implying window.drop_image,
+// GPUI, painting, or App effects; every released id is drained even on error.
+@derive(std.Eq)
+priv struct ProjectThumbnailReleaseDrainProjection {
+    drained: Vec<str>,
+    remaining: Vec<str>,
+    drop_attempted: u64,
+    drop_failed: u64,
+}
+
+priv fn project_thumbnail_release_drain_projection(
+    released: Vec<str>,
+    drop_errors: std.Map<str, bool>
+) -> ProjectThumbnailReleaseDrainProjection {
+    let drop_attempted: u64 = released.len()
+    let drop_failed: u64 = 0
+    let index: u64 = 0
+    while index < released.len() {
+        let id = released[index].clone()
+        let found = drop_errors.lookup_str(id)
+        if found is .Some(error) {
+            if error { drop_failed += 1 }
+        }
+        index += 1
+    }
+    return ProjectThumbnailReleaseDrainProjection {
+        drained: released.clone(),
+        remaining: [],
+        drop_attempted: drop_attempted,
+        drop_failed: drop_failed,
+    }
+}
+
+// Filesystem persistence uses disk records with JSON arrays for the two 32-byte
+// digests. Image decoding remains a caller-supplied gate; no GPUI image is implied.
+@derive(std.Json, std.Eq)
+priv struct ProjectThumbnailCacheRecordDisk {
+    id: str,
+    digest: Vec<u8>,
+    mtime_secs: i64 = 0,
+    mtime_nanos: u32 = 0,
+    byte_len: u64 = 0,
+    png_digest: Vec<u8> = [],
+}
+
+@derive(std.Eq)
+priv struct ProjectThumbnailCacheEntry {
+    record: ProjectThumbnailCacheRecordDisk,
+    png: Vec<u8>,
+}
+
+priv fn project_thumbnail_bytes_to_vec(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let index: u64 = 0
+    while index < data.len() {
+        out.push(data[index])
+        index += 1
+    }
+    out
+}
+
+priv fn project_thumbnail_index_path(cache_dir: str) -> str {
+    return std.path.join(cache_dir, "index.json")
+}
+
+priv fn project_thumbnail_png_path(cache_dir: str, id: str) -> Option<str> {
+    if !project_thumbnail_cache_id_valid(id) { return .None }
+    return .Some(std.path.join(cache_dir, std.text.concat(id, ".png")))
+}
+
+priv fn project_thumbnail_digest_matches(expected: Vec<u8>, actual: [u8; 32]) -> bool {
+    if expected.len() == 0 {
+        for byte in actual {
+            if byte != 0 { return false }
+        }
+        return true
+    }
+    if expected.len() != 32 { return false }
+    let index: u64 = 0
+    while index < actual.len() {
+        if expected[index] != actual[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+priv fn project_thumbnail_decode_gate(
+    decode_gates: std.Map<str, bool>,
+    id: str
+) -> bool {
+    let found = decode_gates.lookup_str(id)
+    if found is .Some(value) { return value }
+    return false
+}
+
+// Pure filesystem projection of native/src/project_thumbnails.rs load_split_cache.
+// The index and each PNG are bounded reads; PNG digest and caller-supplied decode
+// gates accept records without implying image decoding, rasterization, or GPUI images.
+priv fn project_thumbnail_load_split_cache(
+    cache_dir: str,
+    decode_gates: std.Map<str, bool>
+) -> Option<std.Map<str, ProjectThumbnailCacheEntry>> needs { std.sys.Fs } {
+    let index = project_thumbnail_index_path(cache_dir)
+    let bytes = std.sys.Fs.read_regular_bounded(index, PROJECT_THUMBNAIL_CACHE_BYTES)?? std.bytes.Bytes.new()
+    let decoded: Option<Vec<ProjectThumbnailCacheRecordDisk>> = try {
+        .Some(std.json.decode_bytes<Vec<ProjectThumbnailCacheRecordDisk>>(bytes.view_of())?)
+    } catch { std.json.Bad { .. } => .None }
+    let .Some(records) = decoded else { return .None }
+    let entries = std.Map<str, ProjectThumbnailCacheEntry>.new()
+    let record_index: u64 = 0
+    for record in records {
+        if record_index >= PROJECT_THUMBNAIL_MAX_ENTRIES { break }
+        record_index += 1
+        let id = record.id.clone()
+        let .Some(png_path) = project_thumbnail_png_path(cache_dir, id) else { continue }
+        let png_bytes = std.sys.Fs.read_regular_bounded(png_path, PROJECT_THUMBNAIL_MAX_PNG_BYTES)?? std.bytes.Bytes.new()
+        if png_bytes.is_empty() { continue }
+        let actual = std.hash.blake3(png_bytes.view_of())
+        if !project_thumbnail_digest_matches(record.png_digest, actual) { continue }
+        if project_thumbnail_decode_gate(decode_gates, id) {
+            entries.insert(id.clone(), ProjectThumbnailCacheEntry {
+                record: record.clone(),
+                png: project_thumbnail_bytes_to_vec(png_bytes.view_of()),
+            })
+        }
+    }
+    return .Some(entries)
+}
+
+priv fn project_thumbnail_digest_vectors_equal(left: Vec<u8>, right: Vec<u8>) -> bool {
+    if left.len() != right.len() { return false }
+    let index: u64 = 0
+    while index < left.len() {
+        if left[index] != right[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+priv fn project_thumbnail_png_digest_changed(
+    previous: std.Map<str, ProjectThumbnailCacheRecordDisk>,
+    id: str,
+    current: Vec<u8>
+) -> bool {
+    let found = previous.lookup_str(id)
+    if found is .Some(old) {
+        return !project_thumbnail_digest_vectors_equal(old.png_digest, current)
+    }
+    return true
+}
+
+priv fn project_thumbnail_cache_save_order_disk(
+    projects: Vec<str>,
+    entries: std.Map<str, ProjectThumbnailCacheEntry>
+) -> Vec<str> {
+    let ordered: Vec<str> = []
+    for project in projects {
+        if ordered.len() >= PROJECT_THUMBNAIL_MAX_ENTRIES { break }
+        let found = entries.lookup_str(project)
+        if found is .Some(entry) {
+            if project_thumbnail_cache_id_valid(entry.record.id) {
+                ordered.push(project.clone())
+            }
+        }
+    }
+    ordered
+}
+
+priv fn project_thumbnail_remove_stale_pngs(
+    cache_dir: str,
+    current: std.Set<str>
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(cache_dir)?? []
+    for entry in entries {
+        if entry.kind != .File || !entry.name.ends_with(".png") { continue }
+        let os_path = std.path.OsPath.from_str(entry.name)
+        let stem = std.path.OsPath.file_stem(os_path)
+        if stem is .Some(bytes) {
+            let stem_text = std.path.OsPath.from_bytes(bytes).to_str_lossy()
+            if project_thumbnail_cache_id_valid(stem_text) && !current.contains_str(stem_text) {
+                let path = std.path.join(cache_dir, entry.name)
+                std.sys.Fs.remove(path)?? ()
+            }
+        }
+    }
+}
+
+priv fn project_thumbnail_remove_legacy(
+    legacy_path: str,
+    index: str
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if legacy_path == index { return }
+    if std.sys.Fs.exists(legacy_path)?? false {
+        std.sys.Fs.remove(legacy_path)?
+    }
+}
+
+// Pure filesystem projection of native/src/project_thumbnails.rs save_cache.
+// Caller-supplied entries and previous records drive the native ordering and rewrite
+// gates; actual index/PNG writes are atomic, while image decoding and GPUI effects
+// remain outside this projection.
+priv fn project_thumbnail_save_split_cache(
+    cache_dir: str,
+    legacy_path: str,
+    projects: Vec<str>,
+    entries: std.Map<str, ProjectThumbnailCacheEntry>,
+    previous: std.Map<str, ProjectThumbnailCacheRecordDisk>,
+    rewrite_pngs: bool
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(cache_dir)?) { std.sys.Fs.make_dir_all(cache_dir)? }
+    let ordered = project_thumbnail_cache_save_order_disk(projects, entries)
+    let current = std.Set<str>.new()
+    let records: Vec<ProjectThumbnailCacheRecordDisk> = []
+    for id in ordered {
+        let found = entries.lookup_str(id)
+        if found is .Some(entry) {
+            let record_id = entry.record.id.clone()
+            let .Some(png_path) = project_thumbnail_png_path(cache_dir, record_id) else { continue }
+            let changed = project_thumbnail_png_digest_changed(
+                previous, record_id, entry.record.png_digest
+            )
+            let path_present = std.sys.Fs.exists(png_path)?? false
+            if rewrite_pngs || changed || !path_present {
+                std.sys.Fs.write_atomic(png_path, entry.png)?
+            }
+            let _inserted = current.insert(record_id.clone())
+            records.push(entry.record.clone())
+        }
+    }
+    let index = project_thumbnail_index_path(cache_dir)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.json.encode<Vec<ProjectThumbnailCacheRecordDisk>>(records))
+    std.sys.Fs.write_atomic(index, bytes.view_of())?
+    project_thumbnail_remove_stale_pngs(cache_dir, current)
+    project_thumbnail_remove_legacy(legacy_path, index)?
+}
+
+// Legacy monolithic records inline standard-base64 PNG data. The JSON and decoded
+// PNG remain bounded by the native cache limits; image decoding stays a caller gate.
+@derive(std.Json, std.Eq)
+priv struct ProjectThumbnailLegacyRecordDisk {
+    id: str,
+    digest: Vec<u8>,
+    png: str,
+}
+
+priv fn project_thumbnail_legacy_png_decode(encoded: str) -> Option<Vec<u8>> {
+    let decoded: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec_with(
+            encoded,
+            std.enc.Base64.Standard,
+            std.enc.Base64Mode.Strict
+        )?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    return decoded
+}
+
+// Pure filesystem projection of native/src/project_thumbnails.rs load_legacy_cache.
+// Caller-supplied decode gates accept records without implying PNG rasterization,
+// image framing, GPUI images, window effects, or App effects.
+priv fn project_thumbnail_load_legacy_cache(
+    legacy_path: str,
+    decode_gates: std.Map<str, bool>
+) -> std.Map<str, ProjectThumbnailCacheEntry> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(
+        legacy_path, PROJECT_THUMBNAIL_CACHE_BYTES
+    )?? std.bytes.Bytes.new()
+    let decoded: Option<Vec<ProjectThumbnailLegacyRecordDisk>> = try {
+        .Some(std.json.decode_bytes<Vec<ProjectThumbnailLegacyRecordDisk>>(bytes.view_of())?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(records) = decoded else { return std.Map<str, ProjectThumbnailCacheEntry>.new() }
+    let entries = std.Map<str, ProjectThumbnailCacheEntry>.new()
+    let record_index: u64 = 0
+    for record in records {
+        if record_index >= PROJECT_THUMBNAIL_MAX_ENTRIES { break }
+        record_index += 1
+        if record.digest.len() != 32 { return std.Map<str, ProjectThumbnailCacheEntry>.new() }
+        if !project_thumbnail_cache_id_valid(record.id) { continue }
+        let .Some(png) = project_thumbnail_legacy_png_decode(record.png) else { continue }
+        if !project_thumbnail_decode_gate(decode_gates, record.id) { continue }
+        let actual = std.hash.blake3(png)
+        let disk = ProjectThumbnailCacheRecordDisk {
+            id: record.id.clone(),
+            digest: record.digest.clone(),
+            mtime_secs: 0,
+            mtime_nanos: 0,
+            byte_len: 0,
+            png_digest: project_thumbnail_bytes_to_vec(actual),
+        }
+        entries.insert(
+            record.id.clone(),
+            ProjectThumbnailCacheEntry { record: disk, png: png }
+        )
+    }
+    return entries
+}
+
+priv struct ProjectThumbnailLoadedCache {
+    entries: std.Map<str, ProjectThumbnailCacheEntry>,
+    split_reused: bool,
+    legacy_fallback: bool,
+    migrated_from_legacy: bool,
+}
+
+// Pure filesystem projection of native/src/project_thumbnails.rs load_cache:
+// a usable split index wins; otherwise the legacy file is migrated in memory and
+// its presence drives the subsequent save gate. No window or painting effect is implied.
+priv fn project_thumbnail_load_cache_io(
+    cache_dir: str,
+    legacy_path: str,
+    decode_gates: std.Map<str, bool>
+) -> ProjectThumbnailLoadedCache needs { std.sys.Fs } {
+    let split = project_thumbnail_load_split_cache(cache_dir, decode_gates)
+    if split is .Some(entries) {
+        return ProjectThumbnailLoadedCache {
+            entries: entries,
+            split_reused: true,
+            legacy_fallback: false,
+            migrated_from_legacy: false,
+        }
+    }
+    let legacy_present = std.sys.Fs.exists(legacy_path)?? false
+    return ProjectThumbnailLoadedCache {
+        entries: project_thumbnail_load_legacy_cache(legacy_path, decode_gates),
+        split_reused: false,
+        legacy_fallback: true,
+        migrated_from_legacy: legacy_present,
+    }
+}
+
+priv fn project_thumbnail_cache_records_changed_disk(
+    previous: std.Map<str, ProjectThumbnailCacheRecordDisk>,
+    current: std.Map<str, ProjectThumbnailCacheEntry>
+) -> bool {
+    if previous.len() != current.len() { return true }
+    let keys = current.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let current_found = current.lookup_str(id)
+        let previous_found = previous.lookup_str(id)
+        if current_found is .Some(value) {
+            if previous_found is .None { return true }
+            if previous_found is .Some(old) && old != value.record { return true }
+        }
+        index += 1
+    }
+    return false
+}
+
+// The persisted baseline retains records only, matching native persisted_records;
+// PNG bytes and images remain in the caller-supplied entries.
+priv fn project_thumbnail_persisted_records_disk(
+    entries: std.Map<str, ProjectThumbnailCacheEntry>
+) -> std.Map<str, ProjectThumbnailCacheRecordDisk> {
+    let persisted = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+    let keys = entries.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let found = entries.lookup_str(id)
+        if found is .Some(entry) {
+            persisted.insert(id.clone(), entry.record.clone())
+        }
+        index += 1
+    }
+    return persisted
+}
+
+// Filesystem projection of native commit_thumbnails_cache. The caller supplies the
+// save-lock/cancellation gate; this ports the save/skip decision, atomic disk write,
+// and persisted-record baseline update without claiming thread, window, painting,
+// image decoding, or App effects.
+priv fn project_thumbnail_commit_cache_io(
+    mut persisted: std.Map<str, ProjectThumbnailCacheRecordDisk>,
+    cache_dir: str,
+    legacy_path: str,
+    projects: Vec<str>,
+    entries: std.Map<str, ProjectThumbnailCacheEntry>,
+    rewrite_pngs: bool,
+    cancelled: bool
+) -> bool needs { std.sys.Fs } {
+    if cancelled { return false }
+    let previous = persisted.clone()
+    let changed = project_thumbnail_cache_records_changed_disk(previous, entries)
+    if !rewrite_pngs && !changed { return false }
+    let saved: bool = try {
+        project_thumbnail_save_split_cache(
+            cache_dir, legacy_path, projects, entries, previous, rewrite_pngs
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !saved { return false }
+    persisted = project_thumbnail_persisted_records_disk(entries)
+    return true
+}
+
+// The save lock is acquired before the atomic cancellation load and the baseline
+// re-read/save decision. This is the native commit_thumbnails_cache serialization
+// boundary; no UI task, window, painting, or App effect is implied.
+priv fn project_thumbnail_commit_cache_serialized(
+    mut persisted: std.Map<str, ProjectThumbnailCacheRecordDisk>,
+    save_lock: std.sync.Mutex<()>,
+    cancelled: std.sync.Atomic<bool>,
+    cache_dir: str,
+    legacy_path: str,
+    projects: Vec<str>,
+    entries: std.Map<str, ProjectThumbnailCacheEntry>,
+    rewrite_pngs: bool
+) -> bool needs { std.sys.Fs } {
+    let result = save_lock.with { mut _ =>
+        project_thumbnail_commit_cache_io(
+            mut persisted,
+            cache_dir,
+            legacy_path,
+            projects,
+            entries,
+            rewrite_pngs,
+            cancelled.load(std.sync.Ordering.Relaxed)
+        )
+    }
+    return result
+}
+
+// Disk-state projection of native initial load, partial merge, and finish_scan.
+// Caller-supplied entries and decode gates keep GPUI image release, windows, painting,
+// rasterization, and App effects out; persisted records remain the save baseline.
+priv struct ProjectThumbnailDiskLiveState {
+    entries: std.Map<str, ProjectThumbnailCacheEntry>,
+    persisted: std.Map<str, ProjectThumbnailCacheRecordDisk>,
+    loaded: bool,
+    migrated_from_legacy: bool,
+}
+
+priv fn project_thumbnail_copy_entries(
+    source: std.Map<str, ProjectThumbnailCacheEntry>
+) -> std.Map<str, ProjectThumbnailCacheEntry> {
+    let copied = std.Map<str, ProjectThumbnailCacheEntry>.new()
+    let keys = source.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let found = source.lookup_str(id)
+        if found is .Some(entry) {
+            copied.insert(id.clone(), entry.clone())
+        }
+        index += 1
+    }
+    copied
+}
+
+priv fn project_thumbnail_disk_state_from_loaded(
+    loaded: ProjectThumbnailLoadedCache
+) -> ProjectThumbnailDiskLiveState {
+    return ProjectThumbnailDiskLiveState {
+        entries: project_thumbnail_copy_entries(loaded.entries),
+        persisted: project_thumbnail_persisted_records_disk(loaded.entries),
+        loaded: true,
+        migrated_from_legacy: loaded.migrated_from_legacy,
+    }
+}
+
+priv fn project_thumbnail_merge_entries_disk(
+    state: ProjectThumbnailDiskLiveState,
+    batch: std.Map<str, ProjectThumbnailCacheEntry>
+) -> ProjectThumbnailDiskLiveState {
+    let merged = project_thumbnail_copy_entries(state.entries)
+    let keys = batch.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let found = batch.lookup_str(id)
+        if found is .Some(entry) {
+            merged.insert(id.clone(), entry.clone())
+        }
+        index += 1
+    }
+    return ProjectThumbnailDiskLiveState {
+        entries: merged,
+        persisted: state.persisted.clone(),
+        loaded: true,
+        migrated_from_legacy: state.migrated_from_legacy,
+    }
+}
+
+priv fn project_thumbnail_finish_scan_disk(
+    state: ProjectThumbnailDiskLiveState,
+    scanned: std.Map<str, ProjectThumbnailCacheEntry>,
+    saved: bool
+) -> ProjectThumbnailDiskLiveState {
+    let persisted = if saved {
+        project_thumbnail_persisted_records_disk(scanned)
+    } else {
+        state.persisted.clone()
+    }
+    let migrated_from_legacy = if saved { false } else { state.migrated_from_legacy }
+    return ProjectThumbnailDiskLiveState {
+        entries: project_thumbnail_copy_entries(scanned),
+        persisted: persisted,
+        loaded: true,
+        migrated_from_legacy: migrated_from_legacy,
+    }
+}

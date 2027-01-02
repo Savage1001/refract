@@ -1,0 +1,306 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv struct FileStamp {
+    size: u64,
+    identity: (u64, [u8; 16], u32),
+    times: [i64; 3],
+}
+
+priv struct MemoEntry {
+    stamp: FileStamp,
+    hash: [u8; 32],
+    recorded_at: std.time.Timestamp,
+}
+
+priv struct HashMemo {
+    entries: std.Map<str, MemoEntry>,
+    order: Vec<str>,
+    capacity: u64,
+}
+
+priv const STABLE_STAMP_AGE: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+priv const FILETIME_EPOCH_OFFSET_SECONDS: i64 = 11_644_473_600
+
+priv fn file_stamp_latest(stamp: FileStamp) -> std.time.Timestamp {
+    let filetime = stamp.times[0]
+    if stamp.times[1] > filetime { filetime = stamp.times[1] }
+    if stamp.times[2] > filetime { filetime = stamp.times[2] }
+    let seconds = filetime / 10_000_000 - FILETIME_EPOCH_OFFSET_SECONDS
+    if seconds <= 0 { return std.time.Timestamp { ns: 0 } }
+    let nanos = (filetime % 10_000_000) * 100
+    std.time.Timestamp { ns: seconds * 1_000_000_000 + nanos }
+}
+
+priv fn hash_memo_with_capacity(capacity: u64) -> HashMemo requires capacity > 0 {
+    HashMemo {
+        entries: std.Map<str, MemoEntry>.new(),
+        order: [],
+        capacity: capacity,
+    }
+}
+
+priv fn hash_memo_get(memo: HashMemo, path: str, stamp: FileStamp) -> Option<[u8; 32]> {
+    let found = memo.entries.lookup_str(path)
+    if found is .Some(entry) {
+        if entry.stamp != stamp { return .None }
+        let latest = file_stamp_latest(stamp)
+        let age = std.time.between(latest, entry.recorded_at)
+        if age.ns < 0 || age.ns < STABLE_STAMP_AGE.ns { return .None }
+        return .Some(entry.hash)
+    }
+    .None
+}
+
+priv fn hash_memo_insert(mut memo: HashMemo, path: str, stamp: FileStamp, hash: [u8; 32], recorded_at: std.time.Timestamp) {
+    let entry = MemoEntry {
+        stamp: stamp,
+        hash: hash,
+        recorded_at: recorded_at,
+    }
+    if memo.entries.contains_str(path) {
+        memo.entries.insert_str_view(path, entry)
+        return
+    }
+    if memo.order.len() == memo.capacity {
+        let oldest = memo.order.try_remove(0)
+        if oldest is .Some(oldest_path) {
+            let _removed = memo.entries.remove(oldest_path)
+        }
+    }
+    memo.order.push(path.clone())
+    memo.entries.insert_str_view(path, entry)
+}
+
+// Pure data projection of native/src/file_hash.rs Windows file_stamp error gates.
+// Caller-supplied basic/id/metadata outcomes keep GetFileInformationByHandleEx,
+// MaybeUninit/assume_init, as_raw_handle, file.metadata, FFI, filesystem, handle,
+// and App effects out. Existing FileStamp and MemoEntry/HashMemo projections remain
+// separate. basic_*/id_* represent the native || short-circuit as data only;
+// metadata_* represents file.metadata()? as data only; stamp_returned represents
+// Ok(FileStamp) as data only; error_propagated represents basic/id/metadata
+// failures as data only. No filesystem, FFI, handle, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct FileStampErrorProjection {
+    basic_attempted: bool,
+    basic_succeeded: bool,
+    basic_failed: bool,
+    id_attempted: bool,
+    id_succeeded: bool,
+    id_failed: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_failed: bool,
+    stamp_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn file_stamp_error_gate_projection(
+    basic_ok: bool,
+    id_ok: bool,
+    metadata_ok: bool
+) -> FileStampErrorProjection {
+    let basic_attempted = true
+    let basic_succeeded = basic_ok
+    let basic_failed = !basic_ok
+    let id_attempted = basic_succeeded
+    let id_succeeded = id_attempted && id_ok
+    let id_failed = id_attempted && !id_ok
+    let metadata_attempted = id_succeeded
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let stamp_returned = metadata_succeeded
+    let error_propagated = basic_failed || id_failed || metadata_failed
+    return FileStampErrorProjection {
+        basic_attempted: basic_attempted,
+        basic_succeeded: basic_succeeded,
+        basic_failed: basic_failed,
+        id_attempted: id_attempted,
+        id_succeeded: id_succeeded,
+        id_failed: id_failed,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_failed: metadata_failed,
+        stamp_returned: stamp_returned,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/file_hash.rs Windows file_stamp value.
+// Caller-supplied basic/id/metadata values keep GetFileInformationByHandleEx,
+// MaybeUninit/assume_init, as_raw_handle, file.metadata, FFI, filesystem, handle,
+// and App effects out. Existing file_stamp_error_gate_projection, file_stamp_latest,
+// and HashMemo projections remain separate. The returned FileStamp represents
+// Ok(FileStamp { size, identity, times }) as data only; no filesystem, FFI, handle,
+// or App effect is performed.
+priv fn file_stamp_value_projection(
+    size: u64,
+    volume_serial: u64,
+    file_identifier: [u8; 16],
+    file_attributes: u32,
+    creation_time: i64,
+    last_write_time: i64,
+    change_time: i64
+) -> FileStamp {
+    return FileStamp {
+        size: size,
+        identity: (volume_serial, file_identifier, file_attributes),
+        times: [creation_time, last_write_time, change_time],
+    }
+}
+
+// Pure data projection of native/src/file_hash.rs Unix file_stamp metadata error gate.
+// Caller-supplied metadata outcome (0 success, 1 error) keeps file.metadata,
+// MetadataExt len/dev/ino/mode/mtime/ctime, filesystem, path, and App effects out.
+// Existing Windows FileStamp/error/value and HashMemo projections remain separate.
+// metadata_* represents file.metadata()? as data only; stamp_returned represents
+// Ok(FileStamp) as data only; error_propagated represents metadata failure as data
+// only; valid represents caller-supplied roles 0/1. No filesystem, path, or App
+// effect is performed.
+@derive(Copy, std.Eq)
+priv struct UnixFileStampErrorProjection {
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_failed: bool,
+    stamp_returned: bool,
+    error_propagated: bool,
+    valid: bool,
+}
+
+priv fn unix_file_stamp_error_gate_projection(
+    metadata_outcome: u64
+) -> UnixFileStampErrorProjection {
+    let metadata_attempted = true
+    let metadata_succeeded = metadata_outcome == 0
+    let metadata_failed = metadata_outcome == 1
+    let stamp_returned = metadata_succeeded
+    let error_propagated = metadata_failed
+    let valid = metadata_outcome <= 1
+    return UnixFileStampErrorProjection {
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_failed: metadata_failed,
+        stamp_returned: stamp_returned,
+        error_propagated: error_propagated,
+        valid: valid,
+    }
+}
+
+// Pure data projection of native/src/file_hash.rs Unix file_stamp value.
+// Caller-supplied metadata values keep file.metadata, MetadataExt len/dev/ino/mode/
+// mtime/ctime, filesystem, path, and App effects out. Existing Windows FileStamp,
+// error/value, and HashMemo projections remain separate. The returned UnixFileStamp
+// represents Ok(FileStamp { size, identity, times }) as data only; no filesystem,
+// path, metadata-reading, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct UnixFileStamp {
+    size: u64,
+    identity: (u64, u64, u32),
+    times: [(i64, i64); 2],
+}
+
+priv fn unix_file_stamp_value_projection(
+    size: u64,
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    mtime_secs: i64,
+    mtime_nanos: i64,
+    ctime_secs: i64,
+    ctime_nanos: i64
+) -> UnixFileStamp {
+    return UnixFileStamp {
+        size: size,
+        identity: (dev, ino, mode),
+        times: [(mtime_secs, mtime_nanos), (ctime_secs, ctime_nanos)],
+    }
+}
+
+// Pure data projection of native/src/file_hash.rs Unix FileStamp::latest.
+// Caller-supplied times keep file.metadata, MetadataExt len/dev/ino/mode/mtime/ctime,
+// filesystem, path, and App effects out. Existing Windows FileStamp/file_stamp_latest
+// and HashMemo projections remain separate. newest represents the lexicographic
+// maximum of the two (seconds, nanos) pairs as data only; clamped_nanos represents
+// nanos.clamp(0, 999_999_999); the returned Timestamp represents
+// UNIX_EPOCH + Duration::new(...) as data only. No filesystem, path, metadata-reading,
+// or App effect is performed.
+priv fn unix_file_stamp_latest_projection(times: [(i64, i64); 2]) -> std.time.Timestamp {
+    let first = times[0]
+    let second = times[1]
+    let newest = if second.0 > first.0 || (second.0 == first.0 && second.1 > first.1) { second } else { first }
+    let seconds = newest.0
+    let nanos = newest.1
+    if seconds <= 0 { return std.time.Timestamp { ns: 0 } }
+    let clamped_nanos = nanos
+    if clamped_nanos < 0 { clamped_nanos = 0 }
+    if clamped_nanos > 999_999_999 { clamped_nanos = 999_999_999 }
+    std.time.Timestamp { ns: seconds * 1_000_000_000 + clamped_nanos }
+}
+
+// Pure data projection of native/src/file_hash.rs Unix HashMemo::get.
+// Caller-supplied entry presence, Unix stamps, recorded-at, and hash keep
+// HashMap/path lookup, memo mutation, filesystem, path, and App effects out.
+// Existing Windows FileStamp/HashMemo/MemoEntry projections remain separate.
+// found represents entries.get(path)?; stamp_matches represents &entry.stamp == stamp;
+// age represents recorded_at.duration_since(stamp.latest()).ok()?;
+// reused represents (age >= STABLE_STAMP_AGE).then_some(hash) as data only.
+// No filesystem, path, memo lookup, or App effect is performed.
+priv fn unix_hash_memo_get_projection(
+    found: bool,
+    entry_stamp: UnixFileStamp,
+    query_stamp: UnixFileStamp,
+    recorded_at: std.time.Timestamp,
+    hash: [u8; 32]
+) -> Option<[u8; 32]> {
+    if !found { return .None }
+    if entry_stamp != query_stamp { return .None }
+    let latest = unix_file_stamp_latest_projection(query_stamp.times)
+    let age = recorded_at.ns - latest.ns
+    if age < 0 || age < STABLE_STAMP_AGE.ns { return .None }
+    .Some(hash)
+}
+
+// Pure data projection of native/src/file_hash.rs Unix HashMemo::insert.
+// Caller-supplied stamp/hash/recorded-at/existing/order-length/capacity keep
+// HashMap/path storage, order mutation, filesystem, path, and App effects out.
+// Existing Windows FileStamp/HashMemo/MemoEntry projections remain separate.
+// entry represents MemoEntry construction; updated_existing represents replacement
+// and early return; evicted_oldest represents the FIFO pop/remove gate; inserted
+// represents the order-push/entries-insert branch as data only. No memo mutation,
+// filesystem, path, or App effect is performed.
+priv struct UnixMemoEntry {
+    stamp: UnixFileStamp,
+    hash: [u8; 32],
+    recorded_at: std.time.Timestamp,
+}
+
+priv struct UnixHashMemoInsertProjection {
+    entry: UnixMemoEntry,
+    updated_existing: bool,
+    evicted_oldest: bool,
+    inserted: bool,
+}
+
+priv fn unix_hash_memo_insert_projection(
+    stamp: UnixFileStamp,
+    hash: [u8; 32],
+    recorded_at: std.time.Timestamp,
+    existing: bool,
+    order_len: u64,
+    capacity: u64
+) -> UnixHashMemoInsertProjection requires capacity > 0 {
+    let entry = UnixMemoEntry {
+        stamp: stamp,
+        hash: hash,
+        recorded_at: recorded_at,
+    }
+    let updated_existing = existing
+    let evicted_oldest = !existing && order_len == capacity
+    let inserted = !existing
+    return UnixHashMemoInsertProjection {
+        entry: entry,
+        updated_existing: updated_existing,
+        evicted_oldest: evicted_oldest,
+        inserted: inserted,
+    }
+}

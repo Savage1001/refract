@@ -1,0 +1,22 @@
+namespace refract
+
+test "ports file tree root and recursive child name caches" {
+    let cache = file_tree_name_cache_projection(.Some(file_tree_test_tree()))
+    assert cache.root_names.len() == 2 && cache.root_names[0] == "sections" && cache.root_names[1] == "main.tex"
+    assert cache.child_names.len() == 2
+    let sections = cache.child_names.lookup_str("sections")
+    assert sections is .Some(names) && names.len() == 2 && names[0] == "intro.tex" && names[1] == "drafts"
+    let drafts = cache.child_names.lookup_str("sections/drafts")
+    assert drafts is .Some(names) && names.len() == 1 && names[0] == "paper.tex"
+    assert cache.child_names.lookup_str("main.tex").is_none()
+}
+
+test "ports file tree name cache clearing and empty folder entries" {
+    let cleared = file_tree_name_cache_projection(.None)
+    assert cleared.root_names.is_empty() && cleared.child_names.len() == 0
+    let empty_folder = file_tree_test_folder("empty", "empty", [])
+    let cache = file_tree_name_cache_projection(.Some([empty_folder]))
+    assert cache.root_names.len() == 1 && cache.root_names[0] == "empty"
+    let children = cache.child_names.lookup_str("empty")
+    assert children is .Some(names) && names.is_empty()
+}

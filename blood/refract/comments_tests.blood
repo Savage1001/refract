@@ -1,0 +1,303 @@
+namespace refract
+
+priv fn test_comment(quote: str, anchor: Option<CommentAnchor>) -> Comment {
+    Comment {
+        id: "one",
+        file: "main.tex",
+        quote: quote.clone(),
+        text: "Clarify this",
+        created: .None,
+        resolved: false,
+        replies: [],
+        anchor: anchor.clone(),
+    }
+}
+
+priv fn position_is(comment: Comment, source: str, line: u32, column: u32) -> bool {
+    let actual = comment_source_position(comment, source)
+    if actual is .Some(actual) { return actual.line == line && actual.column == column }
+    false
+}
+
+test "resolves legacy quotes with native columns and normalized newlines" {
+    let comment = test_comment("item", .None)
+    assert position_is(comment, "First\r\n😀item", 1, 1)
+    assert position_is(comment, "First\r😀item", 1, 1)
+    assert comment_source_position(comment, "item item").is_none()
+}
+
+test "counts positions across CRLF CR and LF line endings" {
+    let comment = test_comment("target", .None)
+    assert position_is(comment, "target", 0, 0)
+    assert position_is(comment, "a\ntarget", 1, 0)
+    assert position_is(comment, "a\rtarget", 1, 0)
+    assert position_is(comment, "a\r\ntarget", 1, 0)
+    assert position_is(comment, "one\r\ntwo\rthree\nfour\rfive target", 4, 5)
+}
+
+test "uses exact anchors and relocates only unambiguous matches" {
+    let text = "Start context: item and rest"
+    let hash = sha256_hex(std.bytes.of_str(text))
+    let anchor = CommentAnchor {
+        start: 15,
+        end: 19,
+        prefix: comment_utf16("Start context: "),
+        suffix: comment_utf16(" and rest"),
+        source_hash: hash,
+        status: "attached",
+    }
+    let comment = test_comment("item", .Some(anchor))
+    assert position_is(comment, text, 0, 15)
+    let relocated = std.text.concat("An item elsewhere\n", text)
+    assert position_is(comment, relocated, 1, 15)
+    let duplicated = std.text.concat(std.text.concat(text, "\n"), text)
+    assert comment_source_position(comment, duplicated).is_none()
+}
+
+test "relocates a full file anchor after the file gains text" {
+    let text = "item"
+    let hash = sha256_hex(std.bytes.of_str(text))
+    let anchor = CommentAnchor {
+        start: 0,
+        end: 4,
+        prefix: comment_utf16(""),
+        suffix: comment_utf16(""),
+        source_hash: hash,
+        status: "attached",
+    }
+    let comment = test_comment("item", .Some(anchor))
+    assert position_is(comment, "item\n", 0, 0)
+    assert position_is(comment, "item and more", 0, 0)
+    assert position_is(comment, "\nitem", 1, 0)
+    assert comment_source_position(comment, "item item").is_none()
+}
+
+priv fn test_search_comment(text: str, quote: str, file: str) -> Comment {
+    Comment {
+        id: "comment",
+        file: file.clone(),
+        quote: quote.clone(),
+        text: text.clone(),
+        created: .None,
+        resolved: false,
+        replies: [],
+        anchor: .None,
+    }
+}
+
+test "ports comments search filtering and empty messages" {
+    let first = test_search_comment("Clarify İ", "item", "main.tex")
+    assert comments_search_matches(first, comments_search_query("ITEM"))
+    assert comments_search_matches(first, comments_search_query("İ"))
+    assert !comments_search_matches(first, comments_search_query("missing"))
+    assert comments_search_matches(first, comments_search_query(""))
+    let comments: Vec<Comment> = [
+        test_search_comment("Clarify", "item", "main.tex"),
+        test_search_comment("Other", "different", "notes.tex"),
+    ]
+    let filtered = comments_filter(comments, "item")
+    assert filtered.len() == 1 && filtered[0].quote == "item"
+    let all = comments_filter(comments, "")
+    assert all.len() == 2
+    assert comments_loading_message() == "Loading comments…"
+    assert comments_load_error_message("disk error") == "Couldn’t load comments: disk error"
+    assert comments_update_error_message("write error") == "Couldn’t update comments. write error"
+    assert comments_empty_message(true) == "No comments yet. Add one to start a discussion."
+    assert comments_empty_message(false) == "No comments match your search."
+}
+
+test "ports comments card labels, gates, and status colors" {
+    let plain = test_search_comment("text", "", "main.tex")
+    assert comments_reference_label(plain) == "main.tex"
+    let quoted = test_search_comment("text", "item", "main.tex")
+    assert comments_reference_label(quoted) == "main.tex: item"
+    assert comments_status_label(false) == "Open"
+    assert comments_status_label(true) == "Resolved"
+    assert comments_reply_label(false) == "▸ Reply"
+    assert comments_reply_label(true) == "▾ Reply"
+    assert comments_reply_accessibility_label() == "Reply"
+    assert comments_resolve_label(false) == "Resolve"
+    assert comments_resolve_label(true) == "Reopen"
+    assert comments_selection_unavailable_message() == "Selection unavailable"
+    assert comments_submit_enabled(true, true)
+    assert !comments_submit_enabled(false, true)
+    assert !comments_submit_enabled(true, false)
+    let open_colors = comments_status_colors(false, 0x0a0a0a, 0x111111, 0x222222)
+    assert open_colors.0 == 0x111111 && open_colors.1 == 0x222222
+    let resolved_light = comments_status_colors(true, 0xfcfcfc, 0, 0)
+    assert resolved_light.0 == 0xe4f2e9 && resolved_light.1 == 0x28674a
+    let resolved_dark = comments_status_colors(true, 0x0a0a0a, 0, 0)
+    assert resolved_dark.0 == 0x28483a && resolved_dark.1 == 0xb7e9ca
+}
+
+test "ports comments source-selection projections" {
+    assert comments_source_selection(true, "prefix", "quote").is_none()
+    let selection = comments_source_selection(false, "a\r\n", "item\r")
+    assert selection is .Some(value) && value.range.start == 2 && value.range.end == 7 && value.quote == "item\n"
+    let unicode = comments_source_selection(false, "😀", "λ")
+    assert unicode is .Some(value) && value.range.start == 2 && value.range.end == 3 && value.quote == "λ"
+    let empty_quote = comments_source_selection(false, "a", "")
+    assert empty_quote is .Some(value) && value.range.start == 1 && value.range.end == 1 && value.quote == ""
+}
+
+test "ports comments resolved date projections" {
+    let date = VersionDate { month: 3, day: 7, year: 2026, hour12: 9, minute: 5, second: 6, pm: false }
+    assert comments_date_text(.None, .Some(date)).is_none()
+    assert comments_date_text(.Some("raw"), .None).is_none()
+    assert comments_date_text(.Some("raw"), .Some(date)) is .Some(text) &&
+        text == "3/7/2026, 9:05:06 AM"
+}
+
+test "ports read_comments success value data" {
+    let decoded: Vec<Comment> = [
+        test_search_comment("Clarify", "item", "main.tex"),
+        test_search_comment("Other", "different", "notes.tex"),
+    ]
+    let ordinary = comments_read_value_projection(decoded, true)
+    assert ordinary.len() == 2 && ordinary[0].quote == "item" && ordinary[1].quote == "different"
+    let empty_decoded: Vec<Comment> = []
+    let empty_some = comments_read_value_projection(empty_decoded, true)
+    assert empty_some.len() == 0
+    let none = comments_read_value_projection(decoded, false)
+    assert none.len() == 0
+}
+
+test "ports read_comments initial error gate data" {
+    let both_succeeded = comments_read_initial_error_gate_projection(true, true)
+    assert both_succeeded.directory_attempted && both_succeeded.directory_succeeded && !both_succeeded.directory_failed
+    assert both_succeeded.read_attempted && both_succeeded.read_succeeded && !both_succeeded.read_failed
+    assert !both_succeeded.error_propagated
+    let read_failure = comments_read_initial_error_gate_projection(true, false)
+    assert read_failure.directory_attempted && read_failure.directory_succeeded && !read_failure.directory_failed
+    assert read_failure.read_attempted && !read_failure.read_succeeded && read_failure.read_failed
+    assert read_failure.error_propagated
+    let directory_failure = comments_read_initial_error_gate_projection(false, true)
+    assert directory_failure.directory_attempted && !directory_failure.directory_succeeded && directory_failure.directory_failed
+    assert !directory_failure.read_attempted && !directory_failure.read_succeeded && !directory_failure.read_failed
+    assert directory_failure.error_propagated
+    let directory_failure_read_failure = comments_read_initial_error_gate_projection(false, false)
+    assert directory_failure_read_failure.directory_attempted && !directory_failure_read_failure.directory_succeeded && directory_failure_read_failure.directory_failed
+    assert !directory_failure_read_failure.read_attempted && !directory_failure_read_failure.read_succeeded && !directory_failure_read_failure.read_failed
+    assert directory_failure_read_failure.error_propagated
+}
+
+test "ports read_comments JSON decoding error gate data" {
+    let ordinary: Vec<u8> = []
+    ordinary.push(123)
+    ordinary.push(125)
+    let decoded = comments_read_json_decode_gate_projection(ordinary, true, true)
+    assert decoded.bytes_present && decoded.bytes_len == 2
+    assert decoded.decode_attempted && decoded.decode_succeeded && !decoded.decode_failed
+    assert !decoded.error_propagated
+    let empty: Vec<u8> = []
+    let empty_decoded = comments_read_json_decode_gate_projection(empty, true, true)
+    assert empty_decoded.bytes_present && empty_decoded.bytes_len == 0
+    assert empty_decoded.decode_attempted && empty_decoded.decode_succeeded && !empty_decoded.error_propagated
+    let failed: Vec<u8> = []
+    failed.push(123)
+    let decode_failure = comments_read_json_decode_gate_projection(failed, true, false)
+    assert decode_failure.bytes_present && decode_failure.bytes_len == 1
+    assert decode_failure.decode_attempted && !decode_failure.decode_succeeded && decode_failure.decode_failed
+    assert decode_failure.error_propagated
+    let ignored: Vec<u8> = []
+    ignored.push(123)
+    ignored.push(125)
+    let none = comments_read_json_decode_gate_projection(ignored, false, true)
+    assert !none.bytes_present && none.bytes_len == 0
+    assert !none.decode_attempted && !none.decode_succeeded && !none.decode_failed
+    assert !none.error_propagated
+    let none_failed_decode = comments_read_json_decode_gate_projection(ignored, false, false)
+    assert !none_failed_decode.bytes_present && none_failed_decode.bytes_len == 0
+    assert !none_failed_decode.decode_attempted && !none_failed_decode.decode_succeeded && !none_failed_decode.decode_failed
+    assert !none_failed_decode.error_propagated
+}
+
+test "ports has_attached_anchors data projection" {
+    let attached = comments_has_attached_anchors_projection(true, true, true)
+    assert attached.files_succeeded && !attached.files_failed && attached.file_checked
+    assert attached.file_present && attached.attached && attached.value_returned && attached.result
+    assert !attached.error_propagated
+    let not_attached = comments_has_attached_anchors_projection(true, true, false)
+    assert not_attached.files_succeeded && not_attached.file_checked && not_attached.file_present
+    assert !not_attached.attached && not_attached.value_returned && !not_attached.result
+    assert !not_attached.error_propagated
+    let missing = comments_has_attached_anchors_projection(true, false, true)
+    assert missing.files_succeeded && missing.file_checked && !missing.file_present && !missing.attached
+    assert missing.value_returned && !missing.result && !missing.error_propagated
+    let missing_ignored = comments_has_attached_anchors_projection(true, false, false)
+    assert missing_ignored.files_succeeded && missing_ignored.file_checked && !missing_ignored.file_present && !missing_ignored.attached
+    assert missing_ignored.value_returned && !missing_ignored.result && !missing_ignored.error_propagated
+    let files_failure = comments_has_attached_anchors_projection(false, true, true)
+    assert !files_failure.files_succeeded && files_failure.files_failed
+    assert !files_failure.file_checked && !files_failure.file_present && !files_failure.attached
+    assert !files_failure.value_returned && !files_failure.result && files_failure.error_propagated
+}
+
+test "ports commented_files aggregation data projection" {
+    let attached_anchor = CommentAnchor {
+        start: 0,
+        end: 1,
+        prefix: [],
+        suffix: [],
+        source_hash: "",
+        status: "attached",
+    }
+    let attached_comment = test_comment("item", .Some(attached_anchor))
+    let new_file = comments_commented_files_aggregation_projection(attached_comment, true, false, true)
+    assert new_file.decode_succeeded && !new_file.decode_failed && new_file.iteration_attempted
+    assert !new_file.file_matched && new_file.attached && new_file.entry_updated
+    assert new_file.accumulated && new_file.success_returned && !new_file.error_propagated
+    let orphaned_anchor = CommentAnchor {
+        start: 0,
+        end: 1,
+        prefix: [],
+        suffix: [],
+        source_hash: "",
+        status: "orphaned",
+    }
+    let orphaned_comment = test_comment("item", .Some(orphaned_anchor))
+    let preserved = comments_commented_files_aggregation_projection(orphaned_comment, true, true, true)
+    assert preserved.decode_succeeded && !preserved.decode_failed && preserved.iteration_attempted
+    assert preserved.file_matched && !preserved.attached && preserved.entry_updated
+    assert preserved.accumulated && preserved.success_returned && !preserved.error_propagated
+    let no_anchor_comment = test_comment("item", .None)
+    let empty = comments_commented_files_aggregation_projection(no_anchor_comment, true, true, false)
+    assert empty.decode_succeeded && !empty.decode_failed && empty.iteration_attempted
+    assert empty.file_matched && !empty.attached && empty.entry_updated
+    assert !empty.accumulated && empty.success_returned && !empty.error_propagated
+    let decode_failure = comments_commented_files_aggregation_projection(attached_comment, false, true, true)
+    assert !decode_failure.decode_succeeded && decode_failure.decode_failed
+    assert !decode_failure.iteration_attempted && !decode_failure.file_matched && !decode_failure.attached
+    assert !decode_failure.entry_updated && !decode_failure.accumulated && !decode_failure.success_returned
+    assert decode_failure.error_propagated
+}
+
+test "ports remap_files data projection" {
+    let encoded = comments_remap_files_projection(true, true, true, true, true, 123)
+    assert encoded.records_succeeded && !encoded.records_failed && encoded.record_attempted
+    assert encoded.record_succeeded && !encoded.record_failed && encoded.remap_present && encoded.changed
+    assert encoded.encode_attempted && encoded.encode_succeeded && !encoded.encode_failed
+    assert !encoded.too_large && encoded.some_returned && !encoded.none_returned && !encoded.error_propagated
+    let encode_failure = comments_remap_files_projection(true, true, true, true, false, 123)
+    assert encode_failure.records_succeeded && encode_failure.record_succeeded && encode_failure.changed
+    assert encode_failure.encode_attempted && !encode_failure.encode_succeeded && encode_failure.encode_failed
+    assert !encode_failure.some_returned && !encode_failure.none_returned && encode_failure.error_propagated
+    let too_large = comments_remap_files_projection(true, true, true, true, true, 4_194_305)
+    assert too_large.encode_attempted && too_large.encode_succeeded && too_large.too_large
+    assert !too_large.some_returned && !too_large.none_returned && too_large.error_propagated
+    let unchanged = comments_remap_files_projection(true, true, false, false, false, 999)
+    assert unchanged.records_succeeded && unchanged.record_succeeded
+    assert !unchanged.remap_present && !unchanged.changed && !unchanged.encode_attempted
+    assert !unchanged.encode_succeeded && !unchanged.encode_failed && !unchanged.too_large
+    assert !unchanged.some_returned && unchanged.none_returned && !unchanged.error_propagated
+    let records_failure = comments_remap_files_projection(false, true, true, true, true, 123)
+    assert !records_failure.records_succeeded && records_failure.records_failed
+    assert !records_failure.record_attempted && !records_failure.record_succeeded && !records_failure.record_failed
+    assert !records_failure.remap_present && !records_failure.changed && !records_failure.encode_attempted
+    assert !records_failure.some_returned && !records_failure.none_returned && records_failure.error_propagated
+    let record_failure = comments_remap_files_projection(true, false, true, true, true, 123)
+    assert record_failure.records_succeeded && record_failure.record_attempted
+    assert !record_failure.record_succeeded && record_failure.record_failed
+    assert !record_failure.remap_present && !record_failure.changed && !record_failure.encode_attempted
+    assert !record_failure.some_returned && !record_failure.none_returned && record_failure.error_propagated
+}

@@ -1,0 +1,324 @@
+namespace refract
+
+test "ports project tab reveal, roving id, and close labels" {
+    assert project_tab_focused_reveal_offset_x(0.0, 100.0, 20.0, 40.0, false, -30.0) == -20.0
+    assert project_tab_focused_reveal_offset_x(0.0, 100.0, 20.0, 40.0, true, -30.0) == -20.0
+    assert project_tab_focused_reveal_offset_x(0.0, 100.0, 20.0, 150.0, false, 0.0) == -20.0
+    assert project_tab_focused_reveal_offset_x(0.0, 100.0, 20.0, 150.0, true, 0.0) == -70.0
+    assert project_tab_focused_reveal_offset_x(10.0, 100.0, 20.0, 40.0, false, -20.0) == -10.0
+    assert project_tab_roving_id(["a", "b"], .Some("b")) is .Some(id) && id == "b"
+    assert project_tab_roving_id(["a", "b"], .Some("missing")) is .Some(id) && id == "a"
+    assert project_tab_roving_id(["a", "b"], .None) is .Some(id) && id == "a"
+    assert project_tab_roving_id([], .None).is_none()
+    assert project_tab_close_label("Paper") == "Close Paper"
+}
+
+test "ports project tab keyboard and vertical scroll routing" {
+    assert project_tab_can_switch(false, false, false)
+    assert !project_tab_can_switch(true, false, false)
+    assert !project_tab_can_switch(false, true, false)
+    assert !project_tab_can_switch(false, false, true)
+    let right = project_tab_key_projection(true, false, false, false, "right")
+    assert right.routed && right.direction == .Some(.Forward)
+    let left = project_tab_key_projection(true, false, false, false, "left")
+    assert left.routed && left.direction == .Some(.Back)
+    let blocked = project_tab_key_projection(false, false, false, false, "right")
+    assert !blocked.routed && blocked.direction == .Some(.Forward)
+    let modified = project_tab_key_projection(true, true, false, false, "right")
+    assert !modified.routed && modified.direction.is_none()
+    let unknown = project_tab_key_projection(true, false, false, false, "down")
+    assert !unknown.routed && unknown.direction.is_none()
+    let horizontal = project_tab_scroll_projection(4.0, 8.0, -10.0, 100.0)
+    assert !horizontal.handled && !horizontal.changed && horizontal.offset_x == -10.0
+    let zero = project_tab_scroll_projection(0.0, 0.0, -10.0, 100.0)
+    assert !zero.handled && !zero.changed && zero.offset_x == -10.0
+    let vertical = project_tab_scroll_projection(0.0, 8.0, -10.0, 100.0)
+    assert vertical.handled && vertical.changed && vertical.offset_x == -2.0
+    let clamped = project_tab_scroll_projection(0.0, -200.0, -10.0, 100.0)
+    assert clamped.handled && clamped.changed && clamped.offset_x == -100.0
+    let at_edge = project_tab_scroll_projection(0.0, 8.0, 0.0, 100.0)
+    assert at_edge.handled && !at_edge.changed && at_edge.offset_x == 0.0
+}
+
+test "ports project tab active index and cycle selection" {
+    assert project_tab_active_index(["a", "b", "c"], .Some("b")) == .Some(1)
+    assert project_tab_active_index(["a", "b", "c"], .Some("missing")).is_none()
+    assert project_tab_active_index(["a", "b", "c"], .None).is_none()
+    let empty = project_tab_cycle_projection([], .None, .None, true, true, false, false)
+    assert empty.index.is_none() && empty.id.is_none()
+    let blocked = project_tab_cycle_projection(["a", "b"], .None, .None, true, false, false, false)
+    assert blocked.index.is_none() && blocked.id.is_none()
+    let searching = project_tab_cycle_projection(["a", "b"], .None, .None, true, true, true, false)
+    assert searching.index.is_none() && searching.id.is_none()
+    let dialog = project_tab_cycle_projection(["a", "b"], .None, .None, true, true, false, true)
+    assert dialog.index.is_none() && dialog.id.is_none()
+    let forward = project_tab_cycle_projection(["a", "b", "c"], .Some(0), .Some("b"), true, true, false, false)
+    assert forward.index == .Some(1) && forward.id == .Some("b")
+    let backward = project_tab_cycle_projection(["a", "b", "c"], .Some(1), .Some("b"), false, true, false, false)
+    assert backward.index == .Some(0) && backward.id == .Some("a")
+    let wrap_forward = project_tab_cycle_projection(["a", "b", "c"], .Some(2), .None, true, true, false, false)
+    assert wrap_forward.index == .Some(0) && wrap_forward.id == .Some("a")
+    let wrap_backward = project_tab_cycle_projection(["a", "b", "c"], .Some(0), .None, false, true, false, false)
+    assert wrap_backward.index == .Some(2) && wrap_backward.id == .Some("c")
+    let active_forward = project_tab_cycle_projection(["a", "b", "c"], .None, .Some("b"), true, true, false, false)
+    assert active_forward.index == .Some(2) && active_forward.id == .Some("c")
+    let home_forward = project_tab_cycle_projection(["a", "b", "c"], .None, .None, true, true, false, false)
+    assert home_forward.index == .Some(0) && home_forward.id == .Some("a")
+    let home_backward = project_tab_cycle_projection(["a", "b", "c"], .None, .None, false, true, false, false)
+    assert home_backward.index == .Some(2) && home_backward.id == .Some("c")
+}
+
+test "ports project tab drag edge direction" {
+    assert project_tab_drag_edge_direction(0.0, 300.0, -24.0) == 1.0
+    assert project_tab_drag_edge_direction(0.0, 300.0, 324.0) == -1.0
+    assert project_tab_drag_edge_direction(0.0, 300.0, 150.0) == 0.0
+    assert project_tab_drag_edge_direction(0.0, 300.0, 12.0) == 0.5
+    assert project_tab_drag_edge_direction(0.0, 300.0, 288.0) == -0.5
+    assert project_tab_drag_edge_direction(0.0, 0.0, 0.0) == 0.0
+    assert project_tab_drag_edge_direction(10.0, 40.0, 10.0) == 1.0
+}
+
+test "ports project tab drag target visibility" {
+    assert project_tab_drag_target_visible(.Some("a"), "a", true)
+    assert !project_tab_drag_target_visible(.Some("b"), "a", true)
+    assert !project_tab_drag_target_visible(.None, "a", true)
+    assert !project_tab_drag_target_visible(.Some("a"), "a", false)
+}
+
+test "ports project tab drag auto-scroll projection" {
+    assert project_tab_drag_elapsed(.None) == 0.0
+    assert project_tab_drag_elapsed(.Some(0.064)) == 0.032
+    assert project_tab_drag_elapsed(.Some(-1.0)) == 0.0
+    let no_press = project_tab_drag_scroll_projection(false, true, true, 1.0, -10.0, 100.0, .None)
+    assert !no_press.apply && !no_press.clear_frame && !no_press.request_animation && no_press.offset_x == -10.0
+    let not_live = project_tab_drag_scroll_projection(true, false, true, 1.0, -10.0, 100.0, .None)
+    assert !not_live.apply && not_live.clear_frame && !not_live.request_animation && not_live.offset_x == -10.0
+    let no_drag_x = project_tab_drag_scroll_projection(true, true, false, 1.0, -10.0, 100.0, .None)
+    assert !no_drag_x.apply && !no_drag_x.clear_frame && !no_drag_x.request_animation && no_drag_x.offset_x == -10.0
+    let first = project_tab_drag_scroll_projection(true, true, true, 0.5, -10.0, 100.0, .None)
+    assert first.apply && first.request_animation && !first.clear_frame && first.elapsed_seconds == 0.0 && first.offset_x == -10.0
+    let forward = project_tab_drag_scroll_projection(true, true, true, 0.5, -10.0, 100.0, .Some(0.064))
+    assert forward.apply && forward.request_animation && !forward.clear_frame && forward.elapsed_seconds == 0.032 && forward.offset_x > -2.321 && forward.offset_x < -2.319
+    let backward = project_tab_drag_scroll_projection(true, true, true, -0.5, -10.0, 100.0, .Some(0.016))
+    assert backward.apply && backward.request_animation && !backward.clear_frame && backward.elapsed_seconds == 0.016 && backward.offset_x > -13.841 && backward.offset_x < -13.839
+    let clamped = project_tab_drag_scroll_projection(true, true, true, -1.0, -90.0, 100.0, .Some(0.032))
+    assert clamped.apply && clamped.request_animation && !clamped.clear_frame && clamped.offset_x == -100.0
+    let idle = project_tab_drag_scroll_projection(true, true, true, 0.0, -10.0, 100.0, .None)
+    assert !idle.apply && idle.clear_frame && !idle.request_animation && idle.offset_x == -10.0
+    let at_start = project_tab_drag_scroll_projection(true, true, true, 1.0, 0.0, 100.0, .None)
+    assert !at_start.apply && at_start.clear_frame && !at_start.request_animation && at_start.offset_x == 0.0
+    let at_end = project_tab_drag_scroll_projection(true, true, true, -1.0, -100.0, 100.0, .None)
+    assert !at_end.apply && at_end.clear_frame && !at_end.request_animation && at_end.offset_x == -100.0
+}
+
+test "ports project tab drop slot shifts" {
+    assert project_tab_drop_shift(0, 1, 0, 100.0) == 0.0
+    assert project_tab_drop_shift(0, 1, 1, 100.0) == -102.0
+    assert project_tab_drop_shift(0, 1, 2, 100.0) == 0.0
+    assert project_tab_drop_shift(1, 0, 0, 100.0) == 102.0
+    assert project_tab_drop_shift(1, 0, 1, 100.0) == 0.0
+    assert project_tab_drop_shift(1, 0, 2, 100.0) == 0.0
+    assert project_tab_drop_shift(0, 2, 1, 100.0) == -102.0
+    assert project_tab_drop_shift(0, 2, 2, 100.0) == -102.0
+    assert project_tab_drop_shift(2, 0, 0, 100.0) == 102.0
+    assert project_tab_drop_shift(2, 0, 1, 100.0) == 102.0
+    assert project_tab_drop_shift(1, 1, 0, 100.0) == 0.0
+    assert project_tab_drop_shift(1, 1, 1, 100.0) == 0.0
+    assert project_tab_drop_shift(1, 1, 2, 100.0) == 0.0
+}
+
+priv fn project_tab_test_bound(left: f32, width: f32, present: bool) -> ProjectTabBoundsProjection {
+    ProjectTabBoundsProjection { present: present, left: left, width: width }
+}
+
+test "ports project tab drop slot geometry" {
+    let right = project_tab_drop_slot_at(
+        ["a", "b", "c"], "a", 20.0, 160.0, 0.0, 0.0, 300.0,
+        [
+            project_tab_test_bound(0.0, 100.0, true),
+            project_tab_test_bound(120.0, 100.0, true),
+            project_tab_test_bound(240.0, 100.0, true),
+        ]
+    )
+    assert right is .Some(current) && current.from == 0 && current.to == 1 && current.width == 100.0 && current.left == 120.0 && current.original_left == 0.0 && current.preview_left == 140.0
+    let original = project_tab_drop_slot_at(
+        ["a", "b", "c"], "b", 20.0, 160.0, 0.0, 0.0, 300.0,
+        [
+            project_tab_test_bound(0.0, 100.0, true),
+            project_tab_test_bound(120.0, 100.0, true),
+            project_tab_test_bound(240.0, 100.0, true),
+        ]
+    )
+    assert original is .Some(current) && current.from == 1 && current.to == 1 && current.left == 120.0 && current.original_left == 120.0 && current.preview_left == 140.0
+    let left = project_tab_drop_slot_at(
+        ["a", "b", "c"], "c", 20.0, 10.0, 0.0, 0.0, 300.0,
+        [
+            project_tab_test_bound(0.0, 100.0, true),
+            project_tab_test_bound(120.0, 100.0, true),
+            project_tab_test_bound(240.0, 100.0, true),
+        ]
+    )
+    assert left is .Some(current) && current.from == 2 && current.to == 0 && current.left == 0.0 && current.original_left == 240.0 && current.preview_left == 0.0
+    let clamped = project_tab_drop_slot_at(
+        ["a", "b", "c"], "a", 20.0, 160.0, 0.0, 0.0, 150.0,
+        [
+            project_tab_test_bound(0.0, 100.0, true),
+            project_tab_test_bound(120.0, 100.0, true),
+            project_tab_test_bound(240.0, 100.0, true),
+        ]
+    )
+    assert clamped is .Some(current) && current.preview_left == 50.0
+    let missing_id = project_tab_drop_slot_at(
+        ["a", "b"], "missing", 0.0, 0.0, 0.0, 0.0, 200.0,
+        [project_tab_test_bound(0.0, 100.0, true), project_tab_test_bound(120.0, 100.0, true)]
+    )
+    assert missing_id.is_none()
+    let missing_source = project_tab_drop_slot_at(
+        ["a", "b"], "a", 0.0, 0.0, 0.0, 0.0, 200.0,
+        [project_tab_test_bound(0.0, 100.0, false), project_tab_test_bound(120.0, 100.0, true)]
+    )
+    assert missing_source.is_none()
+    let missing_target = project_tab_drop_slot_at(
+        ["a", "b", "c"], "a", 0.0, 300.0, 0.0, 0.0, 400.0,
+        [
+            project_tab_test_bound(0.0, 100.0, true),
+            project_tab_test_bound(120.0, 100.0, false),
+            project_tab_test_bound(240.0, 100.0, true),
+        ]
+    )
+    assert missing_target.is_none()
+}
+
+test "ports project tab drag move routing" {
+    let no_press = project_tab_drag_move_projection(false, true, .None, 0.0, 10.0)
+    assert !no_press.cancel && no_press.drag_x.is_none() && !no_press.notify
+    let cancelled = project_tab_drag_move_projection(true, false, .Some(10.0), 0.0, 10.0)
+    assert cancelled.cancel && cancelled.drag_x == .Some(10.0) && !cancelled.notify
+    let below = project_tab_drag_move_projection(true, true, .None, 10.0, 13.9)
+    assert !below.cancel && below.drag_x.is_none() && !below.notify
+    let threshold = project_tab_drag_move_projection(true, true, .None, 10.0, 14.0)
+    assert !threshold.cancel && threshold.drag_x == .Some(14.0) && threshold.notify
+    let continued = project_tab_drag_move_projection(true, true, .Some(1.0), 0.0, 1.1)
+    assert !continued.cancel && continued.drag_x == .Some(1.1) && continued.notify
+    let same = project_tab_drag_move_projection(true, true, .Some(5.0), 0.0, 5.0)
+    assert !same.cancel && same.drag_x == .Some(5.0) && !same.notify
+}
+
+test "ports project tab drag cancel decisions" {
+    let active = project_tab_cancel_drag_projection(true, true)
+    assert active.dragging && !active.clear_landing
+    let pressed_only = project_tab_cancel_drag_projection(true, false)
+    assert !pressed_only.dragging && !pressed_only.clear_landing
+    let no_press = project_tab_cancel_drag_projection(false, false)
+    assert !no_press.dragging && no_press.clear_landing
+}
+
+priv fn project_tab_test_slot(
+    from: u64,
+    to: u64,
+    left: f32,
+    original_left: f32,
+    preview_left: f32
+) -> ProjectTabDropSlotProjection {
+    ProjectTabDropSlotProjection {
+        from: from,
+        to: to,
+        width: 100.0,
+        left: left,
+        original_left: original_left,
+        preview_left: preview_left,
+    }
+}
+
+test "ports project tab drag finish decisions" {
+    let no_press = project_tab_drag_finish_projection(false, true, .None, false, true, false, false)
+    assert !no_press.reorder && !no_press.landing && no_press.landing_to == 0.0
+    let no_drag_x = project_tab_drag_finish_projection(true, false, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), true, true, false, false)
+    assert !no_drag_x.reorder && !no_drag_x.landing && no_drag_x.landing_to == 0.0
+    let no_slot = project_tab_drag_finish_projection(true, true, .None, true, true, false, false)
+    assert !no_slot.reorder && !no_slot.landing && no_slot.landing_to == 0.0
+    let reordered = project_tab_drag_finish_projection(true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), true, true, false, false)
+    assert reordered.reorder && reordered.landing && reordered.landing_to == 120.0
+    let cancelled = project_tab_drag_finish_projection(true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), false, true, false, false)
+    assert !cancelled.reorder && cancelled.landing && cancelled.landing_to == 0.0
+    let hidden = project_tab_drag_finish_projection(true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), true, false, false, false)
+    assert !hidden.reorder && !hidden.landing && hidden.landing_to == 0.0
+    let dialog = project_tab_drag_finish_projection(true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), true, true, true, false)
+    assert !dialog.reorder && !dialog.landing && dialog.landing_to == 0.0
+    let reduced = project_tab_drag_finish_projection(true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), true, true, false, true)
+    assert reduced.reorder && !reduced.landing && reduced.landing_to == 120.0
+    let settled = project_tab_drag_finish_projection(true, true, .Some(project_tab_test_slot(1, 1, 120.0, 120.0, 120.0)), true, true, false, false)
+    assert !settled.reorder && !settled.landing && settled.landing_to == 120.0
+}
+
+test "ports project tab shift projection" {
+    let rest = project_tab_shift_projection(0.0, .None, 0.0, true)
+    assert rest.shift == 0.0 && !rest.request_animation && rest.position.is_none()
+    let fresh = project_tab_shift_projection(80.0, .None, 0.0, false)
+    assert fresh.shift == 80.0 && !fresh.request_animation && fresh.position.is_some()
+    let animated = project_tab_shift_projection(50.0, .None, 0.0, true)
+    assert animated.request_animation && animated.position.is_some() && animated.shift != 50.0
+    let cleared = project_tab_shift_projection(0.0, .Some(SlidingCardPosition { target: 50.0, from: 100.0, start: 0.0 }), 0.2, false)
+    assert cleared.shift == 0.0 && !cleared.request_animation && cleared.position.is_none()
+}
+
+test "ports project tab drag frame from press" {
+    let no_press = project_tab_drag_frame_from_press(false, true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), 10.0)
+    assert no_press.is_none()
+    let hidden = project_tab_drag_frame_from_press(true, false, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), 10.0)
+    assert hidden.is_none()
+    let no_drag_x = project_tab_drag_frame_from_press(true, true, false, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), 10.0)
+    assert no_drag_x.is_none()
+    let no_slot = project_tab_drag_frame_from_press(true, true, true, .None, 10.0)
+    assert no_slot.is_none()
+    let frame = project_tab_drag_frame_from_press(true, true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), 10.0)
+    assert frame is .Some(current) && current.lifted == 0 && current.preview_left == 130.0 && current.width == 100.0 && current.dragging && !current.request_animation && current.slot.is_some()
+}
+
+priv fn project_tab_test_landing(
+    id: str,
+    from: f32,
+    to: f32,
+    width: f32,
+    start: f32
+) -> ProjectTabDragLandingProjection {
+    ProjectTabDragLandingProjection { id: id.clone(), from: from, to: to, width: width, start: start }
+}
+
+test "ports project tab drag frame from landing" {
+    let frame = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("b", 140.0, 120.0, 100.0, 0.0),
+        .Some("b"), true, 10.0, 0.0, false, true
+    )
+    assert frame is .Some(current) && current.lifted == 1 && current.preview_left == 130.0 && current.width == 100.0 && !current.dragging && current.request_animation && current.slot.is_none()
+    let expired = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("b", 140.0, 120.0, 100.0, 0.0),
+        .Some("b"), true, 10.0, WORKSPACE_LAYOUT_DURATION, false, true
+    )
+    assert expired.is_none()
+    let reduced = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("b", 140.0, 120.0, 100.0, 0.0),
+        .Some("b"), true, 10.0, 0.0, true, true
+    )
+    assert reduced.is_none()
+    let hidden = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("b", 140.0, 120.0, 100.0, 0.0),
+        .Some("b"), true, 10.0, 0.0, false, false
+    )
+    assert hidden.is_none()
+    let missing = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("missing", 140.0, 120.0, 100.0, 0.0),
+        .Some("missing"), true, 10.0, 0.0, false, true
+    )
+    assert missing.is_none()
+    let inactive = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("b", 140.0, 120.0, 100.0, 0.0),
+        .Some("a"), true, 10.0, 0.0, false, true
+    )
+    assert inactive.is_none()
+    let blocked = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("b", 140.0, 120.0, 100.0, 0.0),
+        .Some("b"), false, 10.0, 0.0, false, true
+    )
+    assert blocked.is_none()
+}

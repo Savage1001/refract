@@ -1,0 +1,26 @@
+namespace refract
+
+// Pure in-memory projections of native/src/commands_view.rs. Editor replacement,
+// focus, windows, scrolling, and file I/O are not implied.
+@derive(Copy, std.Eq)
+priv struct CommandsStateProjection {
+    open: bool,
+    leave_on_tab: bool,
+}
+
+priv fn commands_close(state: CommandsStateProjection) -> (bool, CommandsStateProjection) {
+    (state.open, CommandsStateProjection { open: false, leave_on_tab: false })
+}
+
+priv fn commands_moved_selection(selected: u64, count: u64, backward: bool) -> u64 requires count > 0 {
+    if backward { (selected + count - 1) % count } else { (selected + 1) % count }
+}
+
+priv fn commands_selection_dismiss(
+    open: bool,
+    active_editor_same: bool,
+    selection: EditorFindRange,
+    caret: u64
+) -> bool {
+    open && active_editor_same && (selection.start != caret || selection.end != caret)
+}

@@ -1,0 +1,65 @@
+namespace refract
+
+// Pure in-memory projections of native/src/editor_find_view.rs pending seeks.
+// Recompute tasks, editor windows, and deferred selection actions are not implied.
+priv struct EditorFindPendingNavigation {
+    seeks: std.VecDeque<bool>,
+    seed: Option<EditorFindRange>,
+}
+
+@derive(Copy)
+priv struct EditorFindReplayStep {
+    backward: bool,
+    results: EditorFindResults,
+    selection: EditorFindRange,
+}
+
+priv struct EditorFindReplayProjection {
+    steps: Vec<EditorFindReplayStep>,
+    selection: EditorFindRange,
+}
+
+priv fn editor_find_pending_direction(backward: bool, selection: EditorFindRange) -> EditorFindDirection {
+    if backward { .Before { offset: selection.start } } else { .AtOrAfter { offset: selection.end } }
+}
+
+priv fn editor_find_pending_edge(backward: bool) -> str {
+    if backward { return "Start of file" }
+    "End of file"
+}
+
+priv fn editor_find_queue_navigation(mut state: EditorFindPendingNavigation, backward: bool, selection: EditorFindRange) -> bool {
+    let seed = state.seeks.is_empty()
+    if seed { state.seed = .Some(selection) }
+    state.seeks.push_back(backward)
+    seed
+}
+
+priv fn editor_find_clear_pending(mut state: EditorFindPendingNavigation) {
+    state.seeks.clear()
+    state.seed = .None
+}
+
+priv fn editor_find_replay_pending(
+    mut state: EditorFindPendingNavigation,
+    fallback_selection: EditorFindRange,
+    matches: [EditorFindRange],
+    wrap: bool
+) -> EditorFindReplayProjection {
+    let selection = state.seed?? fallback_selection
+    state.seed = .None
+    let steps: Vec<EditorFindReplayStep> = []
+    while !state.seeks.is_empty() {
+        let backward = state.seeks.pop_front()?? false
+        let direction = editor_find_pending_direction(backward, selection)
+        let results = editor_find_in_matches(matches, direction, wrap)
+        let next = if results.current is .Some(found) { found.bytes } else { selection }
+        selection = next
+        steps.push(EditorFindReplayStep {
+            backward: backward,
+            results: results,
+            selection: selection,
+        })
+    }
+    EditorFindReplayProjection { steps: steps, selection: selection }
+}

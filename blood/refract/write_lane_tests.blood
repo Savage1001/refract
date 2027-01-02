@@ -1,0 +1,1303 @@
+namespace refract
+
+test "ports write lane mask composition" {
+    assert WRITE_LANE_SAVE_TASK == 1
+    assert WRITE_LANE_BUILD_TASK == 2
+    assert WRITE_LANE_SNAPSHOT_TASK == 4
+    assert WRITE_LANE_RESTORE_TASK == 8
+    assert WRITE_LANE_COMMENT_WRITE_TASK == 16
+    assert WRITE_LANE_ENTRY_WRITE_TASK == 32
+    assert WRITE_LANE_PROJECT_RENAME_TASK == 64
+    assert WRITE_LANE_SYNC_TASK == 128
+    assert WRITE_LANE_SAVE_QUEUE == 256
+    assert WRITE_LANE_DISCARD_PROMPT == 512
+    assert WRITE_LANE_DRAFTS == 1024
+    assert WRITE_LANE_ENTRY_READY == 1021
+    assert WRITE_LANE_ENTRY_IDLE == 2045
+    assert WRITE_LANE_PROJECT_READY == 1023
+    assert WRITE_LANE_PROJECT_IDLE == 2047
+    assert WRITE_LANE_SAVE_SNAPSHOT == 63
+    assert WRITE_LANE_NAVIGATION == 255
+    assert WRITE_LANE_NAVIGATION_QUEUE == 377
+    assert WRITE_LANE_DRAFTS_ONLY == 1024
+}
+
+test "ports idle and save task write lane gates" {
+    let idle = write_lane_state_idle()
+    assert !write_lane_busy(idle, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(idle, WRITE_LANE_ENTRY_IDLE)
+    assert !write_lane_busy(idle, WRITE_LANE_PROJECT_READY)
+    assert !write_lane_busy(idle, WRITE_LANE_PROJECT_IDLE)
+    assert !write_lane_busy(idle, WRITE_LANE_SAVE_SNAPSHOT)
+    assert !write_lane_busy(idle, WRITE_LANE_NAVIGATION)
+    assert !write_lane_busy(idle, WRITE_LANE_NAVIGATION_QUEUE)
+    assert !write_lane_busy(idle, WRITE_LANE_DRAFTS_ONLY)
+
+    let saving = WriteLaneState { save_task: true, ..idle }
+    assert write_lane_busy(saving, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(saving, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(saving, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(saving, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(saving, WRITE_LANE_SAVE_SNAPSHOT)
+    assert write_lane_busy(saving, WRITE_LANE_NAVIGATION)
+    assert write_lane_busy(saving, WRITE_LANE_NAVIGATION_QUEUE)
+    assert !write_lane_busy(saving, WRITE_LANE_DRAFTS_ONLY)
+}
+
+test "ports snapshot restore and comment write lane gates" {
+    let idle = write_lane_state_idle()
+    let snapshotting = WriteLaneState { snapshot_task: true, ..idle }
+    assert write_lane_busy(snapshotting, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(snapshotting, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(snapshotting, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(snapshotting, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(snapshotting, WRITE_LANE_SAVE_SNAPSHOT)
+    assert write_lane_busy(snapshotting, WRITE_LANE_NAVIGATION)
+    assert !write_lane_busy(snapshotting, WRITE_LANE_NAVIGATION_QUEUE)
+
+    let restoring = WriteLaneState { restore_task: true, ..idle }
+    assert write_lane_busy(restoring, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(restoring, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(restoring, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(restoring, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(restoring, WRITE_LANE_SAVE_SNAPSHOT)
+    assert write_lane_busy(restoring, WRITE_LANE_NAVIGATION)
+    assert write_lane_busy(restoring, WRITE_LANE_NAVIGATION_QUEUE)
+
+    let commenting = WriteLaneState { comment_write_task: true, ..idle }
+    assert write_lane_busy(commenting, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(commenting, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(commenting, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(commenting, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(commenting, WRITE_LANE_SAVE_SNAPSHOT)
+    assert write_lane_busy(commenting, WRITE_LANE_NAVIGATION)
+    assert write_lane_busy(commenting, WRITE_LANE_NAVIGATION_QUEUE)
+}
+
+test "ports entry rename discard and draft write lane gates" {
+    let idle = write_lane_state_idle()
+    let entry_writing = WriteLaneState { entry_write_task: true, ..idle }
+    assert write_lane_busy(entry_writing, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(entry_writing, WRITE_LANE_SAVE_SNAPSHOT)
+    assert write_lane_busy(entry_writing, WRITE_LANE_NAVIGATION_QUEUE)
+
+    let renaming = WriteLaneState { project_rename_task: true, ..idle }
+    assert write_lane_busy(renaming, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(renaming, WRITE_LANE_NAVIGATION)
+    assert write_lane_busy(renaming, WRITE_LANE_NAVIGATION_QUEUE)
+    assert !write_lane_busy(renaming, WRITE_LANE_SAVE_SNAPSHOT)
+
+    let discard = WriteLaneState { discard_prompt: true, ..idle }
+    assert write_lane_busy(discard, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(discard, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(discard, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(discard, WRITE_LANE_PROJECT_IDLE)
+    assert !write_lane_busy(discard, WRITE_LANE_SAVE_SNAPSHOT)
+    assert !write_lane_busy(discard, WRITE_LANE_NAVIGATION)
+    assert !write_lane_busy(discard, WRITE_LANE_NAVIGATION_QUEUE)
+
+    let draft = WriteLaneState { entry_delete_prompt: true, ..idle }
+    assert write_lane_busy(draft, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(draft, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(draft, WRITE_LANE_DRAFTS_ONLY)
+    assert !write_lane_busy(draft, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(draft, WRITE_LANE_PROJECT_READY)
+}
+
+test "ports build sync and save queue write lane gates" {
+    let idle = write_lane_state_idle()
+    let building = WriteLaneState { build_task: true, ..idle }
+    assert write_lane_busy(building, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(building, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(building, WRITE_LANE_SAVE_SNAPSHOT)
+    assert write_lane_busy(building, WRITE_LANE_NAVIGATION)
+    assert !write_lane_busy(building, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(building, WRITE_LANE_ENTRY_IDLE)
+    assert !write_lane_busy(building, WRITE_LANE_NAVIGATION_QUEUE)
+
+    let syncing = WriteLaneState { sync_task: true, ..idle }
+    assert write_lane_busy(syncing, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(syncing, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(syncing, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(syncing, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(syncing, WRITE_LANE_NAVIGATION)
+    assert !write_lane_busy(syncing, WRITE_LANE_SAVE_SNAPSHOT)
+    assert !write_lane_busy(syncing, WRITE_LANE_NAVIGATION_QUEUE)
+
+    let queued = WriteLaneState { save_queue_present: true, ..idle }
+    assert write_lane_busy(queued, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(queued, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(queued, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(queued, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(queued, WRITE_LANE_NAVIGATION_QUEUE)
+    assert !write_lane_busy(queued, WRITE_LANE_SAVE_SNAPSHOT)
+    assert !write_lane_busy(queued, WRITE_LANE_NAVIGATION)
+}
+
+test "ports every draft participant in the drafts gate" {
+    let idle = write_lane_state_idle()
+    let rename = WriteLaneState { rename_draft: true, ..idle }
+    let entry = WriteLaneState { entry_draft: true, ..idle }
+    let moved = WriteLaneState { move_draft: true, ..idle }
+    let remove = WriteLaneState { entry_delete_prompt: true, ..idle }
+    let deleted = WriteLaneState { deleted_files_dialog: true, ..idle }
+    assert write_lane_busy(rename, WRITE_LANE_DRAFTS_ONLY)
+    assert write_lane_busy(entry, WRITE_LANE_DRAFTS_ONLY)
+    assert write_lane_busy(moved, WRITE_LANE_DRAFTS_ONLY)
+    assert write_lane_busy(remove, WRITE_LANE_DRAFTS_ONLY)
+    assert write_lane_busy(deleted, WRITE_LANE_DRAFTS_ONLY)
+    assert !write_lane_busy(rename, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(entry, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(moved, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(remove, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(deleted, WRITE_LANE_ENTRY_READY)
+}
+
+test "ports pure navigation FIFO queue and exit classification" {
+    let state = write_lane_navigation_state_idle()
+    assert !write_lane_has_pending_navigation(state)
+    assert !write_lane_preparing_exit(state)
+    write_lane_queue_navigation(mut state, .Projects)
+    write_lane_queue_navigation(mut state, .CloseFile("main.tex"))
+    write_lane_queue_navigation(mut state, .CloseProjectTab)
+    assert write_lane_has_pending_navigation(state)
+    assert state.pending.len() == 3
+    assert state.pending[0] is .Projects && state.pending[1] is .CloseFile(path) && path == "main.tex" && state.pending[2] is .CloseProjectTab
+    assert !write_lane_preparing_exit(state)
+    write_lane_queue_navigation(mut state, .CloseWindow)
+    assert write_lane_preparing_exit(state)
+}
+
+test "ports pure navigation exit task and restart classification" {
+    let exiting = WriteLaneNavigationState { pending: [], exit_task: true }
+    assert write_lane_preparing_exit(exiting)
+    let state = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut state, .RestartForUpdate)
+    assert write_lane_has_pending_navigation(state)
+    assert write_lane_preparing_exit(state)
+    assert write_lane_navigation_exits(.CloseWindow)
+    assert write_lane_navigation_exits(.RestartForUpdate)
+    assert !write_lane_navigation_exits(.Projects)
+    assert !write_lane_navigation_exits(.CloseFile("main.tex"))
+    assert !write_lane_navigation_exits(.CloseProjectTab)
+}
+
+test "ports pure navigation resume gates and dispatch retention" {
+    let idle = write_lane_state_idle()
+    let queue = write_lane_navigation_state_idle()
+    assert !write_lane_resume_gate(idle, queue, true)
+    let discard = WriteLaneState { discard_prompt: true, ..idle }
+    assert write_lane_resume_gate(discard, queue, true)
+    let busy = WriteLaneState { save_task: true, ..idle }
+    assert write_lane_resume_gate(busy, queue, true)
+    let exiting = WriteLaneNavigationState { pending: [], exit_task: true }
+    assert write_lane_resume_gate(idle, exiting, true)
+    let pending_exit = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut pending_exit, .CloseWindow)
+    assert write_lane_resume_gate(idle, pending_exit, false)
+    assert !write_lane_resume_gate(idle, pending_exit, true)
+    let done_window = write_lane_resume_dispatch_projection(.CloseWindow, .Done, true)
+    assert done_window.stop && !done_window.start_build
+    let done_tab = write_lane_resume_dispatch_projection(.CloseProjectTab, .Done, false)
+    assert done_tab.stop && !done_tab.start_build
+    let done_projects = write_lane_resume_dispatch_projection(.Projects, .Done, true)
+    assert !done_projects.stop && done_projects.start_build
+    let blocked_tab = write_lane_resume_dispatch_projection(.CloseProjectTab, .Blocked, true)
+    assert blocked_tab.finish_close && blocked_tab.start_build && !blocked_tab.requeue_front
+    let blocked_projects = write_lane_resume_dispatch_projection(.Projects, .Blocked, false)
+    assert blocked_projects.requeue_front && !blocked_projects.start_build
+    let deferred = write_lane_resume_dispatch_projection(.CloseFile("main.tex"), .Deferred, false)
+    assert deferred.requeue_front && !deferred.start_build
+}
+
+test "ports pure navigation FIFO pop-front and push-front projections" {
+    let idle = write_lane_navigation_state_idle()
+    let empty = write_lane_pop_front_projection(idle)
+    assert empty.navigation.is_none() && empty.pending.is_empty() && !empty.exit_task
+    let state = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut state, .Projects)
+    write_lane_queue_navigation(mut state, .CloseFile("main.tex"))
+    write_lane_queue_navigation(mut state, .CloseProjectTab)
+    let popped = write_lane_pop_front_projection(state)
+    assert popped.navigation is .Some(navigation) && navigation is .Projects
+    assert popped.pending.len() == 2 && popped.pending[0] is .CloseFile(path) && path == "main.tex" && popped.pending[1] is .CloseProjectTab
+    let pushed = write_lane_push_front_projection(state, .RestartForUpdate)
+    assert pushed.pending.len() == 4 && pushed.pending[0] is .RestartForUpdate
+    assert pushed.pending[1] is .Projects && pushed.pending[2] is .CloseFile(path) && path == "main.tex" && pushed.pending[3] is .CloseProjectTab
+    let exiting = WriteLaneNavigationState { pending: [.Projects], exit_task: true }
+    let pushed_exit = write_lane_push_front_projection(exiting, .CloseWindow)
+    assert pushed_exit.exit_task && pushed_exit.pending[0] is .CloseWindow && pushed_exit.pending[1] is .Projects
+}
+
+test "ports pure navigation queue draining loop projections" {
+    let idle = write_lane_state_idle()
+    let empty_queue = write_lane_navigation_state_idle()
+    let empty = write_lane_queue_draining_projection(idle, mut empty_queue, true, [])
+    assert empty.pending.is_empty() && empty.start_build && !empty.stop && !empty.dispatch_pending
+    let blocked_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut blocked_queue, .Projects)
+    let discard = WriteLaneState { discard_prompt: true, ..idle }
+    let blocked = write_lane_queue_draining_projection(discard, mut blocked_queue, true, [.Done])
+    assert blocked.pending.len() == 1 && blocked.pending[0] is .Projects && !blocked.start_build
+    let done_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut done_queue, .Projects)
+    let done = write_lane_queue_draining_projection(idle, mut done_queue, true, [.Done])
+    assert done.pending.is_empty() && done.start_build && !done.stop
+    let stop_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut stop_queue, .Projects)
+    write_lane_queue_navigation(mut stop_queue, .CloseWindow)
+    let stopped = write_lane_queue_draining_projection(idle, mut stop_queue, true, [.Done, .Done])
+    assert stopped.stop && stopped.pending.is_empty() && !stopped.start_build
+    let close_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut close_queue, .CloseProjectTab)
+    let closed = write_lane_queue_draining_projection(idle, mut close_queue, true, [.Blocked])
+    assert closed.finish_close && closed.start_build && closed.pending.is_empty()
+    let retain_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut retain_queue, .Projects)
+    write_lane_queue_navigation(mut retain_queue, .CloseFile("main.tex"))
+    let retained = write_lane_queue_draining_projection(idle, mut retain_queue, true, [.Deferred])
+    assert retained.pending.len() == 2 && retained.pending[0] is .Projects && retained.pending[1] is .CloseFile(path) && path == "main.tex"
+    assert !retained.start_build && !retained.dispatch_pending
+    let boundary = write_lane_queue_draining_projection(idle, mut retain_queue, true, [])
+    assert boundary.dispatch_pending && boundary.pending.len() == 2 && boundary.pending[0] is .Projects
+}
+
+test "ports pure navigation dispatch outcome payload projections" {
+    let done = write_lane_dispatch_payload_projection(.Done)
+    assert done.outcome is .Done && done.navigation.is_none()
+    let deferred = write_lane_dispatch_payload_projection(.Deferred(.Projects))
+    assert deferred.outcome is .Deferred
+    assert deferred.navigation is .Some(navigation) && navigation is .Projects
+    let blocked = write_lane_dispatch_payload_projection(.Blocked(.CloseProjectTab))
+    assert blocked.outcome is .Blocked
+    assert blocked.navigation is .Some(navigation) && navigation is .CloseProjectTab
+    let exit = write_lane_dispatch_payload_projection(.Deferred(.CloseWindow))
+    assert exit.outcome is .Deferred
+    assert exit.navigation is .Some(navigation) && navigation is .CloseWindow
+}
+
+test "ports pure navigation request dispatch outcome projections" {
+    let done = write_lane_request_dispatch_projection(.Done)
+    assert !done.finish_close && !done.abort_exit && done.queue_navigation.is_none()
+    let close = write_lane_request_dispatch_projection(.Blocked(.CloseProjectTab))
+    assert close.finish_close && !close.abort_exit && close.queue_navigation.is_none()
+    let exit = write_lane_request_dispatch_projection(.Blocked(.CloseWindow))
+    assert !exit.finish_close && exit.abort_exit && exit.queue_navigation.is_none()
+    let blocked = write_lane_request_dispatch_projection(.Blocked(.Projects))
+    assert !blocked.finish_close && !blocked.abort_exit && blocked.queue_navigation.is_none()
+    let deferred = write_lane_request_dispatch_projection(.Deferred(.Projects))
+    assert !deferred.finish_close && !deferred.abort_exit
+    assert deferred.queue_navigation is .Some(navigation) && navigation is .Projects
+    let deferred_exit = write_lane_request_dispatch_projection(.Deferred(.RestartForUpdate))
+    assert deferred_exit.queue_navigation is .Some(navigation) && navigation is .RestartForUpdate
+}
+
+test "ports pure navigation resume payload requeue projections" {
+    let empty = write_lane_navigation_state_idle()
+    let done = write_lane_resume_payload_projection(.Projects, empty, .Done)
+    assert done.pending.is_empty() && done.start_build && !done.stop && !done.requeue_front
+    let done_exit = write_lane_resume_payload_projection(.CloseWindow, empty, .Done)
+    assert done_exit.stop && !done_exit.start_build && !done_exit.requeue_front
+    let close = write_lane_resume_payload_projection(.CloseProjectTab, empty, .Blocked(.Projects))
+    assert close.finish_close && close.start_build && !close.requeue_front
+    let remaining = WriteLaneNavigationState { pending: [.CloseProjectTab], exit_task: false }
+    let deferred = write_lane_resume_payload_projection(.CloseFile("main.tex"), remaining, .Deferred(.Projects))
+    assert deferred.requeue_front && !deferred.start_build
+    assert deferred.pending.len() == 2 && deferred.pending[0] is .Projects && deferred.pending[1] is .CloseProjectTab
+    let blocked = write_lane_resume_payload_projection(.CloseFile("main.tex"), remaining, .Blocked(.CloseWindow))
+    assert blocked.requeue_front && !blocked.start_build
+    assert blocked.pending.len() == 2 && blocked.pending[0] is .CloseWindow && blocked.pending[1] is .CloseProjectTab
+}
+
+test "ports pure navigation payload-aware queue draining integration projections" {
+    let idle = write_lane_state_idle()
+    let empty_queue = write_lane_navigation_state_idle()
+    let empty = write_lane_payload_queue_draining_projection(idle, mut empty_queue, true, [])
+    assert empty.pending.is_empty() && empty.start_build && !empty.stop && !empty.dispatch_pending
+    let blocked_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut blocked_queue, .Projects)
+    let discard = WriteLaneState { discard_prompt: true, ..idle }
+    let blocked = write_lane_payload_queue_draining_projection(discard, mut blocked_queue, true, [.Done])
+    assert blocked.pending.len() == 1 && blocked.pending[0] is .Projects && !blocked.start_build
+    let done_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut done_queue, .Projects)
+    let done = write_lane_payload_queue_draining_projection(idle, mut done_queue, true, [.Done])
+    assert done.pending.is_empty() && done.start_build && !done.stop
+    let stop_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut stop_queue, .Projects)
+    write_lane_queue_navigation(mut stop_queue, .CloseWindow)
+    let stopped = write_lane_payload_queue_draining_projection(idle, mut stop_queue, true, [.Done, .Done])
+    assert stopped.stop && stopped.pending.is_empty() && !stopped.start_build
+    let close_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut close_queue, .CloseProjectTab)
+    let closed = write_lane_payload_queue_draining_projection(idle, mut close_queue, true, [.Blocked(.Projects)])
+    assert closed.finish_close && closed.start_build && closed.pending.is_empty()
+    let deferred_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut deferred_queue, .CloseFile("main.tex"))
+    write_lane_queue_navigation(mut deferred_queue, .CloseProjectTab)
+    let deferred = write_lane_payload_queue_draining_projection(idle, mut deferred_queue, true, [.Deferred(.Projects)])
+    assert deferred.pending.len() == 2 && deferred.pending[0] is .Projects && deferred.pending[1] is .CloseProjectTab
+    assert !deferred.start_build && !deferred.dispatch_pending
+    let boundary_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut boundary_queue, .Projects)
+    write_lane_queue_navigation(mut boundary_queue, .CloseFile("main.tex"))
+    let boundary = write_lane_payload_queue_draining_projection(idle, mut boundary_queue, true, [])
+    assert boundary.dispatch_pending && boundary.pending.len() == 2
+    assert boundary.pending[0] is .Projects && boundary.pending[1] is .CloseFile(path) && path == "main.tex"
+}
+
+test "ports pure navigation dispatch guard projections" {
+    let idle = write_lane_state_idle()
+    assert !write_lane_dispatch_guard_projection(idle, .Projects)
+    assert !write_lane_dispatch_guard_projection(idle, .CloseWindow)
+    let discard = WriteLaneState { discard_prompt: true, ..idle }
+    assert write_lane_dispatch_guard_projection(discard, .CloseWindow)
+    let action = WriteLaneState { project_action_prompt: true, ..idle }
+    assert write_lane_dispatch_guard_projection(action, .CloseWindow)
+    let entry_delete = WriteLaneState { entry_delete_prompt: true, ..idle }
+    assert write_lane_dispatch_guard_projection(entry_delete, .CloseWindow)
+    let rename = WriteLaneState { rename_draft: true, ..idle }
+    assert write_lane_dispatch_guard_projection(rename, .Projects)
+    assert !write_lane_dispatch_guard_projection(rename, .CloseWindow)
+    let entry = WriteLaneState { entry_draft: true, ..idle }
+    assert write_lane_dispatch_guard_projection(entry, .Projects)
+    assert !write_lane_dispatch_guard_projection(entry, .RestartForUpdate)
+    let moved = WriteLaneState { move_draft: true, ..idle }
+    assert write_lane_dispatch_guard_projection(moved, .CloseProjectTab)
+    assert !write_lane_dispatch_guard_projection(moved, .CloseWindow)
+    let deleted_files = WriteLaneState { deleted_files_dialog: true, ..idle }
+    assert write_lane_dispatch_guard_projection(deleted_files, .Projects)
+    assert !write_lane_dispatch_guard_projection(deleted_files, .CloseWindow)
+    let deleted_projects = WriteLaneState { deleted_projects_dialog: true, ..idle }
+    assert write_lane_dispatch_guard_projection(deleted_projects, .Projects)
+    assert !write_lane_dispatch_guard_projection(deleted_projects, .CloseWindow)
+    let building = WriteLaneState { build_task: true, ..idle }
+    assert !write_lane_dispatch_guard_projection(building, .Projects)
+}
+
+test "ports pure navigation dispatch build/sync defer projections" {
+    let idle = write_lane_state_idle()
+    let idle_result = write_lane_dispatch_build_sync_projection(idle, .Projects)
+    assert !idle_result.stop_build && !idle_result.defer_navigation
+    let building = WriteLaneState { build_task: true, ..idle }
+    let build_result = write_lane_dispatch_build_sync_projection(building, .Projects)
+    assert build_result.stop_build && build_result.defer_navigation
+    let syncing = WriteLaneState { sync_task: true, ..idle }
+    let sync_result = write_lane_dispatch_build_sync_projection(syncing, .CloseProjectTab)
+    assert sync_result.stop_build && sync_result.defer_navigation
+    let build_close = write_lane_dispatch_build_sync_projection(building, .CloseFile("main.tex"))
+    assert !build_close.stop_build && !build_close.defer_navigation
+    let sync_close = write_lane_dispatch_build_sync_projection(syncing, .CloseFile("main.tex"))
+    assert !sync_close.stop_build && !sync_close.defer_navigation
+    let build_exit = write_lane_dispatch_build_sync_projection(building, .CloseWindow)
+    assert build_exit.stop_build && build_exit.defer_navigation
+}
+
+test "ports pure navigation dispatch queue/snapshot defer projections" {
+    let idle = write_lane_state_idle()
+    let idle_result = write_lane_dispatch_queue_snapshot_projection(idle, .Projects, true, false, false)
+    assert !idle_result.queue_defer && !idle_result.snapshot_defer
+    assert !idle_result.start_snapshot && !idle_result.defer_navigation
+    let saving = WriteLaneState { save_task: true, ..idle }
+    let save_result = write_lane_dispatch_queue_snapshot_projection(saving, .Projects, true, false, false)
+    assert save_result.queue_defer && save_result.defer_navigation && !save_result.start_snapshot
+    let queued = WriteLaneState { save_queue_present: true, ..idle }
+    let queue_result = write_lane_dispatch_queue_snapshot_projection(queued, .Projects, true, false, false)
+    assert queue_result.queue_defer && queue_result.defer_navigation
+    let exit_blocked = write_lane_dispatch_queue_snapshot_projection(idle, .CloseWindow, false, false, false)
+    assert exit_blocked.queue_defer && exit_blocked.defer_navigation
+    let exit_ready = write_lane_dispatch_queue_snapshot_projection(idle, .CloseWindow, true, false, false)
+    assert !exit_ready.queue_defer && !exit_ready.defer_navigation
+    let tab_changes = write_lane_dispatch_queue_snapshot_projection(idle, .CloseProjectTab, true, true, false)
+    assert tab_changes.queue_defer && tab_changes.defer_navigation
+    let project_changes = write_lane_dispatch_queue_snapshot_projection(idle, .Projects, true, true, false)
+    assert !project_changes.queue_defer && !project_changes.defer_navigation
+    let snapshot_needed = write_lane_dispatch_queue_snapshot_projection(idle, .Projects, true, false, true)
+    assert snapshot_needed.snapshot_defer && snapshot_needed.start_snapshot && snapshot_needed.defer_navigation
+    assert !snapshot_needed.queue_defer
+    let snapshotting = WriteLaneState { snapshot_task: true, ..idle }
+    let snapshot_task = write_lane_dispatch_queue_snapshot_projection(snapshotting, .Projects, true, false, false)
+    assert snapshot_task.snapshot_defer && snapshot_task.start_snapshot && snapshot_task.defer_navigation
+    let snapshot_close = write_lane_dispatch_queue_snapshot_projection(idle, .CloseFile("main.tex"), true, false, true)
+    assert !snapshot_close.snapshot_defer && !snapshot_close.start_snapshot && !snapshot_close.defer_navigation
+    let priority = write_lane_dispatch_queue_snapshot_projection(saving, .Projects, true, false, true)
+    assert priority.queue_defer && priority.snapshot_defer && !priority.start_snapshot && priority.defer_navigation
+}
+
+test "ports pure navigation dispatch CloseFile active-turn projections" {
+    let close = write_lane_dispatch_close_file_projection(.CloseFile("main.tex"), true, false)
+    assert close.close_file && close.done
+    let no_turn = write_lane_dispatch_close_file_projection(.CloseFile("main.tex"), false, false)
+    assert !no_turn.close_file && !no_turn.done
+    let unsaved = write_lane_dispatch_close_file_projection(.CloseFile("main.tex"), true, true)
+    assert !unsaved.close_file && !unsaved.done
+    let projects = write_lane_dispatch_close_file_projection(.Projects, true, false)
+    assert !projects.close_file && !projects.done
+    let close_tab = write_lane_dispatch_close_file_projection(.CloseProjectTab, true, false)
+    assert !close_tab.close_file && !close_tab.done
+}
+
+test "ports pure navigation dispatch unsaved-changes prompt projections" {
+    let saved = write_lane_dispatch_unsaved_projection(.Projects, false, false)
+    assert saved.navigate_done && !saved.open_prompt && !saved.project_tab_title && saved.done
+    let unsaved = write_lane_dispatch_unsaved_projection(.Projects, true, false)
+    assert !unsaved.navigate_done && unsaved.open_prompt && !unsaved.project_tab_title && unsaved.done
+    let project_tab = write_lane_dispatch_unsaved_projection(.CloseProjectTab, true, true)
+    assert !project_tab.navigate_done && project_tab.open_prompt && project_tab.project_tab_title && project_tab.done
+    let no_selection = write_lane_dispatch_unsaved_projection(.CloseProjectTab, true, false)
+    assert no_selection.open_prompt && !no_selection.project_tab_title
+    let exit_with_selection = write_lane_dispatch_unsaved_projection(.CloseWindow, true, true)
+    assert exit_with_selection.open_prompt && !exit_with_selection.project_tab_title
+    let saved_tab = write_lane_dispatch_unsaved_projection(.CloseProjectTab, false, true)
+    assert saved_tab.navigate_done && !saved_tab.open_prompt && !saved_tab.project_tab_title
+}
+
+test "ports pure navigation discard-prompt completion projections" {
+    let queued = write_lane_discard_completion_projection(.CloseWindow, true, true)
+    assert queued.clear_prompt && queued.queue_navigation && !queued.navigate
+    assert !queued.finish_close && !queued.abort_exit && !queued.closed && queued.resume && queued.notify
+    let navigated_exit = write_lane_discard_completion_projection(.CloseWindow, true, false)
+    assert navigated_exit.navigate && !navigated_exit.queue_navigation
+    assert navigated_exit.closed && !navigated_exit.resume
+    let navigated = write_lane_discard_completion_projection(.Projects, true, false)
+    assert navigated.navigate && !navigated.closed && navigated.resume
+    let finished = write_lane_discard_completion_projection(.CloseProjectTab, false, false)
+    assert finished.finish_close && !finished.abort_exit && !finished.closed && finished.resume
+    let aborted = write_lane_discard_completion_projection(.CloseWindow, false, false)
+    assert aborted.abort_exit && !aborted.finish_close && !aborted.closed && aborted.resume
+    let abandoned = write_lane_discard_completion_projection(.Projects, false, false)
+    assert !abandoned.queue_navigation && !abandoned.navigate && !abandoned.finish_close
+    assert !abandoned.abort_exit && !abandoned.closed && abandoned.resume
+    let queued_tab = write_lane_discard_completion_projection(.CloseProjectTab, true, true)
+    assert queued_tab.queue_navigation && !queued_tab.finish_close && queued_tab.resume
+}
+
+test "ports pure navigation close-tab draft flush projections" {
+    let safe = write_lane_navigate_draft_projection(.CloseProjectTab, true)
+    assert safe.discard_warm_assistant && safe.finish_close_safe && !safe.open_prompt
+    assert !safe.abort_exit && safe.returned
+    let retry = write_lane_navigate_draft_projection(.CloseProjectTab, false)
+    assert !retry.discard_warm_assistant && !retry.finish_close_safe && retry.open_prompt
+    assert !retry.abort_exit && retry.returned
+    let exit_failed = write_lane_navigate_draft_projection(.CloseWindow, false)
+    assert exit_failed.open_prompt && exit_failed.abort_exit && exit_failed.returned
+    let exit_saved = write_lane_navigate_draft_projection(.CloseWindow, true)
+    assert !exit_saved.open_prompt && !exit_saved.abort_exit && !exit_saved.returned
+    let restart_failed = write_lane_navigate_draft_projection(.RestartForUpdate, false)
+    assert restart_failed.open_prompt && restart_failed.abort_exit && restart_failed.returned
+    let file_failed = write_lane_navigate_draft_projection(.CloseFile("main.tex"), false)
+    assert !file_failed.open_prompt && !file_failed.abort_exit && !file_failed.returned
+    let projects_failed = write_lane_navigate_draft_projection(.Projects, false)
+    assert !projects_failed.open_prompt && !projects_failed.abort_exit && !projects_failed.returned
+}
+
+test "ports pure navigation exit persistence enqueue projections" {
+    let existing = write_lane_exit_persistence_projection(.CloseWindow, true, false)
+    assert existing.enqueue_window_state && existing.return_exit_task && !existing.defer_teardown
+    let idle = write_lane_exit_persistence_projection(.CloseWindow, false, true)
+    assert idle.enqueue_window_state && !idle.return_exit_task && !idle.defer_teardown
+    let busy = write_lane_exit_persistence_projection(.CloseWindow, false, false)
+    assert busy.enqueue_window_state && !busy.return_exit_task && busy.defer_teardown
+    let restart = write_lane_exit_persistence_projection(.RestartForUpdate, false, false)
+    assert restart.enqueue_window_state && restart.defer_teardown
+    let projects = write_lane_exit_persistence_projection(.Projects, false, false)
+    assert !projects.enqueue_window_state && !projects.return_exit_task && !projects.defer_teardown
+    let file = write_lane_exit_persistence_projection(.CloseFile("main.tex"), true, false)
+    assert !file.enqueue_window_state && !file.return_exit_task && !file.defer_teardown
+}
+
+test "ports pure navigation exit drain blocked-requeue projections" {
+    let idle = write_lane_state_idle()
+    let clear = write_lane_exit_drain_blocked_projection(idle, false, true, true, true, false)
+    assert !clear.blocked && !clear.queue_exit && !clear.resume && !clear.returned
+    let discard = WriteLaneState { discard_prompt: true, ..idle }
+    let discarded = write_lane_exit_drain_blocked_projection(discard, false, true, true, true, false)
+    assert discarded.blocked && discarded.queue_exit && discarded.resume && discarded.returned
+    let action = WriteLaneState { project_action_prompt: true, ..idle }
+    let acted = write_lane_exit_drain_blocked_projection(action, false, true, true, true, false)
+    assert acted.blocked && acted.queue_exit
+    let entry_delete = WriteLaneState { entry_delete_prompt: true, ..idle }
+    let deleted = write_lane_exit_drain_blocked_projection(entry_delete, false, true, true, true, false)
+    assert deleted.blocked && deleted.queue_exit
+    let saving = WriteLaneState { save_task: true, ..idle }
+    let saved = write_lane_exit_drain_blocked_projection(saving, false, true, true, true, false)
+    assert saved.blocked && saved.queue_exit
+    let queued = WriteLaneState { save_queue_present: true, ..idle }
+    let queued_result = write_lane_exit_drain_blocked_projection(queued, false, true, true, true, false)
+    assert queued_result.blocked && queued_result.queue_exit
+    let snapshot = write_lane_exit_drain_blocked_projection(idle, true, true, true, true, false)
+    assert snapshot.blocked && snapshot.queue_exit
+    let persistence = write_lane_exit_drain_blocked_projection(idle, false, false, true, true, false)
+    assert persistence.blocked && persistence.queue_exit
+    let not_ready = write_lane_exit_drain_blocked_projection(idle, false, true, false, true, false)
+    assert not_ready.blocked && not_ready.queue_exit
+    let unsaved = write_lane_exit_drain_blocked_projection(idle, false, true, true, false, true)
+    assert unsaved.blocked && unsaved.queue_exit
+    let confirmed = write_lane_exit_drain_blocked_projection(idle, false, true, true, true, true)
+    assert !confirmed.blocked && !confirmed.queue_exit && !confirmed.resume && !confirmed.returned
+}
+
+test "ports pure navigation exit drain draft-flush projections" {
+    let failed_close = write_lane_exit_drain_draft_projection(.CloseWindow, false)
+    assert failed_close.open_prompt && failed_close.abort_exit && failed_close.returned
+    assert !failed_close.discard_warm_assistant && !failed_close.close_window && !failed_close.restart_update
+    let failed_restart = write_lane_exit_drain_draft_projection(.RestartForUpdate, false)
+    assert failed_restart.open_prompt && failed_restart.abort_exit && failed_restart.returned
+    let saved_close = write_lane_exit_drain_draft_projection(.CloseWindow, true)
+    assert saved_close.discard_warm_assistant && saved_close.close_window
+    assert !saved_close.open_prompt && !saved_close.abort_exit && !saved_close.returned
+    assert !saved_close.restart_update
+    let saved_restart = write_lane_exit_drain_draft_projection(.RestartForUpdate, true)
+    assert saved_restart.discard_warm_assistant && saved_restart.restart_update
+    assert !saved_restart.close_window && !saved_restart.open_prompt && !saved_restart.abort_exit
+}
+
+test "ports pure navigation exit drain critical-error projections" {
+    let clear = write_lane_exit_drain_critical_projection(false, false, false, false)
+    assert clear.clear_exit_task && !clear.critical_error && !clear.drain_errors
+    assert !clear.abort_exit && !clear.resume && !clear.returned && !clear.notify
+    let serial = write_lane_exit_drain_critical_projection(true, false, true, false)
+    assert serial.critical_error && serial.active_tab_branch && serial.drain_errors && serial.abort_exit
+    assert serial.resume && serial.returned && serial.notify && !serial.tab_defer_branch
+    let existing = write_lane_exit_drain_critical_projection(false, true, false, true)
+    assert existing.critical_error && existing.tab_defer_branch && existing.drain_errors && existing.abort_exit
+    assert existing.resume && existing.returned && existing.notify && !existing.active_tab_branch
+    let no_tab = write_lane_exit_drain_critical_projection(false, true, false, false)
+    assert no_tab.critical_error && !no_tab.drain_errors && !no_tab.abort_exit
+    assert no_tab.resume && no_tab.returned && no_tab.notify
+    let both = write_lane_exit_drain_critical_projection(true, true, true, true)
+    assert both.active_tab_branch && !both.tab_defer_branch && both.drain_errors && both.abort_exit
+}
+
+test "ports pure navigation immediate exit projections" {
+    let file = write_lane_immediate_exit_projection(.CloseFile("main.tex"))
+    assert !file.discard_warm_assistant && file.action is .CloseFile(path) && path == "main.tex"
+    let projects = write_lane_immediate_exit_projection(.Projects)
+    assert !projects.discard_warm_assistant && projects.action is .ReturnToProjects
+    let close = write_lane_immediate_exit_projection(.CloseWindow)
+    assert close.discard_warm_assistant && close.action is .RemoveWindow
+    let restart = write_lane_immediate_exit_projection(.RestartForUpdate)
+    assert restart.discard_warm_assistant && restart.action is .LaunchUpdate
+    let tab = write_lane_immediate_exit_projection(.CloseProjectTab)
+    assert !tab.discard_warm_assistant && tab.action is .Unreachable
+}
+
+test "ports pure navigation CloseFile path payload projections" {
+    assert write_lane_is_close_file(.CloseFile("sections/main.tex"))
+    assert !write_lane_is_close_file(.Projects)
+    let state = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut state, .CloseFile("sections/main.tex"))
+    assert state.pending[0] is .CloseFile(path) && path == "sections/main.tex"
+    let immediate = write_lane_immediate_exit_projection(.CloseFile("sections/main.tex"))
+    assert immediate.action is .CloseFile(path) && path == "sections/main.tex"
+    let deferred = write_lane_dispatch_payload_projection(.Deferred(.CloseFile("sections/main.tex")))
+    assert deferred.navigation is .Some(navigation) && navigation is .CloseFile(path) && path == "sections/main.tex"
+    let remaining = WriteLaneNavigationState { pending: [], exit_task: false }
+    let resumed = write_lane_resume_payload_projection(.CloseFile("sections/main.tex"), remaining, .Deferred(.CloseFile("other.tex")))
+    assert resumed.requeue_front && resumed.pending[0] is .CloseFile(path) && path == "other.tex"
+}
+
+test "ports pure navigation CloseFile tab matching and active-file fallback projections" {
+    let tabs: Vec<str> = ["main.tex", "sections/other.tex", "last.tex"]
+    assert write_lane_close_file_tab_index(tabs, "sections/other.tex") is .Some(index) && index == 1
+    assert write_lane_close_file_tab_index(tabs, "missing.tex").is_none()
+    let missing = write_lane_close_file_selection_projection(.CloseFile("missing.tex"), true, tabs, .Some("main.tex"), false)
+    assert !missing.found && missing.remove_index.is_none() && missing.removed_path.is_none()
+    assert missing.remaining.len() == 3 && !missing.active_file_matches && missing.fallback_path.is_none()
+    assert !missing.clear_active_file && !missing.start_queued_build && !missing.notify
+    let no_selection = write_lane_close_file_selection_projection(.CloseFile("main.tex"), false, tabs, .Some("main.tex"), false)
+    assert !no_selection.found && no_selection.remaining.len() == 3 && !no_selection.notify
+    let matched = write_lane_close_file_selection_projection(.CloseFile("sections/other.tex"), true, tabs, .Some("sections/other.tex"), false)
+    assert matched.found && matched.remove_index is .Some(index) && index == 1
+    assert matched.removed_path is .Some(path) && path == "sections/other.tex"
+    assert matched.remaining.len() == 2 && matched.remaining[0] == "main.tex" && matched.remaining[1] == "last.tex"
+    assert matched.active_file_matches && matched.fallback_path is .Some(path) && path == "last.tex"
+    assert !matched.clear_active_file && matched.start_queued_build && matched.notify
+    let last = write_lane_close_file_selection_projection(.CloseFile("last.tex"), true, tabs, .Some("last.tex"), true)
+    assert last.found && last.remaining.len() == 2
+    assert last.fallback_path is .Some(path) && path == "sections/other.tex"
+    assert last.active_file_matches && !last.clear_active_file && !last.start_queued_build && last.notify
+    let single: Vec<str> = ["only.tex"]
+    let empty = write_lane_close_file_selection_projection(.CloseFile("only.tex"), true, single, .Some("only.tex"), false)
+    assert empty.found && empty.remaining.is_empty() && empty.clear_active_file && empty.fallback_path.is_none()
+    assert empty.start_queued_build && empty.notify
+    let inactive = write_lane_close_file_selection_projection(.CloseFile("sections/other.tex"), true, tabs, .Some("main.tex"), false)
+    assert inactive.found && !inactive.active_file_matches && inactive.fallback_path.is_none() && !inactive.clear_active_file
+}
+
+test "ports pure navigation CloseFile editor remember and focus target projections" {
+    let tabs: Vec<str> = ["main.tex", "last.tex"]
+    let open = write_lane_close_file_effects_projection(true, true, true, tabs, .Some("main.tex"), false, "project-id", "main.tex")
+    assert open.remember_editor && open.remember_project is .Some(id) && id == "project-id"
+    assert open.remember_path is .Some(path) && path == "main.tex"
+    assert open.focus_needed && open.focus_target is .OpenTab(path) && path == "main.tex"
+    let sidebar = write_lane_close_file_effects_projection(false, true, false, tabs, .None, true, "project-id", "main.tex")
+    assert !sidebar.remember_editor && sidebar.remember_project.is_none() && sidebar.remember_path.is_none()
+    assert sidebar.focus_needed && sidebar.focus_target is .SidebarCollapse
+    let home = write_lane_close_file_effects_projection(false, true, true, tabs, .None, false, "project-id", "main.tex")
+    assert home.focus_target is .Home && !home.remember_editor
+    let missing = write_lane_close_file_effects_projection(false, true, true, tabs, .Some("missing.tex"), true, "project-id", "main.tex")
+    assert missing.focus_target is .SidebarCollapse
+    let last = write_lane_close_file_effects_projection(false, true, true, tabs, .Some("last.tex"), false, "project-id", "main.tex")
+    assert last.focus_target is .OpenTab(path) && path == "last.tex"
+    let no_focus = write_lane_close_file_effects_projection(true, false, true, tabs, .Some("main.tex"), false, "project-id", "main.tex")
+    assert no_focus.remember_editor && !no_focus.focus_needed && no_focus.focus_target is .None
+}
+
+test "ports pure navigation CloseFile empty-tab cleanup projections" {
+    let single: Vec<str> = ["only.tex"]
+    let empty = write_lane_close_file_selection_projection(.CloseFile("only.tex"), true, single, .Some("only.tex"), false)
+    let cleaned = write_lane_close_file_empty_cleanup_projection(empty, true)
+    assert cleaned.cleanup && cleaned.preview_cleared && cleaned.editor_find_hidden
+    assert cleaned.commands_closed && cleaned.outline_cleared && cleaned.asset_released
+    assert cleaned.active_file_cleared && cleaned.pending_comment_cleared && cleaned.comment_status_cleared
+    let no_asset = write_lane_close_file_empty_cleanup_projection(empty, false)
+    assert no_asset.cleanup && !no_asset.asset_released && no_asset.preview_cleared
+    assert no_asset.active_file_cleared && no_asset.pending_comment_cleared && no_asset.comment_status_cleared
+    let tabs: Vec<str> = ["main.tex", "last.tex"]
+    let nonempty = write_lane_close_file_selection_projection(.CloseFile("main.tex"), true, tabs, .Some("main.tex"), false)
+    let unchanged = write_lane_close_file_empty_cleanup_projection(nonempty, true)
+    assert !unchanged.cleanup && !unchanged.preview_cleared && !unchanged.editor_find_hidden
+    assert !unchanged.commands_closed && !unchanged.outline_cleared && !unchanged.asset_released
+    assert !unchanged.active_file_cleared && !unchanged.pending_comment_cleared && !unchanged.comment_status_cleared
+    let missing = write_lane_close_file_selection_projection(.CloseFile("missing.tex"), true, tabs, .Some("main.tex"), false)
+    let absent = write_lane_close_file_empty_cleanup_projection(missing, true)
+    assert !absent.cleanup && !absent.asset_released && !absent.active_file_cleared
+}
+
+test "ports pure navigation release-project cleanup projections" {
+    let tabs: Vec<WriteLaneReleaseTabProjection> = [
+        WriteLaneReleaseTabProjection { path: "main.tex", editor_ok: true },
+        WriteLaneReleaseTabProjection { path: "other.tex", editor_ok: false },
+        WriteLaneReleaseTabProjection { path: "last.tex", editor_ok: true },
+    ]
+    let absent = write_lane_release_project_projection(false, true, true, tabs, "project-id")
+    assert absent.discard_warm_assistant && absent.clear_tree_task && absent.clear_divider_drag
+    assert absent.clear_entry_menu && absent.clear_preview_task && absent.hide_editor_find
+    assert absent.close_commands && absent.clear_outline && absent.clear_comments_task
+    assert !absent.selection_taken && absent.remembered_paths.is_empty() && absent.returned_project_id.is_none()
+    assert !absent.clear_file_thumbnails && !absent.clear_conversation_thumbnails
+    assert !absent.release_build_preview && !absent.forget_cached_pdf && !absent.release_asset
+    let released = write_lane_release_project_projection(true, true, true, tabs, "project-id")
+    assert released.selection_taken && released.clear_file_thumbnails && released.clear_conversation_thumbnails
+    assert released.remembered_paths.len() == 2 && released.remembered_paths[0] == "main.tex" && released.remembered_paths[1] == "last.tex"
+    assert released.release_build_preview && released.forget_cached_pdf && released.release_asset
+    assert released.returned_project_id is .Some(id) && id == "project-id"
+    let inactive = write_lane_release_project_projection(true, false, false, tabs, "project-id")
+    assert inactive.selection_taken && !inactive.forget_cached_pdf && !inactive.release_asset
+    assert inactive.returned_project_id is .Some(id) && id == "project-id"
+}
+
+test "ports pure navigation return-to-projects focus projections" {
+    let tabs: Vec<WriteLaneReleaseTabProjection> = [
+        WriteLaneReleaseTabProjection { path: "main.tex", editor_ok: true },
+    ]
+    let released = write_lane_release_project_projection(true, false, false, tabs, "project-id")
+    let project = write_lane_return_to_projects_projection(released, true, true)
+    assert project.focus_target is .Project(id) && id == "project-id"
+    assert project.refresh_edits && project.refresh_thumbnails && project.notify
+    let query = write_lane_return_to_projects_projection(released, true, false)
+    assert query.focus_target is .QueryInput && query.refresh_edits && query.notify
+    let no_focus = write_lane_return_to_projects_projection(released, false, true)
+    assert no_focus.focus_target is .QueryInput && no_focus.refresh_thumbnails
+    let absent_release = write_lane_release_project_projection(false, false, false, tabs, "project-id")
+    let absent = write_lane_return_to_projects_projection(absent_release, false, false)
+    assert absent.focus_target is .None && absent.refresh_edits && absent.refresh_thumbnails && absent.notify
+}
+
+test "ports pure navigation toggle-folder path and expanded-folder projections" {
+    let absent_folders = std.Set<str>.new()
+    let absent = write_lane_toggle_folder_projection(false, "sections/drafts", mut absent_folders)
+    assert !absent.handled && absent.parsed.is_none() && !absent.expanded
+    assert absent.expanded_folders.len() == 0 && absent.shared_path.is_none()
+    let opening = std.Set<str>.new()
+    let opened = write_lane_toggle_folder_projection(true, "sections\\drafts", mut opening)
+    assert opened.handled && opened.expanded
+    assert opened.parsed is .Some(path) && path == "sections/drafts"
+    assert opened.shared_path is .Some(shared) && shared == "sections\\drafts"
+    assert opened.expanded_folders.contains_str("sections/drafts")
+    let closing = std.Set<str>.new()
+    closing.insert_str_view("sections/drafts")
+    let closed = write_lane_toggle_folder_projection(true, "sections/drafts", mut closing)
+    assert closed.handled && !closed.expanded
+    assert closed.parsed is .Some(path) && path == "sections/drafts"
+    assert closed.expanded_folders.len() == 0
+    let invalid = std.Set<str>.new()
+    let rejected = write_lane_toggle_folder_projection(true, "CON", mut invalid)
+    assert rejected.handled && !rejected.expanded && rejected.parsed.is_none()
+    assert rejected.expanded_folders.len() == 0
+    assert rejected.shared_path is .Some(path) && path == "CON"
+    let root = std.Set<str>.new()
+    let rooted = write_lane_toggle_folder_projection(true, "", mut root)
+    assert rooted.handled && !rooted.expanded && rooted.parsed.is_none()
+    assert rooted.expanded_folders.len() == 0
+    assert rooted.shared_path is .Some(path) && path.is_empty()
+}
+
+test "ports pure navigation toggle-folder scroll-limit and extent-gate projections" {
+    let shown = write_lane_toggle_folder_extent_projection(
+        file_tree_test_tree(), true, .Some("sections"), file_tree_collect_expanded(file_tree_test_tree()), 50.0, 0.0, 200.0
+    )
+    assert shown.extent_gate && shown.limit == 150.0 && shown.extent > 0.0 && shown.extent <= shown.limit
+    let above = write_lane_toggle_folder_extent_projection(
+        file_tree_test_tree(), true, .Some("sections"), std.Set<str>.new(), 50.0, 100.0, 200.0
+    )
+    assert !above.extent_gate && above.limit == 150.0 && above.extent == 0.0
+    let no_tree = write_lane_toggle_folder_extent_projection(
+        file_tree_test_tree(), false, .Some("sections"), std.Set<str>.new(), 50.0, 0.0, 200.0
+    )
+    assert !no_tree.extent_gate && no_tree.limit == 150.0 && no_tree.extent == 0.0
+    let no_parsed = write_lane_toggle_folder_extent_projection(
+        file_tree_test_tree(), true, .None, std.Set<str>.new(), 50.0, 0.0, 200.0
+    )
+    assert !no_parsed.extent_gate && no_parsed.limit == 150.0 && no_parsed.extent == 0.0
+    let file = write_lane_toggle_folder_extent_projection(
+        file_tree_test_tree(), true, .Some("main.tex"), std.Set<str>.new(), 50.0, 0.0, 200.0
+    )
+    assert !file.extent_gate && file.limit == 150.0 && file.extent == 0.0
+    let clamped = write_lane_toggle_folder_extent_projection(
+        file_tree_test_tree(), true, .Some("sections"), file_tree_collect_expanded(file_tree_test_tree()), 300.0, 0.0, 200.0
+    )
+    assert clamped.extent_gate && clamped.limit == 0.0 && clamped.extent == 0.0
+}
+
+test "ports pure navigation toggle-folder disclosure-start integration projections" {
+    let extent_data = WriteLaneToggleFolderExtentProjection { limit: 150.0, extent_gate: true, extent: 67.0 }
+    let opening_folders = std.Set<str>.new()
+    let opening_toggle = write_lane_toggle_folder_projection(true, "sections", mut opening_folders)
+    let opening = write_lane_toggle_folder_start_projection(opening_toggle, extent_data, .None, false, false, false, true, 0.0)
+    assert opening is .Some(motion) && motion.target is .Folder && motion.from == 0.0 && motion.to == 67.0
+    let absent_toggle = WriteLaneToggleFolderProjection {
+        handled: false,
+        parsed: .None,
+        expanded: false,
+        expanded_folders: std.Set<str>.new(),
+        shared_path: .None,
+    }
+    let absent = write_lane_toggle_folder_start_projection(absent_toggle, extent_data, .None, false, false, false, true, 0.0)
+    assert absent.is_none()
+    let reduced_folders = std.Set<str>.new()
+    let reduced_toggle = write_lane_toggle_folder_projection(true, "sections", mut reduced_folders)
+    let reduced = write_lane_toggle_folder_start_projection(reduced_toggle, extent_data, .None, false, false, true, true, 0.0)
+    assert reduced.is_none()
+    let hidden_folders = std.Set<str>.new()
+    let hidden_toggle = write_lane_toggle_folder_projection(true, "sections", mut hidden_folders)
+    let hidden = write_lane_toggle_folder_start_projection(hidden_toggle, extent_data, .None, false, false, false, false, 0.0)
+    assert hidden.is_none()
+    let closing_folders = std.Set<str>.new()
+    closing_folders.insert_str_view("sections")
+    let closing_toggle = write_lane_toggle_folder_projection(true, "sections", mut closing_folders)
+    let closing = write_lane_toggle_folder_start_projection(closing_toggle, extent_data, .None, false, false, false, true, 0.0)
+    assert closing is .Some(motion) && motion.target is .Folder && motion.from == 67.0 && motion.to == 0.0
+    let zero_extent = WriteLaneToggleFolderExtentProjection { limit: 0.0, extent_gate: false, extent: 0.0 }
+    let suppressed_folders = std.Set<str>.new()
+    let suppressed_toggle = write_lane_toggle_folder_projection(true, "sections", mut suppressed_folders)
+    let suppressed = write_lane_toggle_folder_start_projection(suppressed_toggle, zero_extent, .None, false, false, false, true, 0.0)
+    assert suppressed.is_none()
+}
+
+test "ports pure navigation file-restore eligibility projections" {
+    let idle = write_lane_state_idle()
+    let files: Vec<str> = ["main.tex", "sections/a.tex"]
+    let eligible = write_lane_restore_eligibility_projection(idle, true, .Some("main.tex"), files, false, false)
+    assert eligible.file is .Some(path) && path == "main.tex" && eligible.can_restore_project
+    let nested = write_lane_restore_eligibility_projection(idle, true, .Some("sections/a.tex"), files, false, false)
+    assert nested.file is .Some(path) && path == "sections/a.tex" && nested.can_restore_project
+    let missing = write_lane_restore_eligibility_projection(idle, true, .Some("missing.tex"), files, false, false)
+    assert missing.file.is_none() && missing.can_restore_project
+    let busy_state = WriteLaneState { save_task: true, ..idle }
+    let busy = write_lane_restore_eligibility_projection(busy_state, true, .Some("main.tex"), files, false, false)
+    assert busy.file.is_none() && !busy.can_restore_project
+    let unsaved_file = write_lane_restore_eligibility_projection(idle, true, .Some("main.tex"), files, true, false)
+    assert unsaved_file.file.is_none() && unsaved_file.can_restore_project
+    let unsaved_project = write_lane_restore_eligibility_projection(idle, true, .Some("main.tex"), files, false, true)
+    assert unsaved_project.file is .Some(path) && path == "main.tex" && !unsaved_project.can_restore_project
+    let no_selection = write_lane_restore_eligibility_projection(idle, false, .Some("main.tex"), files, false, false)
+    assert no_selection.file.is_none() && no_selection.can_restore_project
+    let no_file = write_lane_restore_eligibility_projection(idle, true, .None, files, false, false)
+    assert no_file.file.is_none() && no_file.can_restore_project
+}
+
+test "ports pure navigation version-restore lookup and kind-gate projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [
+        sample_version("wanted", "2026-01-01T00:00:00Z", 1),
+        sample_version("other", "2026-01-02T00:00:00Z", 2),
+    ]
+    let file = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    assert file.found && file.can_proceed && file.file is .Some(path) && path == "main.tex"
+    let project = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    assert project.found && project.can_proceed && project.file.is_none()
+    let missing = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "missing", .File, .Some("main.tex"), false, false
+    )
+    assert !missing.found && !missing.can_proceed && missing.file.is_none()
+    let no_selection = write_lane_version_restore_projection(
+        idle, false, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    assert !no_selection.found && !no_selection.can_proceed && no_selection.file.is_none()
+    let no_versions = write_lane_version_restore_projection(
+        idle, true, false, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    assert !no_versions.found && !no_versions.can_proceed && no_versions.file.is_none()
+    let not_ok = write_lane_version_restore_projection(
+        idle, true, true, false, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    assert !not_ok.found && !not_ok.can_proceed && not_ok.file.is_none()
+    let busy_state = WriteLaneState { save_task: true, ..idle }
+    let busy_file = write_lane_version_restore_projection(
+        busy_state, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    assert busy_file.found && !busy_file.can_proceed && busy_file.file.is_none()
+    let busy_project = write_lane_version_restore_projection(
+        busy_state, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    assert busy_project.found && !busy_project.can_proceed && busy_project.file.is_none()
+    let unsaved_file = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), true, false
+    )
+    assert unsaved_file.found && !unsaved_file.can_proceed && unsaved_file.file.is_none()
+    let unsaved_project = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, true
+    )
+    assert unsaved_project.found && !unsaved_project.can_proceed && unsaved_project.file.is_none()
+    let wrong_file = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("missing.tex"), false, false
+    )
+    assert wrong_file.found && !wrong_file.can_proceed && wrong_file.file.is_none()
+}
+
+test "ports pure navigation version-restore prompt payload projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let file_prompt = write_lane_version_restore_prompt_projection(file_restore)
+    assert file_prompt is .Some(payload) && payload.message == "Restore main.tex from this version?"
+        && payload.detail.is_none() && payload.action == "Restore file" && payload.cancel == "Cancel"
+    let project_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    let project_prompt = write_lane_version_restore_prompt_projection(project_restore)
+    assert project_prompt is .Some(payload) && payload.message == "Restore all project files from this version?"
+        && payload.detail is .Some(detail) && detail == "The current project will be saved as a version first."
+        && payload.action == "Restore project" && payload.cancel == "Cancel"
+    let nested = write_lane_version_restore_prompt_projection(
+        WriteLaneVersionRestoreProjection { found: true, file: .Some("sections/a.tex"), can_proceed: true }
+    )
+    assert nested is .Some(payload) && payload.message == "Restore sections/a.tex from this version?"
+        && payload.detail.is_none() && payload.action == "Restore file"
+    let missing = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "missing", .File, .Some("main.tex"), false, false
+    )
+    assert write_lane_version_restore_prompt_projection(missing).is_none()
+    let busy_state = WriteLaneState { save_task: true, ..idle }
+    let busy = write_lane_version_restore_projection(
+        busy_state, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    assert write_lane_version_restore_prompt_projection(busy).is_none()
+    let unsaved = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), true, false
+    )
+    assert write_lane_version_restore_prompt_projection(unsaved).is_none()
+    let malformed = write_lane_version_restore_prompt_projection(
+        WriteLaneVersionRestoreProjection { found: false, file: .None, can_proceed: true }
+    )
+    assert malformed.is_none()
+}
+
+test "ports pure navigation version-restore prompt-answer branch projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    assert accepted_file is .Some(projection) && projection.accepted && projection.restored
+        && projection.operation is .Some(operation) && operation is .File(path) && path == "main.tex"
+    let project_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    let accepted_project = write_lane_version_restore_answer_projection(project_restore, .Some(true))
+    assert accepted_project is .Some(projection) && projection.accepted && projection.restored
+        && projection.operation is .Some(.Project)
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    assert cancelled is .Some(projection) && !projection.accepted && !projection.restored
+        && projection.operation.is_none()
+    let unavailable = write_lane_version_restore_answer_projection(file_restore, .None)
+    assert unavailable is .Some(projection) && !projection.accepted && !projection.restored
+        && projection.operation.is_none()
+    let busy_state = WriteLaneState { save_task: true, ..idle }
+    let busy = write_lane_version_restore_projection(
+        busy_state, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    assert write_lane_version_restore_answer_projection(busy, .Some(true)).is_none()
+}
+
+test "ports pure navigation version-restore update routing projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    let routed = write_lane_version_restore_update_projection(accepted_file, true, true)
+    assert routed is .Some(projection) && projection.clear_restore_task && projection.update_selection
+        && projection.clear_tree_task && projection.refresh_thumbnails && projection.resume_after_write
+    let project_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    let accepted_project = write_lane_version_restore_answer_projection(project_restore, .Some(true))
+    let project_routed = write_lane_version_restore_update_projection(accepted_project, true, true)
+    assert project_routed is .Some(projection) && projection.clear_restore_task && projection.update_selection
+        && projection.clear_tree_task && projection.refresh_thumbnails && projection.resume_after_write
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    let cancelled_routed = write_lane_version_restore_update_projection(cancelled, true, true)
+    assert cancelled_routed is .Some(projection) && projection.clear_restore_task
+        && !projection.update_selection && !projection.clear_tree_task
+        && projection.refresh_thumbnails && projection.resume_after_write
+    let no_selection = write_lane_version_restore_update_projection(accepted_file, true, false)
+    assert no_selection is .Some(projection) && projection.clear_restore_task
+        && !projection.update_selection && !projection.clear_tree_task
+        && projection.refresh_thumbnails && projection.resume_after_write
+    let no_update = write_lane_version_restore_update_projection(accepted_file, false, true)
+    assert no_update is .Some(projection) && !projection.clear_restore_task
+        && !projection.update_selection && !projection.clear_tree_task
+        && !projection.refresh_thumbnails && !projection.resume_after_write
+    let busy_state = WriteLaneState { save_task: true, ..idle }
+    let busy = write_lane_version_restore_projection(
+        busy_state, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    let blocked = write_lane_version_restore_answer_projection(busy, .Some(true))
+    assert write_lane_version_restore_update_projection(blocked, true, true).is_none()
+}
+
+test "ports pure navigation version-restore result branch projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    let routed = write_lane_version_restore_update_projection(accepted_file, true, true)
+    let restored = WriteLaneProjectRestoreData { cleanup_pending: 0, comment_warning: .None }
+    let project_result = write_lane_version_restore_result_projection(routed, .Ok(.Some(restored)), "Restore project")
+    assert project_result is .Some(projection) && projection.branch is .ProjectRestored
+        && projection.invalidate_build && !projection.retention_pending
+        && projection.restore_error_update && projection.restore_error.is_none()
+    let warned = WriteLaneProjectRestoreData { cleanup_pending: 2, comment_warning: .Some("anchors stale") }
+    let warning_result = write_lane_version_restore_result_projection(routed, .Ok(.Some(warned)), "Restore project")
+    assert warning_result is .Some(projection) && projection.branch is .ProjectRestored
+        && projection.invalidate_build && projection.retention_pending && projection.restore_error_update
+        && projection.restore_error is .Some(message)
+        && message == "Project restored. Comment anchors could not be updated. anchors stale"
+    let file_result = write_lane_version_restore_result_projection(routed, .Ok(.None), "Restore file")
+    assert file_result is .Some(projection) && projection.branch is .FileRestored
+        && projection.invalidate_build && !projection.retention_pending
+        && !projection.restore_error_update && projection.restore_error.is_none()
+    let error_result = write_lane_version_restore_result_projection(routed, .Err("disk failed"), "Restore file")
+    assert error_result is .Some(projection) && projection.branch is .Error
+        && !projection.invalidate_build && !projection.retention_pending && projection.restore_error_update
+        && projection.restore_error is .Some(message) && message == "Restore file failed. disk failed"
+    let project_error = write_lane_version_restore_result_projection(routed, .Err("disk failed"), "Restore project")
+    assert project_error is .Some(projection) && projection.branch is .Error
+        && projection.restore_error is .Some(message) && message == "Restore project failed. disk failed"
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    let cancelled_update = write_lane_version_restore_update_projection(cancelled, true, true)
+    assert write_lane_version_restore_result_projection(cancelled_update, .Ok(.None), "Restore file").is_none()
+    let no_selection_update = write_lane_version_restore_update_projection(accepted_file, true, false)
+    assert write_lane_version_restore_result_projection(no_selection_update, .Ok(.None), "Restore file").is_none()
+    let no_update_update = write_lane_version_restore_update_projection(accepted_file, false, true)
+    assert write_lane_version_restore_result_projection(no_update_update, .Ok(.None), "Restore file").is_none()
+}
+
+test "ports pure navigation version-restore reload-source and comment-reload projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    let routed = write_lane_version_restore_update_projection(accepted_file, true, true)
+    let project_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    let accepted_project = write_lane_version_restore_answer_projection(project_restore, .Some(true))
+    let project_routed = write_lane_version_restore_update_projection(accepted_project, true, true)
+    let restored = WriteLaneProjectRestoreData { cleanup_pending: 0, comment_warning: .None }
+    let tabs: Vec<WriteLaneReleaseTabProjection> = [
+        WriteLaneReleaseTabProjection { path: "main.tex", editor_ok: true },
+        WriteLaneReleaseTabProjection { path: "sections/a.tex", editor_ok: true },
+    ]
+    let project = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","rootFile":"sections/intro.tex"}"#)?
+    let project_folders = std.Set<str>.new()
+    let project_reload = write_lane_version_restore_reload_projection(
+        project_routed, .Some(.Project), .Ok(.Some(restored.clone())), project,
+        file_tree_test_tree(), true, .Some("main.tex"), .Some(.Comments), tabs, mut project_folders
+    )
+    assert project_reload is .Some(projection) && !projection.editor_cleared
+        && projection.cleared_tab.is_none()
+        && projection.reload_source is .Some(source) && source == "sections/intro.tex"
+        && projection.reload_comments && projection.expanded_folders.contains_str("sections")
+    let file_folders = std.Set<str>.new()
+    let file_reload = write_lane_version_restore_reload_projection(
+        routed, .Some(.File("main.tex")), .Ok(.None), project,
+        file_tree_test_tree(), true, .Some("main.tex"), .Some(.Comments), tabs, mut file_folders
+    )
+    assert file_reload is .Some(projection) && projection.editor_cleared
+        && projection.cleared_tab is .Some(cleared) && cleared == "main.tex"
+        && projection.reload_source is .Some(source) && source == "main.tex"
+        && projection.reload_comments && projection.expanded_folders.len() == 0
+    let inactive_folders = std.Set<str>.new()
+    let inactive_reload = write_lane_version_restore_reload_projection(
+        routed, .Some(.File("main.tex")), .Ok(.None), project,
+        file_tree_test_tree(), true, .Some("other.tex"), .Some(.Logs), tabs, mut inactive_folders
+    )
+    assert inactive_reload is .Some(projection) && projection.editor_cleared
+        && projection.cleared_tab is .Some(cleared) && cleared == "main.tex"
+        && projection.reload_source.is_none() && !projection.reload_comments
+        && projection.expanded_folders.len() == 0
+    let error_folders = std.Set<str>.new()
+    let error_reload = write_lane_version_restore_reload_projection(
+        routed, .Some(.File("main.tex")), .Err("disk failed"), project,
+        file_tree_test_tree(), true, .Some("main.tex"), .Some(.Comments), tabs, mut error_folders
+    )
+    assert error_reload is .Some(projection) && projection.editor_cleared
+        && projection.cleared_tab is .Some(cleared) && cleared == "main.tex"
+        && projection.reload_source is .Some(source) && source == "main.tex"
+        && projection.reload_comments
+    let fallback_project = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","rootFile":"missing.tex"}"#)?
+    let fallback_folders = std.Set<str>.new()
+    let fallback_reload = write_lane_version_restore_reload_projection(
+        project_routed, .Some(.Project), .Ok(.Some(restored.clone())), fallback_project,
+        file_tree_test_tree(), true, .None, .None, tabs, mut fallback_folders
+    )
+    assert fallback_reload is .Some(projection)
+        && projection.reload_source is .Some(source) && source == "sections/intro.tex"
+        && !projection.reload_comments && projection.expanded_folders.contains_str("sections")
+    let invalid_project = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","rootFile":"../evil.tex"}"#)?
+    let invalid_folders = std.Set<str>.new()
+    let invalid_reload = write_lane_version_restore_reload_projection(
+        project_routed, .Some(.Project), .Ok(.Some(restored.clone())), invalid_project,
+        file_tree_test_tree(), true, .None, .Some(.Comments), tabs, mut invalid_folders
+    )
+    assert invalid_reload is .Some(projection)
+        && projection.reload_source is .Some(source) && source == "main.tex"
+        && projection.reload_comments && !projection.expanded_folders.contains_str("sections")
+    let no_tree_folders = std.Set<str>.new()
+    let no_tree_reload = write_lane_version_restore_reload_projection(
+        project_routed, .Some(.Project), .Ok(.Some(restored.clone())), project,
+        file_tree_test_tree(), false, .None, .Some(.Comments), tabs, mut no_tree_folders
+    )
+    assert no_tree_reload is .Some(projection) && projection.reload_source.is_none()
+        && projection.reload_comments && projection.expanded_folders.len() == 0
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    let cancelled_update = write_lane_version_restore_update_projection(cancelled, true, true)
+    let cancelled_folders = std.Set<str>.new()
+    assert write_lane_version_restore_reload_projection(
+        cancelled_update, .Some(.File("main.tex")), .Ok(.None), project,
+        file_tree_test_tree(), true, .Some("main.tex"), .Some(.Comments), tabs, mut cancelled_folders
+    ).is_none()
+    let no_selection_update = write_lane_version_restore_update_projection(accepted_file, true, false)
+    let no_selection_folders = std.Set<str>.new()
+    assert write_lane_version_restore_reload_projection(
+        no_selection_update, .Some(.File("main.tex")), .Ok(.None), project,
+        file_tree_test_tree(), true, .Some("main.tex"), .Some(.Comments), tabs, mut no_selection_folders
+    ).is_none()
+    let no_update_update = write_lane_version_restore_update_projection(accepted_file, false, true)
+    let no_update_folders = std.Set<str>.new()
+    assert write_lane_version_restore_reload_projection(
+        no_update_update, .Some(.File("main.tex")), .Ok(.None), project,
+        file_tree_test_tree(), true, .Some("main.tex"), .Some(.Comments), tabs, mut no_update_folders
+    ).is_none()
+}
+
+test "ports pure navigation version-restore project-selection reset projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    let routed = write_lane_version_restore_update_projection(accepted_file, true, true)
+    let project_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    let accepted_project = write_lane_version_restore_answer_projection(project_restore, .Some(true))
+    let project_routed = write_lane_version_restore_update_projection(accepted_project, true, true)
+    let restored = WriteLaneProjectRestoreData { cleanup_pending: 0, comment_warning: .None }
+    let restored_project = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"Restored paper","rootFile":"restored.tex"}"#)?
+    let reset = write_lane_version_restore_selection_reset_projection(
+        project_routed, .Ok(.Some(restored.clone())), restored_project
+    )
+    assert reset is .Some(projection) && projection.restored_project == restored_project
+        && projection.active_file_cleared && projection.tabs_cleared
+        && projection.pending_comment_cleared && projection.comment_status_cleared
+        && projection.preview_task_cleared
+    assert write_lane_version_restore_selection_reset_projection(routed, .Ok(.None), restored_project).is_none()
+    assert write_lane_version_restore_selection_reset_projection(routed, .Err("disk failed"), restored_project).is_none()
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    let cancelled_update = write_lane_version_restore_update_projection(cancelled, true, true)
+    assert write_lane_version_restore_selection_reset_projection(
+        cancelled_update, .Ok(.Some(restored.clone())), restored_project
+    ).is_none()
+    let no_selection_update = write_lane_version_restore_update_projection(accepted_file, true, false)
+    assert write_lane_version_restore_selection_reset_projection(
+        no_selection_update, .Ok(.Some(restored.clone())), restored_project
+    ).is_none()
+    let no_update_update = write_lane_version_restore_update_projection(accepted_file, false, true)
+    assert write_lane_version_restore_selection_reset_projection(
+        no_update_update, .Ok(.Some(restored.clone())), restored_project
+    ).is_none()
+}
+
+test "ports pure navigation version-restore tree-comparison-versions selection projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    let routed = write_lane_version_restore_update_projection(accepted_file, true, true)
+    let selection = version_selection_default()
+    selection.comparisons.insert_str_view("version", version_test_comparison(false, []))
+    selection.tools_expansion = .Some(.Comparison)
+    let updated = write_lane_version_restore_selection_update_projection(
+        routed, mut selection, .Ok(file_tree_test_tree()), 7, .Ok(versions.clone())
+    )
+    assert updated is .Some(projection) && projection.selection.comparisons.len() == 0
+        && projection.selection.tools_expansion.is_none()
+        && projection.tree is .Ok(entries) && entries.len() == 2 && entries[0].path == "sections"
+        && projection.tree_revision == 8
+        && projection.versions is .Ok(items) && items.len() == 1 && items[0].id == "wanted"
+    let manual = version_selection_default()
+    manual.comparisons.insert_str_view("version", version_test_comparison(false, []))
+    manual.tools_expansion = .Some(.Manual)
+    let error_updated = write_lane_version_restore_selection_update_projection(
+        routed, mut manual, .Err("tree failed"), 7, .Err("versions failed")
+    )
+    assert error_updated is .Some(projection) && projection.selection.comparisons.len() == 0
+        && projection.selection.tools_expansion is .Some(reason) && reason == .Manual
+        && projection.tree is .Err(tree_error) && tree_error == "tree failed"
+        && projection.tree_revision == 8
+        && projection.versions is .Err(versions_error) && versions_error == "versions failed"
+    let wrap_selection = version_selection_default()
+    let wrapped = write_lane_version_restore_selection_update_projection(
+        routed, mut wrap_selection, .Ok(file_tree_test_tree()), std.u64.MAX, .Ok(versions.clone())
+    )
+    assert wrapped is .Some(projection) && projection.tree_revision == 0
+        && projection.selection.comparisons.len() == 0
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    let cancelled_update = write_lane_version_restore_update_projection(cancelled, true, true)
+    let cancelled_selection = version_selection_default()
+    assert write_lane_version_restore_selection_update_projection(
+        cancelled_update, mut cancelled_selection, .Ok(file_tree_test_tree()), 7, .Ok(versions.clone())
+    ).is_none()
+    let no_selection_update = write_lane_version_restore_update_projection(accepted_file, true, false)
+    let no_selection_selection = version_selection_default()
+    assert write_lane_version_restore_selection_update_projection(
+        no_selection_update, mut no_selection_selection, .Ok(file_tree_test_tree()), 7, .Ok(versions.clone())
+    ).is_none()
+    let no_update_update = write_lane_version_restore_update_projection(accepted_file, false, true)
+    let no_update_selection = version_selection_default()
+    assert write_lane_version_restore_selection_update_projection(
+        no_update_update, mut no_update_selection, .Ok(file_tree_test_tree()), 7, .Ok(versions.clone())
+    ).is_none()
+}
+
+test "ports pure navigation version-restore set-tree file-order and entry-reorder projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    let routed = write_lane_version_restore_update_projection(accepted_file, true, true)
+    let orders = std.Map<str, Vec<str>>.new()
+    orders.insert("", ["main.tex", "sections"])
+    orders.insert("sections", ["drafts", "intro.tex"])
+    let ordered = write_lane_version_restore_set_tree_data_projection(
+        routed, orders, .Ok(file_tree_test_tree())
+    )
+    assert ordered is .Some(projection) && projection.entry_reorder_cleared
+        && projection.tree is .Ok(entries) && entries.len() == 2
+        && entries[0].path == "main.tex" && entries[1].path == "sections"
+        && entries[1].children is .Some(children) && children.len() == 2
+        && children[0].path == "sections/drafts" && children[1].path == "sections/intro.tex"
+    let no_orders = std.Map<str, Vec<str>>.new()
+    let unordered = write_lane_version_restore_set_tree_data_projection(
+        routed, no_orders, .Ok(file_tree_test_tree())
+    )
+    assert unordered is .Some(projection) && projection.entry_reorder_cleared
+        && projection.tree is .Ok(entries) && entries[0].path == "sections" && entries[1].path == "main.tex"
+    let error_orders = std.Map<str, Vec<str>>.new()
+    let errored = write_lane_version_restore_set_tree_data_projection(
+        routed, error_orders, .Err("tree failed")
+    )
+    assert errored is .Some(projection) && projection.entry_reorder_cleared
+        && projection.tree is .Err(error) && error == "tree failed"
+    let duplicate_orders = std.Map<str, Vec<str>>.new()
+    duplicate_orders.insert("", ["b.tex", "a.tex", "a.tex"])
+    let duplicate_tree: Vec<ProjectTreeNode> = [
+        file_tree_test_file("a.tex", "a.tex", false),
+        file_tree_test_file("b.tex", "b.tex", false),
+    ]
+    let duplicate = write_lane_version_restore_set_tree_data_projection(
+        routed, duplicate_orders, .Ok(duplicate_tree)
+    )
+    assert duplicate is .Some(projection) && projection.tree is .Ok(entries)
+        && entries[0].path == "b.tex" && entries[1].path == "a.tex"
+    let unknown_orders = std.Map<str, Vec<str>>.new()
+    unknown_orders.insert("", ["a.tex"])
+    let unknown_tree: Vec<ProjectTreeNode> = [
+        file_tree_test_file("b.tex", "b.tex", false),
+        file_tree_test_file("a.tex", "a.tex", false),
+        file_tree_test_file("c.tex", "c.tex", false),
+    ]
+    let unknown = write_lane_version_restore_set_tree_data_projection(
+        routed, unknown_orders, .Ok(unknown_tree)
+    )
+    assert unknown is .Some(projection) && projection.tree is .Ok(entries)
+        && entries[0].path == "a.tex" && entries[1].path == "b.tex" && entries[2].path == "c.tex"
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    let cancelled_update = write_lane_version_restore_update_projection(cancelled, true, true)
+    assert write_lane_version_restore_set_tree_data_projection(
+        cancelled_update, orders, .Ok(file_tree_test_tree())
+    ).is_none()
+    let no_selection_update = write_lane_version_restore_update_projection(accepted_file, true, false)
+    assert write_lane_version_restore_set_tree_data_projection(
+        no_selection_update, orders, .Ok(file_tree_test_tree())
+    ).is_none()
+    let no_update_update = write_lane_version_restore_update_projection(accepted_file, false, true)
+    assert write_lane_version_restore_set_tree_data_projection(
+        no_update_update, orders, .Ok(file_tree_test_tree())
+    ).is_none()
+}
+
+test "ports pure navigation version-restore file-thumbnail tree-change projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    let routed = write_lane_version_restore_update_projection(accepted_file, true, true)
+    let invalidated = write_lane_version_restore_thumbnail_invalidation_projection(routed, 7)
+    assert invalidated is .Some(projection) && projection.scan_cleared
+        && projection.dirty && projection.revision == 8
+    let wrapped = write_lane_version_restore_thumbnail_invalidation_projection(routed, std.u64.MAX)
+    assert wrapped is .Some(projection) && projection.scan_cleared
+        && projection.dirty && projection.revision == 0
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    let cancelled_update = write_lane_version_restore_update_projection(cancelled, true, true)
+    assert write_lane_version_restore_thumbnail_invalidation_projection(cancelled_update, 7).is_none()
+    let no_selection_update = write_lane_version_restore_update_projection(accepted_file, true, false)
+    assert write_lane_version_restore_thumbnail_invalidation_projection(no_selection_update, 7).is_none()
+    let no_update_update = write_lane_version_restore_update_projection(accepted_file, false, true)
+    assert write_lane_version_restore_thumbnail_invalidation_projection(no_update_update, 7).is_none()
+}

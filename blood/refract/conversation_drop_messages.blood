@@ -1,0 +1,75 @@
+namespace refract
+
+// Pure message projections for native/src/external_drop.rs and the composer drop path.
+// Names are supplied in memory; no filesystem access or toast/window delivery is implied.
+priv fn conversation_drop_names(rejected_names: Vec<str>) -> str {
+    let names: str = ""
+    let count: u64 = if rejected_names.len() < 2 { rejected_names.len() } else { 2 }
+    let index: u64 = 0
+    while index < count {
+        if index > 0 { names.push(", ") }
+        names.push(rejected_names[index].clone())
+        index += 1
+    }
+    names
+}
+
+priv fn conversation_skipped_unsupported_message(rejected_names: Vec<str>) -> str {
+    let count = rejected_names.len()
+    if count == 0 { return "" }
+    let names = conversation_drop_names(rejected_names)
+    if count == 1 {
+        let message: str = "Skipped unsupported file: "
+        message.push(names)
+        return message
+    }
+    if count == 2 {
+        let message: str = "Skipped unsupported files: "
+        message.push(names)
+        return message
+    }
+    let message: str = "Skipped "
+    std.text.push_u64(mut message, count)
+    message.push(" unsupported files: ")
+    message.push(names)
+    message.push(", and ")
+    std.text.push_u64(mut message, count - 2)
+    message.push(" more")
+    message
+}
+
+priv fn conversation_rejected_all_message(verb: str, place: str, rejected_names: Vec<str>) -> str {
+    let count = rejected_names.len()
+    let names = conversation_drop_names(rejected_names)
+    let more: str = ""
+    if count > 2 {
+        more.push(", and ")
+        std.text.push_u64(mut more, count - 2)
+        more.push(" more")
+    }
+    let message: str = "Couldn’t "
+    message.push(verb)
+    message.push(" ")
+    std.text.push_u64(mut message, count)
+    message.push(" unsupported files")
+    message.push(place)
+    message.push(": ")
+    message.push(names)
+    message.push(more)
+    message.push(".")
+    message
+}
+
+priv fn conversation_dropped_skipped_message(unsupported_message: str, limit_skipped: u64) -> str {
+    let parts: Vec<str> = []
+    if !unsupported_message.is_empty() { parts.push(unsupported_message.clone()) }
+    if limit_skipped > 0 {
+        let message: str = "Skipped "
+        std.text.push_u64(mut message, limit_skipped)
+        message.push(" supported file")
+        if limit_skipped != 1 { message.push("s") }
+        message.push(": attachment limit reached.")
+        parts.push(message)
+    }
+    std.text.join(parts, " ")
+}

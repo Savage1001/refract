@@ -1,0 +1,77 @@
+namespace refract
+
+@derive(std.Eq)
+priv struct ProjectTreeEntryProjection {
+    name: str,
+    path: str,
+    is_folder: bool,
+    has_thumbnail: bool,
+}
+
+@derive(std.Eq)
+priv struct ProjectTreeRowProjection {
+    path: str,
+    name: str,
+    depth: u64,
+    is_folder: bool,
+    expanded: bool,
+    live: bool,
+    id: str,
+    node_id: str,
+    height: f32,
+    extension: str,
+}
+
+priv fn compare_project_tree_entries(left: ProjectTreeEntryProjection, right: ProjectTreeEntryProjection) -> std.Ordering {
+    if left.is_folder != right.is_folder {
+        if left.is_folder { return .Less }
+        return .Greater
+    }
+    let folded = std.text.cmp(left.name.lower(), right.name.lower())
+    if folded != .Equal { return folded }
+    std.text.cmp(left.name, right.name)
+}
+
+priv fn file_tree_row_height(is_folder: bool, has_thumbnail: bool) -> f32 {
+    if is_folder { return 31.5 }
+    if has_thumbnail { return 48.0 }
+    35.5
+}
+
+priv fn file_tree_extension(name: str) -> str {
+    let pieces = name.split(".")
+    let raw: str = if pieces.is_empty() || pieces[pieces.len() - 1].is_empty() { "file" } else { pieces[pieces.len() - 1].clone() }
+    let result: str = ""
+    let count: u64 = 0
+    for c: u32 in raw.chars() {
+        if count >= 4 { break }
+        result.push(std.text.from_scalar(c))
+        count += 1
+    }
+    result.upper()
+}
+
+priv fn file_tree_row_projection(
+    entry: ProjectTreeEntryProjection,
+    depth: u64,
+    expanded: bool,
+    live: bool,
+) -> ProjectTreeRowProjection {
+    let id: str = "tree/"
+    id.push(entry.path)
+    let node_id: str = "entry/"
+    node_id.push(entry.path)
+    let extension: str = if !entry.is_folder && !entry.has_thumbnail { file_tree_extension(entry.name) } else { "" }
+    ProjectTreeRowProjection {
+        path: entry.path.clone(),
+        name: entry.name.clone(),
+        depth: depth,
+        is_folder: entry.is_folder,
+        expanded: expanded,
+        live: live,
+        id: id,
+        node_id: node_id,
+        height: file_tree_row_height(entry.is_folder, entry.has_thumbnail),
+        extension: extension,
+    }
+}

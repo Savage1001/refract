@@ -1,0 +1,30 @@
+namespace refract
+
+test "library project date and icon height match native arithmetic" {
+    assert library_project_date(LibraryProjectDate { month: 3, day: 7, year: 2026 }) == "3/7/2026"
+    assert library_project_date(LibraryProjectDate { month: 12, day: 25, year: 2026 }) == "12/25/2026"
+    assert library_project_icon_height(false, 1.0) == 50.0
+    assert library_project_icon_height(true, 0.0) == 48.0
+    assert library_project_icon_height(true, 0.5) == 54.0
+    assert library_project_icon_height(true, 1.0) == 60.0
+}
+
+test "library project card projection preserves labels selectors and hint visibility" {
+    let card = library_project_card_projection(
+        "Atlas",
+        "a",
+        true,
+        false,
+        false,
+        .Some(LibraryProjectDate { month: 3, day: 7, year: 2026 }),
+    )
+    assert card.name == "Atlas" && card.open_accessibility == "Open Atlas"
+    assert card.show_open_hint && card.open_hint == "Open project →"
+    assert card.date is .Some(text) && text == "3/7/2026"
+    assert card.date_selector == "project-created-a"
+    assert card.icon_fallback == "TEX"
+    assert card.title_selector == "project-title/a" && card.footer_selector == "project-footer/a"
+    let plain = library_project_card_projection("Beta", "b", false, false, true, .None)
+    assert !plain.show_open_hint && plain.icon_fallback == "" && plain.date.is_none()
+    assert plain.open_accessibility == "Open Beta"
+}

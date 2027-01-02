@@ -1,0 +1,18 @@
+namespace refract
+
+// Pure in-memory projection of native/src/editor_find_view.rs
+// invalidate_find_cache_after_edit. Tasks, editor windows, deferred selection
+// actions, and file I/O are not implied.
+priv struct EditorFindEditState {
+    doc_revision: u64,
+    find_generation: u64,
+    pending_key: Option<EditorFindCacheKey>,
+    pending: EditorFindPendingNavigation,
+}
+
+priv fn editor_find_invalidate_after_edit(mut state: EditorFindEditState) {
+    state.doc_revision = editor_find_wrapping_increment(state.doc_revision)
+    state.find_generation = editor_find_wrapping_increment(state.find_generation)
+    state.pending_key = .None
+    editor_find_clear_pending(mut state.pending)
+}

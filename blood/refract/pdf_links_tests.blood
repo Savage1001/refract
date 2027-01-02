@@ -1,0 +1,59 @@
+namespace refract
+
+test "maps and clamps a PDF link rectangle through the page transform" {
+    let transform = PdfTransform {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: -1.0,
+        e: 0.0,
+        f: 200.0,
+    }
+    let rect = PdfRect {
+        x0: 10.0,
+        y0: 40.0,
+        x1: 20.0,
+        y1: 60.0,
+    }
+    let mapped = pdf_viewport_rect(100.0, 200.0, transform, rect)
+    if mapped is .Some(rect) {
+        assert rect.left == 0.1 && rect.top == 0.7
+        assert rect.right == 0.2 && rect.bottom == 0.8
+    } else {
+        assert false
+    }
+}
+
+test "rejects invalid dimensions, nonfinite mappings, and degenerate rectangles" {
+    let transform = PdfTransform {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: -1.0,
+        e: 0.0,
+        f: 200.0,
+    }
+    let rect = PdfRect {
+        x0: 10.0,
+        y0: 40.0,
+        x1: 20.0,
+        y1: 60.0,
+    }
+    let nonfinite = PdfTransform {
+        a: std.f64.NAN,
+        b: 0.0,
+        c: 0.0,
+        d: -1.0,
+        e: 0.0,
+        f: 200.0,
+    }
+    assert pdf_viewport_rect(0.0, 200.0, transform, rect).is_none()
+    assert pdf_viewport_rect(100.0, 200.0, nonfinite, rect).is_none()
+    let flat = PdfRect {
+        x0: 10.0,
+        y0: 40.0,
+        x1: 10.0,
+        y1: 60.0,
+    }
+    assert pdf_viewport_rect(100.0, 200.0, transform, flat).is_none()
+}

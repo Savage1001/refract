@@ -1,0 +1,72 @@
+namespace refract
+
+test "appearance and top bar row labels match native" {
+    assert settings_appearance_label() == "Theme"
+    assert settings_appearance_selector() == "settings-theme"
+    assert settings_top_bar_label() == "Auto-hide top bar"
+    assert settings_top_bar_subtitle() == "Move the pointer to the top of the window to show tabs and window controls."
+    assert settings_top_bar_selector() == "settings-auto-hide-top-bar"
+    assert settings_top_bar_accessibility() == "Auto-hide top bar"
+}
+
+test "startup row labels match native" {
+    assert settings_startup_label() == "On startup"
+    assert settings_startup_subtitle() == "Reopen the previous session, or start fresh with no tabs open."
+    assert settings_startup_selector() == "settings-startup-behavior"
+    assert settings_startup_accessibility() == "On startup"
+}
+
+test "settings general section labels and assistant visibility match native" {
+    assert settings_section_label(.Appearance) == "APPEARANCE"
+    assert settings_section_label(.Startup) == "STARTUP"
+    assert settings_section_label(.Storage) == "STORAGE"
+    assert settings_section_label(.AiProviders) == "AI PROVIDERS"
+    assert settings_section_label(.Assistant) == "ASSISTANT"
+    assert settings_section_label(.Updates) == "UPDATES"
+    let without = settings_general_sections(false)
+    assert without.len() == 5
+    assert settings_section_label(without[0]) == "APPEARANCE"
+    assert settings_section_label(without[1]) == "STARTUP"
+    assert settings_section_label(without[2]) == "STORAGE"
+    assert settings_section_label(without[3]) == "AI PROVIDERS"
+    assert settings_section_label(without[4]) == "UPDATES"
+    let with = settings_general_sections(true)
+    assert with.len() == 6
+    assert settings_section_label(with[4]) == "ASSISTANT"
+    assert settings_section_label(with[5]) == "UPDATES"
+}
+
+test "settings header projection preserves close availability and tooltip" {
+    let idle = settings_header_projection(false)
+    assert idle.title == "Settings" && idle.header_selector == "settings-header"
+    assert idle.close_selector == "close-settings" && idle.close_accessibility == "Close settings"
+    assert idle.close_tooltip.is_none() && idle.close_available
+    let moving = settings_header_projection(true)
+    assert moving.close_tooltip is .Some(tooltip) && tooltip == "Finish or cancel the move to close Settings"
+    assert !moving.close_available
+}
+
+test "update track row projection preserves labels selector and disabled state" {
+    let stable = settings_update_track_row_projection(.Stable, false)
+    assert stable.title == "Update track"
+    assert stable.subtitle == "Pre-release gets early builds; Stable gets tested releases."
+    assert stable.selector == "settings-update-track" && stable.accessibility == "Update track"
+    assert stable.selected_label == "Stable" && !stable.disabled
+    let saving = settings_update_track_row_projection(.Beta, true)
+    assert saving.selected_label == "Pre-release" && saving.disabled
+}
+
+test "top bar and startup row projections preserve checked and selected states" {
+    let enabled = settings_top_bar_row_projection(true)
+    assert enabled.title == "Auto-hide top bar" && enabled.checked
+    assert enabled.subtitle == "Move the pointer to the top of the window to show tabs and window controls."
+    assert enabled.selector == "settings-auto-hide-top-bar" && enabled.accessibility == "Auto-hide top bar"
+    let disabled = settings_top_bar_row_projection(false)
+    assert !disabled.checked
+    let remember = settings_startup_row_projection(true)
+    assert remember.title == "On startup" && remember.selected_label == "Remember open tabs" && !remember.disabled
+    assert remember.subtitle == "Reopen the previous session, or start fresh with no tabs open."
+    assert remember.selector == "settings-startup-behavior" && remember.accessibility == "On startup"
+    let close = settings_startup_row_projection(false)
+    assert close.selected_label == "Close all tabs" && !close.disabled
+}

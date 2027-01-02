@@ -1,0 +1,549 @@
+namespace refract
+
+// Pure in-memory projections of native/src/compile_view.rs; no compiler,
+// filesystem/PDF download, build task, or GPUI element is implied here.
+@derive(std.Eq)
+priv struct CompileViewProjection {
+    compile_label: str,
+    status: str,
+    failure: bool,
+    queued_message: Option<str>,
+    download_enabled: bool,
+}
+
+priv fn compile_label(compiling: bool, has_pdf: bool, has_outcome: bool, cancelled: bool) -> str {
+    if compiling { return "Compiling…" }
+    if has_pdf { return "Compiled" }
+    if has_outcome && !cancelled { return "Errors" }
+    "Compile"
+}
+
+priv fn compile_status(compiling: bool, queued: bool, has_pdf: bool) -> str {
+    if compiling { return "Compiling…" }
+    if queued { return "Changes pending compilation" }
+    if has_pdf { return "PDF ready" }
+    "PDF preview"
+}
+
+priv fn compile_failure(compiling: bool, cancelled: bool, queued: bool, has_outcome: bool, has_pdf: bool) -> bool {
+    !compiling && !cancelled && !queued && has_outcome && !has_pdf
+}
+
+priv fn compile_queued_message(queued: bool) -> Option<str> {
+    if queued { return .Some("Your preview will update after the document is compiled.") }
+    .None
+}
+
+priv fn compile_banner_message() -> str {
+    "Showing the last successful build while changes compile."
+}
+
+priv fn compile_tooltip_label() -> str {
+    "Compile document"
+}
+
+priv fn download_tooltip_label() -> str {
+    "Download PDF"
+}
+
+priv fn compile_download_enabled(has_pdf: bool, entry_write: bool) -> bool {
+    has_pdf && !entry_write
+}
+
+priv fn compile_view_projection(compiling: bool, has_pdf: bool, has_outcome: bool, cancelled: bool, queued: bool, entry_write: bool) -> CompileViewProjection {
+    CompileViewProjection {
+        compile_label: compile_label(compiling, has_pdf, has_outcome, cancelled),
+        status: compile_status(compiling, queued, has_pdf),
+        failure: compile_failure(compiling, cancelled, queued, has_outcome, has_pdf),
+        queued_message: compile_queued_message(queued),
+        download_enabled: compile_download_enabled(has_pdf, entry_write),
+    }
+}
+
+@derive(std.Eq)
+priv struct CompilePreviewErrorProjection {
+    title: str,
+    summary: str,
+    guidance: str,
+    source_label: Option<str>,
+    output_label: str,
+    show_output: bool,
+}
+
+priv fn compile_diagnostic_line(log: str) -> Option<str> {
+    for line in log.lines() {
+        if diagnostic_source(line).is_some() { return .Some(line.clone()) }
+    }
+    .None
+}
+
+priv fn compile_diagnostic_position(log: str) -> Option<SourcePosition> {
+    for line in log.lines() {
+        if diagnostic_source(line) is .Some(position) { return .Some(position) }
+    }
+    .None
+}
+
+priv fn compile_cause_from_line(line: str) -> Option<str> {
+    let first = line.find(":")?? line.len()
+    if first == line.len() { return .None }
+    let second = line.find_from(":", first + 1)?? line.len()
+    if second == line.len() { return .None }
+    .Some(std.text.trim(line[second + 1..]))
+}
+
+priv fn compile_bang_cause(log: str) -> Option<str> {
+    for line in log.lines() {
+        if line.starts_with("! ") { return .Some(line.clone()) }
+    }
+    .None
+}
+
+priv fn compile_first_nonempty_cause(log: str) -> Option<str> {
+    for line in log.lines() {
+        if !std.text.trim(line).is_empty() { return .Some(line.clone()) }
+    }
+    .None
+}
+
+priv fn compile_log_cause(log: str) -> str {
+    let cause: Option<str> = .None
+    if compile_diagnostic_line(log) is .Some(line) { cause = compile_cause_from_line(line) }
+    if cause.is_none() { cause = compile_bang_cause(log) }
+    if cause.is_none() { cause = compile_first_nonempty_cause(log) }
+    cause?? "Check the build output for details, then compile again."
+}
+
+priv fn compile_location_line(line: str) -> bool {
+    if line.len() < 3 || line.byte(0) != 108 || line.byte(1) != 46 { return false }
+    let digit = line.byte(2)
+    digit >= 48 && digit <= 57
+}
+
+priv fn compile_log_location(log: str) -> Option<str> {
+    for line in log.lines() {
+        if compile_location_line(line) { return .Some(line.clone()) }
+    }
+    .None
+}
+
+priv fn compile_preview_summary(log: str) -> str {
+    let cause = compile_log_cause(log)
+    if compile_log_location(log) is .Some(location) {
+        let summary = cause
+        summary.push(" - ")
+        summary.push(location)
+        summary
+    } else {
+        cause
+    }
+}
+
+priv fn compile_preview_position(log: str, tree: Option<Vec<ProjectTreeNode>>) -> Option<SourcePosition> {
+    let .Some(entries) = tree else { return .None }
+    let .Some(position) = compile_diagnostic_position(log) else { return .None }
+    if tree_has_file(entries, position.file) { .Some(position) } else { .None }
+}
+
+priv fn compile_preview_source_label(position: SourcePosition) -> str {
+    let label: str = "Go to line "
+    std.text.push_u64(mut label, position.line)
+    label.push(" in ")
+    label.push(position.file)
+    label
+}
+
+priv fn compile_preview_title() -> str {
+    "Could not compile"
+}
+
+priv fn compile_preview_guidance(retained: bool) -> str {
+    if retained { return "Showing the last successful PDF. Fix the issue and compile again." }
+    "Resolve the issue, then compile again."
+}
+
+priv fn compile_preview_output_label() -> str {
+    "View build output"
+}
+
+priv fn compile_preview_error_projection(log: str, tree: Option<Vec<ProjectTreeNode>>, retained: bool, show_error_log: bool) -> CompilePreviewErrorProjection {
+    let position = compile_preview_position(log, tree)
+    let source_label: Option<str> = .None
+    if position is .Some(found) { source_label = .Some(compile_preview_source_label(found)) }
+    CompilePreviewErrorProjection {
+        title: compile_preview_title(),
+        summary: compile_preview_summary(log),
+        guidance: compile_preview_guidance(retained),
+        source_label: source_label,
+        output_label: compile_preview_output_label(),
+        show_output: show_error_log,
+    }
+}
+
+// Pure data projection of native/src/compile_view.rs CompileBanner::fraction.
+// Caller-supplied numeric slide state and sample time keep GPUI, window, painting,
+// PDF, and App effects out.
+@derive(Copy, std.Eq)
+priv struct CompileBannerSlide {
+    start: f32,
+    from: f32,
+}
+
+@derive(Copy, std.Eq)
+priv struct CompileBanner {
+    visible: bool,
+    slide: Option<CompileBannerSlide>,
+}
+
+priv fn compile_banner_fraction(banner: CompileBanner, now: f32) -> Option<f32> {
+    if banner.slide is .Some(slide) {
+        let target: f32 = if banner.visible { 1.0 } else { 0.0 }
+        let progress = workspace_layout_progress(slide.start, now)
+        if progress is .Some(progress) {
+            return .Some(workspace_motion_mix(slide.from, target, progress))
+        }
+    }
+    .None
+}
+
+// Pure data projection of native/src/compile_view.rs preview visibility gate.
+// Caller-supplied retained/compiling/queued state keeps GPUI, painting, PDF,
+// and App effects out.
+priv fn compile_preview_visible(retained: bool, compiling: bool, queued: bool) -> bool {
+    retained && (compiling || queued)
+}
+
+// Pure data projection of native/src/compile_view.rs WorkspaceBuild::set_outcome.
+// Caller-supplied outcome presence and generation keep GPUI, painting, PDF,
+// and App effects out.
+@derive(Copy, std.Eq)
+priv struct CompileOutcomeProjection {
+    outcome_present: bool,
+    generation: u64,
+}
+
+@overflow(wrap)
+priv fn compile_outcome_generation_increment(value: u64) -> u64 {
+    value.wrapping_add(1)
+}
+
+priv fn compile_set_outcome_projection(generation: u64, outcome_present: bool) -> CompileOutcomeProjection {
+    CompileOutcomeProjection {
+        outcome_present: outcome_present,
+        generation: compile_outcome_generation_increment(generation),
+    }
+}
+
+// Pure data projection of native/src/compile_view.rs WorkspaceBuild::log.
+// Caller-supplied outcome/result/error strings keep GPUI, painting, PDF,
+// and App effects out.
+priv fn compile_outcome_log_projection(
+    outcome_present: bool,
+    result_ok: bool,
+    result_log: str,
+    error: str
+) -> Option<str> {
+    if !outcome_present { return .None }
+    if result_ok { return .Some(std.text.trim(result_log)) }
+    .Some(error.clone())
+}
+
+// Pure data projection of native/src/compile_view.rs WorkspaceBuild::pdf.
+// Caller-supplied outcome/result/pdf path data keeps GPUI, painting, PDF
+// rendering, filesystem, and App effects out.
+priv fn compile_outcome_pdf_projection(
+    outcome_present: bool,
+    result_ok: bool,
+    pdf_present: bool,
+    pdf_path: str
+) -> Option<str> {
+    if !outcome_present || !result_ok || !pdf_present { return .None }
+    .Some(pdf_path.clone())
+}
+
+// Pure data projection of native/src/compile_view.rs WorkspaceBuild::invalidate.
+// Caller-supplied state keeps GPUI, painting, PDF, App, and preview.clear_sync
+// effects out; only queued/outcome/generation/error fields are represented.
+@derive(Copy, std.Eq)
+priv struct CompileInvalidateState {
+    queued: bool,
+    outcome_present: bool,
+    generation: u64,
+    show_error_log: bool,
+    sync_error_present: bool,
+    pending_sync_reveal: bool,
+}
+
+priv fn compile_invalidate_projection(state: CompileInvalidateState) -> CompileInvalidateState {
+    CompileInvalidateState {
+        queued: true,
+        outcome_present: false,
+        generation: compile_outcome_generation_increment(state.generation),
+        show_error_log: false,
+        sync_error_present: false,
+        pending_sync_reveal: false,
+    }
+}
+
+// Pure data projection of native/src/compile_view.rs CompileBanner frame/retarget.
+// Caller-supplied banner/visible/retained/motion/window state keeps GPUI, window,
+// painting, App, and animation-request effects out.
+@derive(Copy, std.Eq)
+priv struct CompileBannerFrameProjection {
+    banner: CompileBanner,
+    fraction: f32,
+}
+
+priv fn compile_banner_frame_projection(
+    banner: CompileBanner,
+    visible: bool,
+    retained: bool,
+    reduce_motion: bool,
+    window_visible: bool,
+    now: f32
+) -> CompileBannerFrameProjection {
+    let projected = banner
+    if reduce_motion || !window_visible || !retained {
+        projected.visible = visible
+        projected.slide = .None
+    } else if visible != projected.visible {
+        let from: f32 = if projected.visible { 1.0 } else { 0.0 }
+        if compile_banner_fraction(projected, now) is .Some(current) { from = current }
+        projected.visible = visible
+        projected.slide = .Some(CompileBannerSlide { start: now, from: from })
+    }
+    let fraction: f32 = if visible { 1.0 } else { 0.0 }
+    if compile_banner_fraction(projected, now) is .Some(current) {
+        fraction = current
+    } else {
+        projected.slide = .None
+    }
+    CompileBannerFrameProjection { banner: projected, fraction: fraction }
+}
+
+// Pure data projection of native/src/compile_view.rs WorkspaceBuild::new defaults.
+// Only scalar/banner fields are represented; owner/preview creation, GPUI,
+// and App effects are excluded.
+@derive(Copy, std.Eq)
+priv struct CompileBuildDefaults {
+    banner: CompileBanner,
+    queued: bool,
+    force_next: bool,
+    outcome_present: bool,
+    generation: u64,
+    show_error_log: bool,
+    sync_error_present: bool,
+    pending_sync_reveal: bool,
+}
+
+priv fn compile_build_defaults_projection() -> CompileBuildDefaults {
+    CompileBuildDefaults {
+        banner: CompileBanner { visible: false, slide: .None },
+        queued: true,
+        force_next: false,
+        outcome_present: false,
+        generation: 0,
+        show_error_log: false,
+        sync_error_present: false,
+        pending_sync_reveal: false,
+    }
+}
+
+// Pure data projection of native/src/compile_view.rs Library::start_queued_build gates.
+// Caller-supplied busy/dialog/selection/queued/edits state keeps compiler launch,
+// outcome mutation, notify, window, GPUI, and App effects out.
+@derive(Copy, std.Eq)
+priv enum CompileBuildGate {
+    Blocked,
+    SavePending,
+    Start,
+}
+
+priv fn compile_start_queued_build_gate(
+    busy: bool,
+    active_tab: bool,
+    dialog_present: bool,
+    selection_present: bool,
+    queued: bool,
+    has_edits: bool
+) -> CompileBuildGate {
+    if busy || (active_tab && dialog_present) { return .Blocked }
+    if !selection_present || !queued { return .Blocked }
+    if has_edits { return .SavePending }
+    .Start
+}
+
+// Pure data projection of native/src/compile_view.rs Library::start_queued_build
+// selection-state updates. Caller-supplied queued/force/outcome/generation/edits
+// state keeps compiler launch, compile-result outcomes, notify, GPUI, window,
+// and App effects out; only the immediate scalar fields are represented.
+@derive(Copy, std.Eq)
+priv struct CompileBuildSelectionState {
+    queued: bool,
+    force_next: bool,
+    outcome_present: bool,
+    generation: u64,
+}
+
+@derive(Copy, std.Eq)
+priv struct CompileBuildSelectionUpdate {
+    force: bool,
+    save_pending_error: bool,
+}
+
+priv fn compile_start_queued_build_selection_update(
+    mut state: CompileBuildSelectionState,
+    has_edits: bool
+) -> CompileBuildSelectionUpdate {
+    state.queued = false
+    let force = std.mem.take(mut state.force_next)
+    if has_edits {
+        state.outcome_present = true
+        state.generation = compile_outcome_generation_increment(state.generation)
+    }
+    CompileBuildSelectionUpdate {
+        force: force,
+        save_pending_error: has_edits,
+    }
+}
+
+// Pure data projection of native/src/compile_view.rs build-finished selection gate.
+// Caller-supplied task/selection/id/sequence/queued/outcome/generation state keeps
+// compiler, window, GPUI, painting, PDF, resume-after-write, and App effects out.
+@derive(Copy, std.Eq)
+priv struct CompileBuildFinishedProjection {
+    task_was_present: bool,
+    build_task_present: bool,
+    apply_outcome: bool,
+    outcome_present: bool,
+    generation: u64,
+}
+
+priv fn compile_build_finished_projection(
+    build_task_present: bool,
+    selection_present: bool,
+    project_id_matches: bool,
+    sequence_matches: bool,
+    queued: bool,
+    outcome_present: bool,
+    generation: u64
+) -> CompileBuildFinishedProjection {
+    let apply_outcome: bool = selection_present && project_id_matches
+        && sequence_matches && !queued
+    let projected_outcome: bool = if apply_outcome { true } else { outcome_present }
+    let projected_generation: u64 = if apply_outcome {
+        compile_outcome_generation_increment(generation)
+    } else {
+        generation
+    }
+    CompileBuildFinishedProjection {
+        task_was_present: build_task_present,
+        build_task_present: false,
+        apply_outcome: apply_outcome,
+        outcome_present: projected_outcome,
+        generation: projected_generation,
+    }
+}
+
+// Pure data projection of native/src/compile_view.rs Library::interrupt_build_for_write.
+// Caller-supplied build-task/selection/queued state keeps compiler execution, window,
+// GPUI, and App effects out; only cancellation/queued boolean data is represented.
+@derive(Copy, std.Eq)
+priv struct CompileBuildInterruptProjection {
+    cancel_requested: bool,
+    queue_set: bool,
+    queued: bool,
+}
+
+priv fn compile_interrupt_build_for_write_projection(
+    build_task_present: bool,
+    selection_present: bool,
+    queued: bool
+) -> CompileBuildInterruptProjection {
+    let queue_set: bool = build_task_present && selection_present
+    CompileBuildInterruptProjection {
+        cancel_requested: build_task_present,
+        queue_set: queue_set,
+        queued: if queue_set { true } else { queued },
+    }
+}
+
+// Pure data projection of native/src/compile_view.rs Library::stop_build.
+// Caller-supplied build-task/sync-task/selection/queued/force state keeps compiler
+// execution, window, GPUI, and App effects out; only cancellation/queued/force
+// boolean data is represented.
+@derive(Copy, std.Eq)
+priv struct CompileBuildStopProjection {
+    build_cancel_requested: bool,
+    sync_cancel_requested: bool,
+    selection_cleared: bool,
+    queued: bool,
+    force_next: bool,
+}
+
+priv fn compile_stop_build_projection(
+    build_task_present: bool,
+    sync_task_present: bool,
+    selection_present: bool,
+    queued: bool,
+    force_next: bool
+) -> CompileBuildStopProjection {
+    let selection_cleared: bool = selection_present
+    CompileBuildStopProjection {
+        build_cancel_requested: build_task_present,
+        sync_cancel_requested: sync_task_present,
+        selection_cleared: selection_cleared,
+        queued: if selection_cleared { false } else { queued },
+        force_next: if selection_cleared { false } else { force_next },
+    }
+}
+
+// Pure data projection of native/src/compile_view.rs Library::hold_test_build scalar state.
+// The selected build is a native unwrap precondition, not a gate. Caller-supplied
+// queued/build-task state keeps compiler/task execution, window, GPUI, and App effects
+// out; only scalar presence/initial-value data is represented.
+@derive(Copy, std.Eq)
+priv struct CompileHoldTestBuildProjection {
+    prior_queued: bool,
+    prior_build_task_present: bool,
+    queued: bool,
+    build_task_present: bool,
+    cancel_initial: bool,
+    finished_present: bool,
+    release_present: bool,
+}
+
+priv fn compile_hold_test_build_projection(
+    queued: bool,
+    build_task_present: bool
+) -> CompileHoldTestBuildProjection {
+    CompileHoldTestBuildProjection {
+        prior_queued: queued,
+        prior_build_task_present: build_task_present,
+        queued: false,
+        build_task_present: true,
+        cancel_initial: false,
+        finished_present: true,
+        release_present: true,
+    }
+}
+
+// Pure data projection of native/src/compile_view.rs Library::request_build branch gate.
+// Caller-supplied build-task/selection state keeps stop/invalidate/force/flush/start,
+// compiler, window, GPUI, App, and notification effects out; only branch selection
+// is represented.
+@derive(Copy, std.Eq)
+priv enum CompileRequestBuildBranch {
+    Stop,
+    Selection,
+    Idle,
+}
+
+priv fn compile_request_build_branch_projection(
+    build_task_present: bool,
+    selection_present: bool
+) -> CompileRequestBuildBranch {
+    if build_task_present { return .Stop }
+    if selection_present { return .Selection }
+    .Idle
+}

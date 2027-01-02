@@ -1,0 +1,40 @@
+namespace refract
+
+test "theme segments use light dark system order and clamp indices" {
+    assert theme_preference_index(.Light) == 0
+    assert theme_preference_index(.Dark) == 1
+    assert theme_preference_index(.System) == 2
+    assert theme_preference_from_index(0) is .Light
+    assert theme_preference_from_index(1) is .Dark
+    assert theme_preference_from_index(2) is .System
+    assert theme_preference_from_index(99) is .System
+}
+
+test "theme segments cycle forward and backward" {
+    assert theme_preference_shifted(.Light, true) is .Dark
+    assert theme_preference_shifted(.Dark, true) is .System
+    assert theme_preference_shifted(.System, true) is .Light
+    assert theme_preference_shifted(.Light, false) is .System
+    assert theme_preference_shifted(.Dark, false) is .Light
+    assert theme_preference_shifted(.System, false) is .Dark
+}
+
+test "theme labels and system detection match the native segments" {
+    assert theme_preference_label(.Light) == "Light"
+    assert theme_preference_label(.Dark) == "Dark"
+    assert theme_preference_label(.System) == "Follow system"
+    assert !theme_preference_is_system(.Light)
+    assert !theme_preference_is_system(.Dark)
+    assert theme_preference_is_system(.System)
+}
+
+test "theme darkness resolves only system preferences against the OS" {
+    assert theme_preference_resolved_dark(.System, true)
+    assert !theme_preference_resolved_dark(.System, false)
+    assert !theme_preference_resolved_dark(.Light, true)
+    assert theme_preference_resolved_dark(.Dark, false)
+    assert theme_preference_resolved_dark(.Dark, true)
+    assert theme_preference_explicit_dark(.Light) is .Some(false)
+    assert theme_preference_explicit_dark(.Dark) is .Some(true)
+    assert theme_preference_explicit_dark(.System) is .None
+}

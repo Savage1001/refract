@@ -1,0 +1,111 @@
+namespace refract
+
+priv const CHAT_FIRST: str = "default"
+priv const CHAT_SECOND: str = "b3b9ffb5-13c0-4d22-b427-54520347684a"
+priv const CHAT_THIRD: str = "b3b9ffb5-13c0-4d22-b427-54520347684b"
+
+priv fn conversation_test_empty_draft() -> ConversationDraft {
+    ConversationDraft { text: "", attachments: [], provider: .None }
+}
+
+priv fn conversation_test_empty_summary() -> ConversationSummary {
+    ConversationSummary { id: "", title: "" }
+}
+
+priv fn conversation_test_summary_base(history: ConversationHistory, id: str, draft: ConversationDraft, activity: Option<u64>) -> ConversationSummary {
+    conversation_summary_base(history, id, draft, activity)?? conversation_test_empty_summary()
+}
+
+priv fn conversation_test_row(id: str, pin: Option<u64>, recent: Option<u64>, preview: Option<str>, activity: Option<u64>) -> ConversationSummary {
+    ConversationSummary {
+        id: id.clone(),
+        title: "",
+        last_activity: activity,
+        pin_order: pin,
+        recent_order: recent,
+        draft_preview: preview.clone(),
+    }
+}
+
+test "defaults history and parses only known providers" {
+    let history = conversation_history_default()
+    assert history.messages.len() == 0 && history.title.is_none() && history.provider.is_none()
+    let codex = conversation_provider_parse("codex")
+    assert codex is .Some(provider) && provider == .Codex
+    let opencode = conversation_provider_parse("opencode")
+    assert opencode is .Some(provider) && provider == .OpenCode
+    let antigravity = conversation_provider_parse("antigravity")
+    assert antigravity is .Some(provider) && provider == .Antigravity
+    assert conversation_provider_parse("unknown").is_none()
+}
+
+test "filters empty summaries and derives default titles previews and providers" {
+    assert conversation_summary_base(conversation_history_default(), "default", conversation_test_empty_draft(), .None).is_none()
+    let draft = ConversationDraft { text: "Unsent\nfollow-up", attachments: [], provider: .Some("opencode") }
+    let row = conversation_test_summary_base(conversation_history_default(), "default", draft, .Some(10))
+    assert row.title == "Chat"
+    assert row.draft_preview is .Some(preview) && preview == "Unsent follow-up"
+    assert row.provider is .Some(provider) && provider == .OpenCode
+    assert row.last_activity is .Some(activity) && activity == 10
+    let history = ConversationHistory { provider: .Some("codex"), messages: [ConversationMessage { role: .User, text: "Explain" }] }
+    let named = conversation_test_summary_base(history, CHAT_SECOND, conversation_test_empty_draft(), .None)
+    assert named.title == "Explain"
+    assert named.provider is .Some(provider) && provider == .Codex
+    assert named.draft_preview.is_none()
+    let empty_user = ConversationHistory { messages: [ConversationMessage { role: .User, text: "" }] }
+    let fallback = conversation_test_summary_base(empty_user, CHAT_SECOND, conversation_test_empty_draft(), .None)
+    assert fallback.title == "New chat"
+}
+
+test "takes title characters while their UTF-16 count stays within fifty" {
+    let history = ConversationHistory { messages: [ConversationMessage { role: .User, text: std.text.repeat("🙂", 51) }] }
+    let row = conversation_test_summary_base(history, CHAT_SECOND, conversation_test_empty_draft(), .None)
+    assert utf16_len(row.title) == 50
+    assert row.title == std.text.repeat("🙂", 25)
+}
+
+test "applies sidebar positions and merges opened activity by maximum" {
+    let sidebar = ChatSidebar {
+        pinned: [CHAT_SECOND, CHAT_THIRD, CHAT_FIRST],
+        recent: [CHAT_FIRST, CHAT_SECOND],
+        opened: std.Map<str, u64>.new(),
+    }
+    sidebar.opened.insert_str_view(CHAT_FIRST, 100)
+    sidebar.opened.insert_str_view(CHAT_SECOND, 200)
+    let first = conversation_test_row(CHAT_FIRST, .None, .None, .None, .Some(100))
+    let second = conversation_test_row(CHAT_SECOND, .None, .None, .None, .Some(150))
+    let third = conversation_test_row(CHAT_THIRD, .None, .None, .None, .Some(300))
+    chat_sidebar_apply(sidebar, mut first)
+    chat_sidebar_apply(sidebar, mut second)
+    chat_sidebar_apply(sidebar, mut third)
+    assert first.pin_order is .Some(index) && index == 2
+    assert second.pin_order is .Some(index) && index == 0
+    assert third.pin_order is .Some(index) && index == 1
+    assert first.recent_order is .Some(index) && index == 0
+    assert second.recent_order is .Some(index) && index == 1
+    assert third.recent_order.is_none()
+    assert first.last_activity is .Some(activity) && activity == 100
+    assert second.last_activity is .Some(activity) && activity == 200
+    assert third.last_activity is .Some(activity) && activity == 300
+}
+
+test "sorts pinned recent and reverse activity keys" {
+    let activity_rows: Vec<ConversationSummary> = [
+        conversation_test_row("new", .None, .None, .None, .Some(100)),
+        conversation_test_row("old", .None, .None, .None, .Some(200)),
+        conversation_test_row("none", .None, .None, .None, .None),
+    ]
+    conversation_sort_summaries(mut activity_rows)
+    assert activity_rows[0].id == "old" && activity_rows[1].id == "new" && activity_rows[2].id == "none"
+    let order_rows: Vec<ConversationSummary> = [
+        conversation_test_row("pinned-last", .Some(1), .None, .None, .None),
+        conversation_test_row("pinned-first", .Some(0), .None, .None, .None),
+        conversation_test_row("unpinned", .None, .Some(0), .None, .None),
+        conversation_test_row("draft", .None, .Some(0), .Some("preview"), .None),
+    ]
+    conversation_sort_summaries(mut order_rows)
+    assert order_rows[0].id == "pinned-first"
+    assert order_rows[1].id == "pinned-last"
+    assert order_rows[2].id == "draft"
+    assert order_rows[3].id == "unpinned"
+}

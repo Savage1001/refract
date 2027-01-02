@@ -1,0 +1,83 @@
+namespace refract
+
+priv fn synctex_test_word(text: str, start: u64, end: u64) -> PdfWord {
+    PdfWord { text: text.clone(), start: start, end: end }
+}
+
+priv fn synctex_test_hit(words: Vec<str>, clicked: u64) -> PdfTextHit {
+    PdfTextHit { words: words.clone(), clicked: clicked }
+}
+
+test "ports SyncTeX readiness and button gates" {
+    assert synctex_start_gate(false, false, true, true)
+    assert !synctex_start_gate(true, false, true, true)
+    assert !synctex_start_gate(false, true, true, true)
+    assert !synctex_start_gate(false, false, false, true)
+    assert !synctex_start_gate(false, false, true, false)
+    assert synctex_show_in_pdf_enabled(true, true, true, false)
+    assert !synctex_show_in_pdf_enabled(false, true, true, false)
+    assert !synctex_show_in_pdf_enabled(true, false, true, false)
+    assert !synctex_show_in_pdf_enabled(true, true, false, false)
+    assert !synctex_show_in_pdf_enabled(true, true, true, true)
+    assert synctex_button_key_action(true, "enter") is .Forward
+    assert synctex_button_key_action(true, "space") is .Forward
+    assert synctex_button_key_action(true, "escape") is .Ignore
+    assert synctex_button_key_action(false, "enter") is .Ignore
+}
+
+test "ports SyncTeX line offsets and source projections" {
+    assert synctex_forward_line(4) == 5
+    assert synctex_forward_line(4294967295) == 4294967295
+    assert synctex_source_line(0).is_none()
+    assert synctex_source_line(1) is .Some(line) && line == 0
+    assert synctex_source_line(3) is .Some(line) && line == 2
+    let text = "first\nsecond\nthird"
+    let second = synctex_source_offset(text, 2)
+    assert second is .Some(bound) && bound.0 == 6 && bound.1 == "second"
+    let third = synctex_source_offset(text, 3)
+    assert third is .Some(bound) && bound.0 == 13 && bound.1 == "third"
+    assert synctex_source_offset(text, 4).is_none()
+    assert synctex_source_offset(text, 0).is_none()
+    let caret = synctex_source_projection("first\nsecond", 2, .None, [])
+    assert caret is .Caret(value) && value.line == 1
+    assert synctex_source_projection("first\nsecond", 0, .None, []) is .Invalid
+    assert synctex_source_projection("first\nsecond", 4, .None, []) is .Invalid
+    let hit = synctex_test_hit(["Text", "selection"], 0)
+    let words: Vec<PdfWord> = [
+        synctex_test_word("Text", 0, 4),
+        synctex_test_word("elsewhere", 5, 14),
+        synctex_test_word("then", 16, 20),
+        synctex_test_word("Text", 21, 25),
+        synctex_test_word("selection", 26, 35),
+    ]
+    let selected = synctex_source_projection("Text elsewhere, then Text selection", 1, .Some(hit), words)
+    assert selected is .Selection(value) && value.start == 21 && value.end == 25
+    let missing = synctex_test_hit(["Text"], 99)
+    let fallback = synctex_source_projection("Text", 1, .Some(missing), [])
+    assert fallback is .Caret(value) && value.line == 0
+}
+
+test "ports SyncTeX result gates, errors, and source-jump state" {
+    assert synctex_result_gate(true, true, true, false, false, false)
+    assert !synctex_result_gate(false, true, true, false, false, false)
+    assert !synctex_result_gate(true, false, true, false, false, false)
+    assert !synctex_result_gate(true, true, false, false, false, false)
+    assert !synctex_result_gate(true, true, true, true, false, false)
+    assert !synctex_result_gate(true, true, true, false, true, false)
+    assert synctex_result_gate(true, true, true, false, true, true)
+    assert synctex_error_message(true, "disk") == "Couldn’t find source in PDF. disk"
+    assert synctex_error_message(false, "disk") == "Couldn’t find PDF source. disk"
+    assert synctex_error_projection(true, true, "disk").is_none()
+    let reported = synctex_error_projection(false, true, "disk")
+    assert reported is .Some(message) && message == "Couldn’t find source in PDF. disk"
+    let active = synctex_pdf_projection(true, true)
+    assert active is .Some(value) && !value.pending_reveal && value.reveal_preview
+    let inactive = synctex_pdf_projection(true, false)
+    assert inactive is .Some(value) && value.pending_reveal && !value.reveal_preview
+    assert synctex_pdf_projection(false, true).is_none()
+    assert synctex_source_jump_projection(false, true, false, false) is .Pending
+    assert synctex_source_jump_projection(false, false, false, false) is .NoSelection
+    assert synctex_source_jump_projection(true, true, true, true) is .Select
+    assert synctex_source_jump_projection(true, true, false, true) is .Pending
+    assert synctex_source_jump_projection(true, false, true, true) is .NoSelection
+}

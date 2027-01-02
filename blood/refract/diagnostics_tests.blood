@@ -1,0 +1,66 @@
+namespace refract
+
+priv fn diagnostic_is(line: str, expected: DiagnosticLevel) -> bool {
+    let actual = diagnostic_level(line)
+    if actual is .Some(actual) { return actual == expected }
+    false
+}
+
+priv fn source_is(line: str, file: str, number: u64) -> bool {
+    let actual = diagnostic_source(line)
+    if actual is .Some(actual) { return actual.file == file && actual.line == number }
+    false
+}
+
+test "finds TeX errors and warnings and limits source links to project paths" {
+    let line = r#".\chapters\résumé.tex:24: Undefined control sequence."#
+    assert diagnostic_is(line, .Error)
+    assert source_is(line, "chapters/résumé.tex", 24)
+    assert diagnostic_source(r#"./../outside.tex:12: Invalid input"#).is_none()
+    assert diagnostic_source(r#"./sections/.internal.tex:1: Error"#).is_none()
+    assert diagnostic_is("! LaTeX Error: File not found.", .Error)
+    assert diagnostic_is("driver: error", .Error)
+    assert diagnostic_is("Package foo Warning: Re-run.", .Warning)
+    assert diagnostic_level("Output written on main.pdf.").is_none()
+}
+
+test "classifies warnings before file line errors" {
+    let line = "./main.tex:12: Package hyperref Warning: Token not allowed"
+    assert diagnostic_is(line, .Warning)
+    assert source_is(line, "main.tex", 12)
+    assert diagnostic_is("./main.tex:12: LaTeX Warning: Reference undefined.", .Warning)
+    assert diagnostic_is("LaTeX Warning: Label 'sec:error' multiply defined.", .Warning)
+    assert diagnostic_is("Package foo Warning: error recovery active", .Warning)
+    assert diagnostic_is(r#"Overfull \hbox (12.0pt too wide) in paragraph at lines 3--4"#, .Warning)
+    assert diagnostic_is("WARN - Biber could not find an entry.", .Warning)
+}
+
+test "keeps box and backend warnings as warnings" {
+    let lines: Vec<str> = [
+        r#"Overfull \vbox (10.0pt too high)"#,
+        r#"Underfull \vbox (badness 10000)"#,
+        "pdfTeX warning (ext4): destination with the same identifier (dest) has been already used, duplicate ignored",
+        "LuaTeX warning (pdf backend): ignoring duplicate destination",
+    ]
+    for line in lines {
+        assert diagnostic_is(line, .Warning)
+    }
+}
+
+test "rejects unprefixed prefixes without a TeX extension" {
+    let lines: Vec<str> = ["12:34:56", "token:12: something", "bibtex:12: message"]
+    for line in lines {
+        assert diagnostic_source(line).is_none()
+        assert diagnostic_level(line).is_none()
+    }
+}
+
+test "parses bare relative sources and rejects non paths" {
+    let line = "chapters/intro.tex:42: Undefined control sequence."
+    assert diagnostic_is(line, .Error)
+    assert source_is(line, "chapters/intro.tex", 42)
+    assert source_is("main.tex:7: Missing $ inserted.", "main.tex", 7)
+    assert diagnostic_source(r#"C:\temp\main.tex:10: Error"#).is_none()
+    assert diagnostic_source(r#"./../outside.tex:12: Error"#).is_none()
+    assert diagnostic_source("Package foo:12: Re-run.").is_none()
+}

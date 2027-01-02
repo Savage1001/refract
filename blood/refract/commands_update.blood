@@ -1,0 +1,41 @@
+namespace refract
+
+// Pure in-memory projection of native/src/commands_view.rs update_commands.
+// Editor/window mutation, scrolling, deferred actions, and file I/O are not implied.
+@derive(Copy, std.Eq)
+priv struct CommandsUpdateProjection {
+    range: (u64, u64),
+    item_count: u64,
+    selected: u64,
+    caret: u64,
+    from_toolbar: bool,
+}
+
+priv fn commands_update_projection(
+    has_suggestions: bool,
+    selection_empty: bool,
+    suggestions: LatexSuggestions,
+    line_start: u64,
+    open: bool,
+    previous_selected: u64,
+    previous_present: bool,
+    previous_from_toolbar: bool,
+    caret: u64
+) -> Option<CommandsUpdateProjection> {
+    if !has_suggestions || !selection_empty || suggestions.items.len() == 0 { return .None }
+    let selected = if open {
+        0
+    } else if previous_present {
+        let last = suggestions.items.len() - 1
+        if previous_selected > last { last } else { previous_selected }
+    } else {
+        0
+    }
+    .Some(CommandsUpdateProjection {
+        range: (suggestions.range.0 + line_start, suggestions.range.1 + line_start),
+        item_count: suggestions.items.len(),
+        selected: selected,
+        caret: caret,
+        from_toolbar: !open && previous_present && previous_from_toolbar,
+    })
+}

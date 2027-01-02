@@ -1,0 +1,169 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum Pane {
+    Agent,
+    Editor,
+    Preview,
+}
+
+@derive(Copy, std.Eq)
+priv enum Divider {
+    Sidebar,
+    Editor,
+    Chat,
+}
+
+@derive(Copy, std.Eq)
+priv struct PaneVisibility {
+    agent: bool = true,
+    editor: bool = true,
+    preview: bool = true,
+}
+
+@derive(Copy, std.Eq)
+priv struct WorkspaceLayout {
+    panes: PaneVisibility,
+    sidebar_collapsed: bool,
+    compact_preview: bool,
+    sidebar_width: Option<f32>,
+    editor_width: Option<f32>,
+    chat_height: Option<f32>,
+}
+
+priv const WORKSPACE_COMPACT_WIDTH: f32 = 1200.0
+priv const WORKSPACE_MIN_EDITOR_WIDTH: f32 = 300.0
+priv const WORKSPACE_PDF_CLEARANCE: f32 = 292.0
+
+priv fn workspace_panes_default() -> PaneVisibility {
+    PaneVisibility { agent: true, editor: true, preview: true }
+}
+
+priv fn workspace_layout_default() -> WorkspaceLayout {
+    WorkspaceLayout {
+        panes: workspace_panes_default(),
+        sidebar_collapsed: false,
+        compact_preview: false,
+        sidebar_width: .None,
+        editor_width: .None,
+        chat_height: .None,
+    }
+}
+
+priv fn workspace_pane_set(mut panes: PaneVisibility, pane: Pane, visible: bool) {
+    if pane is .Agent { panes.agent = visible }
+    else if pane is .Editor { panes.editor = visible }
+    else { panes.preview = visible }
+}
+
+priv fn workspace_pane_contains(panes: PaneVisibility, pane: Pane) -> bool {
+    if pane is .Agent { return panes.agent }
+    if pane is .Editor { return panes.editor }
+    return panes.preview
+}
+
+priv fn workspace_restore_editor_if_empty(mut panes: PaneVisibility) {
+    if !panes.agent && !panes.editor && !panes.preview { panes.editor = true }
+}
+
+priv fn workspace_layout_compact(width: f32) -> bool {
+    width <= WORKSPACE_COMPACT_WIDTH
+}
+
+priv fn workspace_layout_visible(layout: WorkspaceLayout, width: f32) -> PaneVisibility {
+    if !workspace_layout_compact(width) { return layout.panes }
+    if layout.compact_preview {
+        return PaneVisibility { agent: false, editor: false, preview: true }
+    }
+    PaneVisibility {
+        agent: layout.panes.agent,
+        editor: layout.panes.editor,
+        preview: layout.panes.preview && !layout.panes.editor && !layout.panes.agent,
+    }
+}
+
+priv fn workspace_layout_toggle(mut layout: WorkspaceLayout, pane: Pane, width: f32, displayed: PaneVisibility) {
+    if workspace_layout_compact(width)
+        && (layout.compact_preview || ((pane is .Preview) && (layout.panes.editor || layout.panes.agent)))
+    {
+        layout.compact_preview = (pane is .Preview) && !workspace_pane_contains(displayed, .Preview)
+        if !(pane is .Preview) { workspace_pane_set(mut layout.panes, pane, true) }
+    } else {
+        workspace_pane_set(mut layout.panes, pane, !workspace_pane_contains(displayed, pane))
+        workspace_restore_editor_if_empty(mut layout.panes)
+    }
+}
+
+priv fn workspace_layout_reveal(mut layout: WorkspaceLayout, pane: Pane, width: f32) {
+    if pane is .Preview {
+        if workspace_layout_compact(width) { layout.compact_preview = true }
+        else { layout.panes.preview = true }
+    } else {
+        layout.compact_preview = false
+        workspace_pane_set(mut layout.panes, pane, true)
+    }
+}
+
+priv fn workspace_layout_expand_chat(mut layout: WorkspaceLayout, expanded: bool) {
+    layout.panes.agent = true
+    layout.panes.editor = !expanded
+}
+
+priv fn workspace_sidebar_width(layout: WorkspaceLayout, viewport: f32) -> f32 {
+    if layout.sidebar_collapsed { return 56.0 }
+    workspace_expanded_sidebar_width(layout, viewport)
+}
+
+priv fn workspace_expanded_sidebar_width(layout: WorkspaceLayout, viewport: f32) -> f32 {
+    let default: f32 = if viewport <= 800.0 { 180.0 } else if workspace_layout_compact(viewport) { 210.0 } else { 232.0 }
+    let minimum = std.f32.min(150.0, std.f32.max(viewport, 0.0))
+    let maximum = std.f32.max(std.f32.floor(viewport * 0.4), minimum)
+    let stored: f32 = default
+    if layout.sidebar_width is .Some(width) { stored = width }
+    std.f32.clamp(stored, minimum, maximum)
+}
+
+priv fn workspace_editor_width(layout: WorkspaceLayout, viewport: f32) -> f32 {
+    workspace_editor_width_at_sidebar(layout, viewport, workspace_sidebar_width(layout, viewport))
+}
+
+priv fn workspace_editor_width_at_sidebar(layout: WorkspaceLayout, viewport: f32, sidebar: f32) -> f32 {
+    let width = viewport - sidebar
+    let minimum = std.f32.min(WORKSPACE_MIN_EDITOR_WIDTH, std.f32.max(width, 0.0))
+    let maximum = std.f32.max(width - WORKSPACE_PDF_CLEARANCE, minimum)
+    let stored: f32 = width * 0.5
+    if layout.editor_width is .Some(value) { stored = value }
+    std.f32.clamp(stored, minimum, maximum)
+}
+
+priv fn workspace_chat_min_height(height: f32) -> f32 {
+    let minimum: f32 = if height <= 720.0 { 190.0 } else { 220.0 }
+    std.f32.min(minimum, std.f32.max(height - 100.0, 0.0))
+}
+
+priv fn workspace_chat_height(layout: WorkspaceLayout, width: f32, height: f32, has_messages: bool) -> f32 {
+    let minimum = workspace_chat_min_height(height)
+    let fraction: f32 = if workspace_layout_compact(width) { 0.55 } else { 0.65 }
+    let maximum = std.f32.max(height * fraction, minimum)
+    let default: f32 = if has_messages { 380.0 } else if height <= 720.0 { 235.0 } else if workspace_layout_compact(width) { 260.0 } else { 280.0 }
+    let stored: f32 = default
+    if layout.chat_height is .Some(value) { stored = value }
+    std.f32.clamp(stored, minimum, maximum)
+}
+
+priv fn workspace_resize(mut layout: WorkspaceLayout, divider: Divider, length: f32, viewport: f32) {
+    if divider is .Sidebar {
+        let minimum = std.f32.min(150.0, std.f32.max(viewport, 0.0))
+        let maximum = std.f32.max(std.f32.floor(viewport * 0.4), minimum)
+        layout.sidebar_width = .Some(std.f32.clamp(length, minimum, maximum))
+    } else if divider is .Editor {
+        let available = viewport - workspace_sidebar_width(layout, viewport)
+        let minimum = std.f32.min(WORKSPACE_MIN_EDITOR_WIDTH, std.f32.max(available, 0.0))
+        let maximum = std.f32.max(available - WORKSPACE_PDF_CLEARANCE, minimum)
+        layout.editor_width = .Some(std.f32.clamp(length, minimum, maximum))
+    } else {
+        let minimum = workspace_chat_min_height(viewport)
+        let maximum = std.f32.max(viewport - 100.0, minimum)
+        layout.chat_height = .Some(std.f32.clamp(length, minimum, maximum))
+    }
+}

@@ -1,0 +1,27 @@
+namespace refract
+
+test "ports commands toggle and input routing" {
+    assert commands_toggle_projection(true, true, false, false, true) is .Dismiss
+    assert commands_toggle_projection(false, false, false, false, true) is .Open
+    assert commands_toggle_projection(false, false, true, false, true) is .Unavailable
+    assert commands_toggle_projection(false, false, false, true, true) is .Unavailable
+    assert commands_toggle_projection(false, false, false, false, false) is .Unavailable
+    assert commands_input_projection(false, true, false, true) is .Ignore
+    assert commands_input_projection(true, false, true, true) is .Dismiss
+    assert commands_input_projection(true, true, false, true) is .Update
+    assert commands_input_projection(true, true, false, false) is .ChangeOnly
+    assert commands_input_projection(true, false, false, true) is .Idle
+}
+
+test "ports commands escape and tab routing" {
+    assert commands_escape_projection(true, true, true) is .Marked
+    assert commands_escape_projection(false, true, true) is .CloseCommands
+    assert commands_escape_projection(false, false, true) is .LeaveOnTabAndCloseFind
+    assert commands_escape_projection(false, false, false) is .LeaveOnTab
+    assert commands_tab_projection(true, true, false, true, false, false) is .Accept
+    assert commands_tab_projection(false, true, false, true, false, false) is .LeaveForward
+    assert commands_tab_projection(false, true, true, true, false, false) is .LeaveBackward
+    assert commands_tab_projection(false, false, false, true, false, false) is .Indent
+    assert commands_tab_projection(false, false, false, true, true, false) is .IndentBlocked
+    assert commands_tab_projection(false, false, false, false, false, false) is .Idle
+}

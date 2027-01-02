@@ -1,0 +1,38 @@
+namespace refract
+
+// Pure in-memory projection of native/src/editor_find_view.rs single replace_find.
+// Editor replacement, cache invalidation, navigation, windows, and file I/O are not implied.
+priv struct EditorFindSingleReplaceProjection {
+    new_text: str,
+    new_matches: Vec<EditorFindRange>,
+}
+
+priv fn editor_find_single_replace_projection(
+    query: EditorFindQuery,
+    content: str,
+    replacement: str,
+    selection: EditorFindRange
+) -> Option<EditorFindSingleReplaceProjection> {
+    let matches = editor_find_collect_matches(query, content)
+    let results = editor_find_in_matches(matches.view_of(), .Selection { range: selection }, false)
+    if results.current is .None { return .None }
+    let prefix = std.text.get_view(content, 0, selection.start)
+    let suffix = std.text.get_view(content, selection.end, content.len())
+    let new_text: str = ""
+    if prefix is .Some(text) {
+        new_text.push(text.to_owned())
+    } else {
+        return .None
+    }
+    new_text.push(replacement)
+    if suffix is .Some(text) {
+        new_text.push(text.to_owned())
+    } else {
+        return .None
+    }
+    let new_matches = editor_find_collect_matches(query, new_text)
+    .Some(EditorFindSingleReplaceProjection {
+        new_text: new_text,
+        new_matches: new_matches,
+    })
+}

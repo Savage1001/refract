@@ -1,0 +1,1810 @@
+namespace refract
+
+// Pure in-memory projection of native/src/write_lane.rs.
+// Boolean fields represent task presence, queue non-emptiness, and draft/dialog presence.
+// No GPUI tasks, windows, filesystem saves, or persisted I/O are implied.
+@derive(Copy, std.Eq)
+priv struct WriteLaneState {
+    save_task: bool = false,
+    build_task: bool = false,
+    snapshot_task: bool = false,
+    restore_task: bool = false,
+    comment_write_task: bool = false,
+    entry_write_task: bool = false,
+    project_rename_task: bool = false,
+    sync_task: bool = false,
+    save_queue_present: bool = false,
+    discard_prompt: bool = false,
+    project_action_prompt: bool = false,
+    rename_draft: bool = false,
+    entry_draft: bool = false,
+    move_draft: bool = false,
+    entry_delete_prompt: bool = false,
+    deleted_files_dialog: bool = false,
+    deleted_projects_dialog: bool = false,
+}
+
+priv const WRITE_LANE_SAVE_TASK: u16 = 1
+priv const WRITE_LANE_BUILD_TASK: u16 = 2
+priv const WRITE_LANE_SNAPSHOT_TASK: u16 = 4
+priv const WRITE_LANE_RESTORE_TASK: u16 = 8
+priv const WRITE_LANE_COMMENT_WRITE_TASK: u16 = 16
+priv const WRITE_LANE_ENTRY_WRITE_TASK: u16 = 32
+priv const WRITE_LANE_PROJECT_RENAME_TASK: u16 = 64
+priv const WRITE_LANE_SYNC_TASK: u16 = 128
+priv const WRITE_LANE_SAVE_QUEUE: u16 = 256
+priv const WRITE_LANE_DISCARD_PROMPT: u16 = 512
+priv const WRITE_LANE_DRAFTS: u16 = 1024
+
+// Distinct bits make addition equivalent to the native bitwise-OR composition.
+priv const WRITE_LANE_ENTRY_READY: u16 = WRITE_LANE_SAVE_TASK + WRITE_LANE_SYNC_TASK
+    + WRITE_LANE_RESTORE_TASK + WRITE_LANE_COMMENT_WRITE_TASK
+    + WRITE_LANE_PROJECT_RENAME_TASK + WRITE_LANE_ENTRY_WRITE_TASK
+    + WRITE_LANE_SAVE_QUEUE + WRITE_LANE_SNAPSHOT_TASK + WRITE_LANE_DISCARD_PROMPT
+priv const WRITE_LANE_ENTRY_IDLE: u16 = WRITE_LANE_ENTRY_READY + WRITE_LANE_DRAFTS
+priv const WRITE_LANE_PROJECT_READY: u16 = WRITE_LANE_ENTRY_READY + WRITE_LANE_BUILD_TASK
+priv const WRITE_LANE_PROJECT_IDLE: u16 = WRITE_LANE_ENTRY_IDLE + WRITE_LANE_BUILD_TASK
+priv const WRITE_LANE_SAVE_SNAPSHOT: u16 = WRITE_LANE_SAVE_TASK + WRITE_LANE_BUILD_TASK
+    + WRITE_LANE_SNAPSHOT_TASK + WRITE_LANE_RESTORE_TASK
+    + WRITE_LANE_COMMENT_WRITE_TASK + WRITE_LANE_ENTRY_WRITE_TASK
+priv const WRITE_LANE_NAVIGATION: u16 = WRITE_LANE_SAVE_TASK + WRITE_LANE_BUILD_TASK
+    + WRITE_LANE_SYNC_TASK + WRITE_LANE_SNAPSHOT_TASK + WRITE_LANE_RESTORE_TASK
+    + WRITE_LANE_COMMENT_WRITE_TASK + WRITE_LANE_PROJECT_RENAME_TASK
+    + WRITE_LANE_ENTRY_WRITE_TASK
+priv const WRITE_LANE_NAVIGATION_QUEUE: u16 = WRITE_LANE_SAVE_TASK + WRITE_LANE_SAVE_QUEUE
+    + WRITE_LANE_RESTORE_TASK + WRITE_LANE_COMMENT_WRITE_TASK
+    + WRITE_LANE_PROJECT_RENAME_TASK + WRITE_LANE_ENTRY_WRITE_TASK
+priv const WRITE_LANE_DRAFTS_ONLY: u16 = WRITE_LANE_DRAFTS
+
+priv fn write_lane_state_idle() -> WriteLaneState {
+    WriteLaneState {
+        save_task: false,
+        build_task: false,
+        snapshot_task: false,
+        restore_task: false,
+        comment_write_task: false,
+        entry_write_task: false,
+        project_rename_task: false,
+        sync_task: false,
+        save_queue_present: false,
+        discard_prompt: false,
+        project_action_prompt: false,
+        rename_draft: false,
+        entry_draft: false,
+        move_draft: false,
+        entry_delete_prompt: false,
+        deleted_files_dialog: false,
+        deleted_projects_dialog: false,
+    }
+}
+
+// Query one single-bit participant without requiring unsupported bitwise syntax.
+priv fn write_lane_bit(lane: u16, bit: u64) -> bool {
+    std.u64.bit(lane.to_u64(), bit)
+}
+
+priv fn write_lane_busy(state: WriteLaneState, lane: u16) -> bool {
+    (write_lane_bit(lane, 0) && state.save_task)
+        || (write_lane_bit(lane, 1) && state.build_task)
+        || (write_lane_bit(lane, 2) && state.snapshot_task)
+        || (write_lane_bit(lane, 3) && state.restore_task)
+        || (write_lane_bit(lane, 4) && state.comment_write_task)
+        || (write_lane_bit(lane, 5) && state.entry_write_task)
+        || (write_lane_bit(lane, 6) && state.project_rename_task)
+        || (write_lane_bit(lane, 7) && state.sync_task)
+        || (write_lane_bit(lane, 8) && state.save_queue_present)
+        || (write_lane_bit(lane, 9) && state.discard_prompt)
+        || (write_lane_bit(lane, 10) && (state.rename_draft || state.entry_draft
+            || state.move_draft || state.entry_delete_prompt || state.deleted_files_dialog))
+}
+
+// Pure FIFO navigation queue and exit classification from native/src/write_lane.rs.
+// CloseFile carries the native ProjectFilePath payload as an in-memory string.
+// Path validation, filesystem saves, and actual window teardown are not implied.
+@derive(std.Eq)
+priv enum WriteLaneNavigation {
+    CloseFile(str),
+    Projects,
+    CloseProjectTab,
+    CloseWindow,
+    RestartForUpdate,
+}
+
+priv fn write_lane_is_close_file(navigation: WriteLaneNavigation) -> bool {
+    match navigation {
+        .CloseFile(_) => true,
+        _ => false,
+    }
+}
+
+priv struct WriteLaneNavigationState {
+    pending: Vec<WriteLaneNavigation>,
+    exit_task: bool = false,
+}
+
+priv fn write_lane_navigation_state_idle() -> WriteLaneNavigationState {
+    WriteLaneNavigationState { pending: [], exit_task: false }
+}
+
+priv fn write_lane_queue_navigation(
+    mut state: WriteLaneNavigationState,
+    navigation: WriteLaneNavigation
+) {
+    state.pending.push(navigation.clone())
+}
+
+priv fn write_lane_has_pending_navigation(state: WriteLaneNavigationState) -> bool {
+    !state.pending.is_empty()
+}
+
+priv fn write_lane_navigation_exits(navigation: WriteLaneNavigation) -> bool {
+    navigation is .CloseWindow || navigation is .RestartForUpdate
+}
+
+// Pure projection of native/src/main.rs dispatch_navigation initial guards.
+// The Blocked outcome and window effects are not implied.
+priv fn write_lane_dispatch_guard_projection(
+    state: WriteLaneState,
+    navigation: WriteLaneNavigation
+) -> bool {
+    let drafts_blocked: bool = write_lane_busy(state, WRITE_LANE_DRAFTS_ONLY)
+        || state.deleted_projects_dialog
+    let blocked: bool = state.discard_prompt || state.project_action_prompt
+        || state.entry_delete_prompt
+        || (drafts_blocked && !write_lane_navigation_exits(navigation))
+    return blocked
+}
+
+// Pure projection of native/src/main.rs dispatch_navigation build/sync branch.
+// stop_build and Deferred(navigation) effects are not implied.
+@derive(Copy, std.Eq)
+priv struct WriteLaneDispatchBuildSyncProjection {
+    stop_build: bool,
+    defer_navigation: bool,
+}
+
+priv fn write_lane_dispatch_build_sync_projection(
+    state: WriteLaneState,
+    navigation: WriteLaneNavigation
+) -> WriteLaneDispatchBuildSyncProjection {
+    let close_file = write_lane_is_close_file(navigation)
+    let defer: bool = (state.build_task || state.sync_task) && !close_file
+    return WriteLaneDispatchBuildSyncProjection {
+        stop_build: defer,
+        defer_navigation: defer,
+    }
+}
+
+// Pure projection of native/src/main.rs dispatch_navigation queue/snapshot branches.
+// Caller-supplied readiness/conversation/snapshot state keeps window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneDispatchQueueSnapshotProjection {
+    queue_defer: bool,
+    snapshot_defer: bool,
+    start_snapshot: bool,
+    defer_navigation: bool,
+}
+
+priv fn write_lane_dispatch_queue_snapshot_projection(
+    state: WriteLaneState,
+    navigation: WriteLaneNavigation,
+    ready_to_exit: bool,
+    pending_conversation_changes: bool,
+    snapshot_needed: bool
+) -> WriteLaneDispatchQueueSnapshotProjection {
+    let close_file = write_lane_is_close_file(navigation)
+    let closing_tab = navigation is .CloseProjectTab
+    let queue_defer: bool = write_lane_busy(state, WRITE_LANE_NAVIGATION_QUEUE)
+        || (write_lane_navigation_exits(navigation) && !ready_to_exit)
+        || (closing_tab && pending_conversation_changes)
+    let snapshot_defer: bool = !close_file && (snapshot_needed || state.snapshot_task)
+    return WriteLaneDispatchQueueSnapshotProjection {
+        queue_defer: queue_defer,
+        snapshot_defer: snapshot_defer,
+        start_snapshot: !queue_defer && snapshot_defer,
+        defer_navigation: queue_defer || snapshot_defer,
+    }
+}
+
+// Pure projection of native/src/main.rs dispatch_navigation CloseFile active-turn branch.
+// Caller-supplied turn/unsaved state keeps close_file and window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneDispatchCloseFileProjection {
+    close_file: bool,
+    done: bool,
+}
+
+priv fn write_lane_dispatch_close_file_projection(
+    navigation: WriteLaneNavigation,
+    active_turn: bool,
+    has_unsaved_changes: bool
+) -> WriteLaneDispatchCloseFileProjection {
+    let close: bool = write_lane_is_close_file(navigation) && active_turn && !has_unsaved_changes
+    return WriteLaneDispatchCloseFileProjection { close_file: close, done: close }
+}
+
+// Pure projection of native/src/main.rs dispatch_navigation final unsaved-changes branches.
+// Caller-supplied unsaved/selection state keeps navigate, prompt, and window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneDispatchUnsavedProjection {
+    navigate_done: bool,
+    open_prompt: bool,
+    project_tab_title: bool,
+    done: bool,
+}
+
+priv fn write_lane_dispatch_unsaved_projection(
+    navigation: WriteLaneNavigation,
+    has_unsaved_changes: bool,
+    has_project_selection: bool
+) -> WriteLaneDispatchUnsavedProjection {
+    let navigate: bool = !has_unsaved_changes
+    let prompt: bool = has_unsaved_changes
+    let project_title: bool = prompt && navigation is .CloseProjectTab && has_project_selection
+    return WriteLaneDispatchUnsavedProjection {
+        navigate_done: navigate,
+        open_prompt: prompt,
+        project_tab_title: project_title,
+        done: true,
+    }
+}
+
+// Pure projection of native/src/main.rs discard-prompt completion branches.
+// Caller-supplied discard/save state keeps queue, navigate, close, abort, and window effects out.
+@derive(Copy, std.Eq)
+priv struct WriteLaneDiscardCompletionProjection {
+    clear_prompt: bool,
+    queue_navigation: bool,
+    navigate: bool,
+    finish_close: bool,
+    abort_exit: bool,
+    closed: bool,
+    resume: bool,
+    notify: bool,
+}
+
+priv fn write_lane_discard_completion_projection(
+    navigation: WriteLaneNavigation,
+    should_discard: bool,
+    save_task: bool
+) -> WriteLaneDiscardCompletionProjection {
+    let closing_window = write_lane_navigation_exits(navigation)
+    let closing_tab = navigation is .CloseProjectTab
+    let queue: bool = false
+    let navigate: bool = false
+    let finish_close: bool = false
+    let abort_exit: bool = false
+    let closed: bool = false
+    if should_discard {
+        if save_task {
+            queue = true
+        } else {
+            closed = closing_window
+            navigate = true
+        }
+    } else if closing_tab {
+        finish_close = true
+    } else if closing_window {
+        abort_exit = true
+    }
+    return WriteLaneDiscardCompletionProjection {
+        clear_prompt: true,
+        queue_navigation: queue,
+        navigate: navigate,
+        finish_close: finish_close,
+        abort_exit: abort_exit,
+        closed: closed,
+        resume: !closed,
+        notify: true,
+    }
+}
+
+// Pure projection of native/src/main.rs navigate draft-flush branches.
+// Caller-supplied flush results keep prompt, close, abort, and window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneNavigateDraftProjection {
+    discard_warm_assistant: bool,
+    finish_close_safe: bool,
+    open_prompt: bool,
+    abort_exit: bool,
+    returned: bool,
+}
+
+priv fn write_lane_navigate_draft_projection(
+    navigation: WriteLaneNavigation,
+    flush_saved: bool
+) -> WriteLaneNavigateDraftProjection {
+    let closing_tab = navigation is .CloseProjectTab
+    let close_file = write_lane_is_close_file(navigation)
+    let closing_window = write_lane_navigation_exits(navigation)
+    let discard_warm: bool = false
+    let finish_close: bool = false
+    let open_prompt: bool = false
+    let abort_exit: bool = false
+    let returned: bool = false
+    if closing_tab {
+        if flush_saved {
+            discard_warm = true
+            finish_close = true
+        } else {
+            open_prompt = true
+        }
+        returned = true
+    } else if !close_file && !flush_saved && closing_window {
+        open_prompt = true
+        abort_exit = true
+        returned = true
+    }
+    return WriteLaneNavigateDraftProjection {
+        discard_warm_assistant: discard_warm,
+        finish_close_safe: finish_close,
+        open_prompt: open_prompt,
+        abort_exit: abort_exit,
+        returned: returned,
+    }
+}
+
+// Pure projection of native/src/main.rs navigate exit-persistence enqueue branches.
+// Caller-supplied exit/persistence state keeps enqueue, drain, and window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneExitPersistenceProjection {
+    enqueue_window_state: bool,
+    return_exit_task: bool,
+    defer_teardown: bool,
+}
+
+priv fn write_lane_exit_persistence_projection(
+    navigation: WriteLaneNavigation,
+    exit_task: bool,
+    persistence_idle: bool
+) -> WriteLaneExitPersistenceProjection {
+    let exits = write_lane_navigation_exits(navigation)
+    let enqueue: bool = exits
+    let return_task: bool = exits && exit_task
+    let defer: bool = exits && !exit_task && !persistence_idle
+    return WriteLaneExitPersistenceProjection {
+        enqueue_window_state: enqueue,
+        return_exit_task: return_task,
+        defer_teardown: defer,
+    }
+}
+
+// Pure projection of native/src/main.rs exit-drain blocked-requeue branch.
+// Caller-supplied snapshot/persistence/readiness/unsaved state keeps queue and window effects out.
+@derive(Copy, std.Eq)
+priv struct WriteLaneExitDrainBlockedProjection {
+    blocked: bool,
+    queue_exit: bool,
+    resume: bool,
+    returned: bool,
+}
+
+priv fn write_lane_exit_drain_blocked_projection(
+    state: WriteLaneState,
+    snapshot_needed: bool,
+    persistence_idle: bool,
+    ready_to_exit: bool,
+    discard_confirmed: bool,
+    has_unsaved_changes: bool
+) -> WriteLaneExitDrainBlockedProjection {
+    let blocked: bool = state.discard_prompt || state.project_action_prompt
+        || state.entry_delete_prompt
+        || write_lane_busy(state, WRITE_LANE_NAVIGATION)
+        || write_lane_busy(state, WRITE_LANE_NAVIGATION_QUEUE)
+        || snapshot_needed || !persistence_idle || !ready_to_exit
+        || (!discard_confirmed && has_unsaved_changes)
+    return WriteLaneExitDrainBlockedProjection {
+        blocked: blocked,
+        queue_exit: blocked,
+        resume: blocked,
+        returned: blocked,
+    }
+}
+
+// Pure projection of native/src/main.rs exit-drain draft-flush and completion branches.
+// Caller-supplied flush results keep prompt, window, and update effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneExitDrainDraftProjection {
+    open_prompt: bool,
+    abort_exit: bool,
+    returned: bool,
+    discard_warm_assistant: bool,
+    close_window: bool,
+    restart_update: bool,
+}
+
+priv fn write_lane_exit_drain_draft_projection(
+    navigation: WriteLaneNavigation,
+    flush_saved: bool
+) -> WriteLaneExitDrainDraftProjection {
+    let failed: bool = !flush_saved
+    let close: bool = flush_saved && navigation is .CloseWindow
+    let restart: bool = flush_saved && navigation is .RestartForUpdate
+    return WriteLaneExitDrainDraftProjection {
+        open_prompt: failed,
+        abort_exit: failed,
+        returned: failed,
+        discard_warm_assistant: flush_saved,
+        close_window: close,
+        restart_update: restart,
+    }
+}
+
+// Pure projection of native/src/main.rs exit-drain critical-error branch.
+// Caller-supplied error/tab state keeps drain, abort, resume, and window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneExitDrainCriticalProjection {
+    clear_exit_task: bool,
+    critical_error: bool,
+    active_tab_branch: bool,
+    tab_defer_branch: bool,
+    drain_errors: bool,
+    abort_exit: bool,
+    resume: bool,
+    returned: bool,
+    notify: bool,
+}
+
+priv fn write_lane_exit_drain_critical_projection(
+    serial_changed: bool,
+    has_critical_errors: bool,
+    active_tab: bool,
+    has_tab: bool
+) -> WriteLaneExitDrainCriticalProjection {
+    let critical: bool = serial_changed || has_critical_errors
+    let active_branch: bool = critical && active_tab
+    let tab_branch: bool = critical && !active_tab && has_tab
+    let drain: bool = active_branch || tab_branch
+    return WriteLaneExitDrainCriticalProjection {
+        clear_exit_task: true,
+        critical_error: critical,
+        active_tab_branch: active_branch,
+        tab_defer_branch: tab_branch,
+        drain_errors: drain,
+        abort_exit: drain,
+        resume: critical,
+        returned: critical,
+        notify: critical,
+    }
+}
+
+// Pure projection of native/src/main.rs immediate-exit and navigation action match.
+// CloseFile's path is preserved; window, file, project, and update effects are not implied.
+@derive(std.Eq)
+priv enum WriteLaneNavigateAction {
+    CloseFile(str),
+    ReturnToProjects,
+    RemoveWindow,
+    LaunchUpdate,
+    Unreachable,
+}
+
+@derive(std.Eq)
+priv struct WriteLaneImmediateExitProjection {
+    discard_warm_assistant: bool,
+    action: WriteLaneNavigateAction,
+}
+
+priv fn write_lane_immediate_exit_projection(
+    navigation: WriteLaneNavigation
+) -> WriteLaneImmediateExitProjection {
+    let exits = write_lane_navigation_exits(navigation)
+    let action: WriteLaneNavigateAction = .Unreachable
+    if navigation is .CloseFile(path) {
+        action = .CloseFile(path.clone())
+    } else if navigation is .Projects {
+        action = .ReturnToProjects
+    } else if navigation is .CloseWindow {
+        action = .RemoveWindow
+    } else if navigation is .RestartForUpdate {
+        action = .LaunchUpdate
+    }
+    return WriteLaneImmediateExitProjection {
+        discard_warm_assistant: exits,
+        action: action,
+    }
+}
+
+// Pure projection of native/src/main.rs close_file tab-path matching.
+// The caller supplies in-memory tab paths; no editor, focus, or window effect is implied.
+priv fn write_lane_close_file_tab_index(tabs: Vec<str>, path: str) -> Option<u64> {
+    for index in 0..tabs.len() {
+        if tabs[index] == path { return .Some(index) }
+    }
+    .None
+}
+
+// Pure projection of native/src/main.rs close_file selection and active-file fallback.
+// Removal and fallback are data-only; editor remembering, focus, and window updates are excluded.
+@derive(std.Eq)
+priv struct WriteLaneCloseFileSelectionProjection {
+    found: bool,
+    remove_index: Option<u64>,
+    removed_path: Option<str>,
+    remaining: Vec<str>,
+    active_file_matches: bool,
+    fallback_path: Option<str>,
+    clear_active_file: bool,
+    start_queued_build: bool,
+    notify: bool,
+}
+
+priv fn write_lane_close_file_selection_projection(
+    navigation: WriteLaneNavigation,
+    selection_present: bool,
+    tabs: Vec<str>,
+    active_file: Option<str>,
+    pending_navigation: bool
+) -> WriteLaneCloseFileSelectionProjection {
+    let found: bool = false
+    let remove_index: Option<u64> = .None
+    let removed_path: Option<str> = .None
+    let remaining: Vec<str> = tabs.clone()
+    let active_match: bool = false
+    let fallback_path: Option<str> = .None
+    let clear_active: bool = false
+    if selection_present && navigation is .CloseFile(path) {
+        let index = write_lane_close_file_tab_index(tabs, path)
+        if index is .Some(index) {
+            found = true
+            remove_index = .Some(index)
+            removed_path = .Some(tabs[index].clone())
+            let before: Vec<str> = tabs.slice(0, index)
+            let after: Vec<str> = tabs.slice(index + 1, tabs.len())
+            remaining = before
+            for remaining_path in after {
+                remaining.push(remaining_path.clone())
+            }
+            if active_file is .Some(current) && current == path {
+                active_match = true
+                if remaining.is_empty() {
+                    clear_active = true
+                } else {
+                    fallback_path = .Some(remaining[remaining.len() - 1].clone())
+                }
+            }
+        }
+    }
+    return WriteLaneCloseFileSelectionProjection {
+        found: found,
+        remove_index: remove_index,
+        removed_path: removed_path,
+        remaining: remaining,
+        active_file_matches: active_match,
+        fallback_path: fallback_path,
+        clear_active_file: clear_active,
+        start_queued_build: found && !pending_navigation,
+        notify: found,
+    }
+}
+
+// Pure projection of native/src/main.rs close_file editor remember and focus target branches.
+// Caller-supplied post-close state keeps editor storage and window focus effects out of this projection.
+@derive(std.Eq)
+priv enum WriteLaneCloseFileFocusTarget {
+    OpenTab(str),
+    SidebarCollapse,
+    Home,
+    None,
+}
+
+@derive(std.Eq)
+priv struct WriteLaneCloseFileEffectsProjection {
+    remember_editor: bool,
+    remember_project: Option<str>,
+    remember_path: Option<str>,
+    focus_needed: bool,
+    focus_target: WriteLaneCloseFileFocusTarget,
+}
+
+priv fn write_lane_close_file_effects_projection(
+    editor_ok: bool,
+    had_focus: bool,
+    selection_present: bool,
+    tabs: Vec<str>,
+    active_file: Option<str>,
+    sidebar_collapsed: bool,
+    project_id: str,
+    removed_path: str
+) -> WriteLaneCloseFileEffectsProjection {
+    let remember_project: Option<str> = .None
+    let remember_path: Option<str> = .None
+    if editor_ok {
+        remember_project = .Some(project_id.clone())
+        remember_path = .Some(removed_path.clone())
+    }
+    let target: WriteLaneCloseFileFocusTarget = .None
+    if had_focus {
+        let open_tab: Option<str> = .None
+        if selection_present && active_file is .Some(current) {
+            let index = write_lane_close_file_tab_index(tabs, current)
+            if index is .Some(index) {
+                open_tab = .Some(tabs[index].clone())
+            }
+        }
+        if open_tab is .Some(path) {
+            target = .OpenTab(path)
+        } else if sidebar_collapsed {
+            target = .SidebarCollapse
+        } else {
+            target = .Home
+        }
+    }
+    return WriteLaneCloseFileEffectsProjection {
+        remember_editor: editor_ok,
+        remember_project: remember_project,
+        remember_path: remember_path,
+        focus_needed: had_focus,
+        focus_target: target,
+    }
+}
+
+// Pure projection of native/src/main.rs close_file empty-active-tab cleanup branches.
+// These are data-only flags; hide, close, clear, release, and field resets are not performed.
+@derive(Copy, std.Eq)
+priv struct WriteLaneCloseFileEmptyCleanupProjection {
+    cleanup: bool,
+    preview_cleared: bool,
+    editor_find_hidden: bool,
+    commands_closed: bool,
+    outline_cleared: bool,
+    asset_released: bool,
+    active_file_cleared: bool,
+    pending_comment_cleared: bool,
+    comment_status_cleared: bool,
+}
+
+priv fn write_lane_close_file_empty_cleanup_projection(
+    selection: WriteLaneCloseFileSelectionProjection,
+    asset_present: bool
+) -> WriteLaneCloseFileEmptyCleanupProjection {
+    let cleanup: bool = selection.clear_active_file
+    return WriteLaneCloseFileEmptyCleanupProjection {
+        cleanup: cleanup,
+        preview_cleared: cleanup,
+        editor_find_hidden: cleanup,
+        commands_closed: cleanup,
+        outline_cleared: cleanup,
+        asset_released: cleanup && asset_present,
+        active_file_cleared: cleanup,
+        pending_comment_cleared: cleanup,
+        comment_status_cleared: cleanup,
+    }
+}
+
+// Pure projection of native/src/main.rs release_project cleanup and selection branches.
+// Project and editor payloads are in-memory data; window, cache, and storage effects are not performed.
+@derive(std.Eq)
+priv struct WriteLaneReleaseTabProjection {
+    path: str,
+    editor_ok: bool,
+}
+
+@derive(std.Eq)
+priv struct WriteLaneReleaseProjectProjection {
+    discard_warm_assistant: bool,
+    clear_tree_task: bool,
+    clear_divider_drag: bool,
+    clear_entry_menu: bool,
+    clear_preview_task: bool,
+    hide_editor_find: bool,
+    close_commands: bool,
+    clear_outline: bool,
+    clear_comments_task: bool,
+    selection_taken: bool,
+    clear_file_thumbnails: bool,
+    clear_conversation_thumbnails: bool,
+    remembered_paths: Vec<str>,
+    release_build_preview: bool,
+    forget_cached_pdf: bool,
+    release_asset: bool,
+    returned_project_id: Option<str>,
+}
+
+priv fn write_lane_release_project_projection(
+    selection_present: bool,
+    active_tab: bool,
+    asset_present: bool,
+    tabs: Vec<WriteLaneReleaseTabProjection>,
+    project_id: str
+) -> WriteLaneReleaseProjectProjection {
+    let selection_taken: bool = false
+    let clear_file_thumbnails: bool = false
+    let clear_conversation_thumbnails: bool = false
+    let remembered_paths: Vec<str> = []
+    let release_build_preview: bool = false
+    let forget_cached_pdf: bool = false
+    let release_asset: bool = false
+    let returned_project_id: Option<str> = .None
+    if selection_present {
+        selection_taken = true
+        clear_file_thumbnails = true
+        clear_conversation_thumbnails = true
+        for tab in tabs {
+            if tab.editor_ok {
+                remembered_paths.push(tab.path.clone())
+            }
+        }
+        release_build_preview = true
+        forget_cached_pdf = active_tab
+        release_asset = asset_present
+        returned_project_id = .Some(project_id.clone())
+    }
+    return WriteLaneReleaseProjectProjection {
+        discard_warm_assistant: true,
+        clear_tree_task: true,
+        clear_divider_drag: true,
+        clear_entry_menu: true,
+        clear_preview_task: true,
+        hide_editor_find: true,
+        close_commands: true,
+        clear_outline: true,
+        clear_comments_task: true,
+        selection_taken: selection_taken,
+        clear_file_thumbnails: clear_file_thumbnails,
+        clear_conversation_thumbnails: clear_conversation_thumbnails,
+        remembered_paths: remembered_paths,
+        release_build_preview: release_build_preview,
+        forget_cached_pdf: forget_cached_pdf,
+        release_asset: release_asset,
+        returned_project_id: returned_project_id,
+    }
+}
+
+// Pure projection of native/src/main.rs return_to_projects focus and refresh branches.
+// Focus and refresh effects are represented as data; no window or project-query update is performed.
+@derive(std.Eq)
+priv enum WriteLaneProjectsFocusTarget {
+    Project(str),
+    QueryInput,
+    None,
+}
+
+@derive(std.Eq)
+priv struct WriteLaneReturnToProjectsProjection {
+    focus_target: WriteLaneProjectsFocusTarget,
+    refresh_edits: bool,
+    refresh_thumbnails: bool,
+    notify: bool,
+}
+
+priv fn write_lane_return_to_projects_projection(
+    released: WriteLaneReleaseProjectProjection,
+    focus_present: bool,
+    query_matches: bool
+) -> WriteLaneReturnToProjectsProjection {
+    let target: WriteLaneProjectsFocusTarget = .None
+    if released.returned_project_id is .Some(project_id) {
+        if focus_present && query_matches {
+            target = .Project(project_id.clone())
+        } else {
+            target = .QueryInput
+        }
+    }
+    return WriteLaneReturnToProjectsProjection {
+        focus_target: target,
+        refresh_edits: true,
+        refresh_thumbnails: true,
+        notify: true,
+    }
+}
+
+// Pure projection of native/src/main.rs toggle_folder path and expanded-folder branches.
+// Focus, geometry, disclosure start, persistence, and window updates are not implied.
+@derive(std.Eq)
+priv struct WriteLaneToggleFolderProjection {
+    handled: bool,
+    parsed: Option<str>,
+    expanded: bool,
+    expanded_folders: std.Set<str>,
+    shared_path: Option<str>,
+}
+
+priv fn write_lane_toggle_folder_projection(
+    selection_present: bool,
+    path: str,
+    mut expanded_folders: std.Set<str>
+) -> WriteLaneToggleFolderProjection {
+    let handled: bool = false
+    let parsed: Option<str> = .None
+    let expanded: bool = false
+    let shared_path: Option<str> = .None
+    if selection_present {
+        handled = true
+        shared_path = .Some(path.clone())
+        let normalized = normalize_project_path(path)
+        if normalized is .Some(normalized_path) && !project_path_is_root(normalized_path) {
+            parsed = .Some(normalized_path.clone())
+        }
+        if parsed is .Some(folder) {
+            let was_present = expanded_folders.remove(folder)
+            expanded = !was_present
+            if expanded {
+                let owned: str = folder.clone()
+                let _inserted = expanded_folders.insert(move owned)
+            }
+        }
+    }
+    return WriteLaneToggleFolderProjection {
+        handled: handled,
+        parsed: parsed,
+        expanded: expanded,
+        expanded_folders: expanded_folders.clone(),
+        shared_path: shared_path,
+    }
+}
+
+// Pure projection of native/src/main.rs toggle_folder scroll-limit and extent branches.
+// Window pixel snapping, focus, disclosure start, persistence, and notifications are not implied.
+@derive(Copy, std.Eq)
+priv struct WriteLaneToggleFolderExtentProjection {
+    limit: f32,
+    extent_gate: bool,
+    extent: f32,
+}
+
+priv fn write_lane_toggle_folder_extent_projection(
+    entries: Vec<ProjectTreeNode>,
+    tree_ok: bool,
+    parsed: Option<str>,
+    expanded: std.Set<str>,
+    row_bottom: f32,
+    scroll_top: f32,
+    scroll_bottom: f32
+) -> WriteLaneToggleFolderExtentProjection {
+    let limit: f32 = std.f32.max(scroll_bottom - row_bottom, 0.0)
+    let row_gate: bool = row_bottom > scroll_top
+    let children: Option<Vec<ProjectTreeNode>> = .None
+    if row_gate && tree_ok && parsed is .Some(folder) {
+        children = file_tree_folder_children(entries, folder)
+    }
+    let extent_gate: bool = row_gate && tree_ok && children.is_some()
+    let extent: f32 = 0.0
+    if children is .Some(child_nodes) {
+        extent = file_tree_visible_folder_extent(child_nodes, expanded, limit)
+    }
+    return WriteLaneToggleFolderExtentProjection {
+        limit: limit,
+        extent_gate: extent_gate,
+        extent: extent,
+    }
+}
+
+// Pure integration of toggle_folder with sidebar_disclosure.start.
+// Folder target and previous-motion data are represented; focus, window visibility,
+// geometry, animation requests, persistence, and notifications are not performed.
+priv fn write_lane_toggle_folder_start_projection(
+    toggle: WriteLaneToggleFolderProjection,
+    extent: WriteLaneToggleFolderExtentProjection,
+    previous: Option<SidebarDisclosureMotion>,
+    same_target: bool,
+    same_geometry: bool,
+    reduce_motion: bool,
+    visible: bool,
+    now: f32
+) -> Option<SidebarDisclosureMotion> {
+    if !toggle.handled { return .None }
+    let target: SidebarDisclosureTarget = .Folder
+    return sidebar_disclosure_start_projection(
+        target,
+        previous,
+        same_target,
+        same_geometry,
+        toggle.expanded,
+        extent.extent,
+        reduce_motion,
+        visible,
+        now
+    )
+}
+
+priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
+    if state.exit_task { return true }
+    for navigation in state.pending {
+        if write_lane_navigation_exits(navigation) { return true }
+    }
+    false
+}
+
+// Pure projection of native/src/main.rs resume_navigation gates and dispatch outcomes.
+// Window dispatch, tab-close completion, and queued-build effects are not implied.
+priv fn write_lane_resume_gate(
+    state: WriteLaneState,
+    navigation_state: WriteLaneNavigationState,
+    ready_to_exit: bool
+) -> bool {
+    let navigation_busy = write_lane_busy(state, WRITE_LANE_NAVIGATION)
+    let preparing_exit = write_lane_preparing_exit(navigation_state)
+    state.discard_prompt || navigation_state.exit_task || navigation_busy
+        || (preparing_exit && !ready_to_exit)
+}
+
+@derive(Copy, std.Eq)
+priv enum WriteLaneDispatchOutcome {
+    Done,
+    Blocked,
+    Deferred,
+}
+
+// Pure projection of native/src/main.rs DispatchOutcome payload variants.
+// Window dispatch and requeue effects are not implied.
+@derive(std.Eq)
+priv enum WriteLaneDispatchPayload {
+    Done,
+    Deferred(WriteLaneNavigation),
+    Blocked(WriteLaneNavigation),
+}
+
+@derive(std.Eq)
+priv struct WriteLaneDispatchPayloadProjection {
+    outcome: WriteLaneDispatchOutcome,
+    navigation: Option<WriteLaneNavigation>,
+}
+
+priv fn write_lane_dispatch_payload_projection(
+    outcome: WriteLaneDispatchPayload
+) -> WriteLaneDispatchPayloadProjection {
+    let kind: WriteLaneDispatchOutcome = .Blocked
+    let navigation: Option<WriteLaneNavigation> = .None
+    if outcome is .Done {
+        kind = .Done
+    } else if outcome is .Deferred(found) {
+        kind = .Deferred
+        navigation = .Some(found.clone())
+    } else if outcome is .Blocked(found) {
+        kind = .Blocked
+        navigation = .Some(found.clone())
+    }
+    WriteLaneDispatchPayloadProjection { outcome: kind, navigation: navigation }
+}
+
+// Pure projection of native/src/main.rs request_navigation outcome branches.
+// Close completion, exit abortion, and queue effects are not implied.
+@derive(std.Eq)
+priv struct WriteLaneRequestProjection {
+    finish_close: bool,
+    abort_exit: bool,
+    queue_navigation: Option<WriteLaneNavigation>,
+}
+
+priv fn write_lane_request_dispatch_projection(
+    outcome: WriteLaneDispatchPayload
+) -> WriteLaneRequestProjection {
+    let finish_close: bool = false
+    let abort_exit: bool = false
+    let queue_navigation: Option<WriteLaneNavigation> = .None
+    if outcome is .Blocked(.CloseProjectTab) {
+        finish_close = true
+    }
+    if outcome is .Blocked(found) && write_lane_navigation_exits(found) {
+        abort_exit = true
+    }
+    if outcome is .Deferred(found) {
+        queue_navigation = .Some(found.clone())
+    }
+    WriteLaneRequestProjection {
+        finish_close: finish_close,
+        abort_exit: abort_exit,
+        queue_navigation: queue_navigation,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct WriteLaneResumeProjection {
+    finish_close: bool,
+    requeue_front: bool,
+    stop: bool,
+    start_build: bool,
+}
+
+priv fn write_lane_resume_dispatch_projection(
+    navigation: WriteLaneNavigation,
+    dispatch: WriteLaneDispatchOutcome,
+    pending_empty: bool
+) -> WriteLaneResumeProjection {
+    let closing_window = write_lane_navigation_exits(navigation)
+    let closing_tab = navigation is .CloseProjectTab
+    if dispatch is .Done {
+        if closing_window || closing_tab {
+            return WriteLaneResumeProjection {
+                finish_close: false,
+                requeue_front: false,
+                stop: true,
+                start_build: false,
+            }
+        }
+        return WriteLaneResumeProjection {
+            finish_close: false,
+            requeue_front: false,
+            stop: false,
+            start_build: pending_empty,
+        }
+    }
+    if dispatch is .Blocked && closing_tab {
+        return WriteLaneResumeProjection {
+            finish_close: true,
+            requeue_front: false,
+            stop: false,
+            start_build: pending_empty,
+        }
+    }
+    WriteLaneResumeProjection {
+        finish_close: false,
+        requeue_front: true,
+        stop: false,
+        start_build: false,
+    }
+}
+
+// Pure FIFO pop-front and push-front projections of native/src/main.rs resume_navigation.
+// Window dispatch and queued-build effects are not implied.
+@derive(std.Eq)
+priv struct WriteLanePopFrontProjection {
+    navigation: Option<WriteLaneNavigation>,
+    pending: Vec<WriteLaneNavigation>,
+    exit_task: bool,
+}
+
+priv fn write_lane_pop_front_projection(
+    state: WriteLaneNavigationState
+) -> WriteLanePopFrontProjection {
+    if state.pending.is_empty() {
+        return WriteLanePopFrontProjection {
+            navigation: .None,
+            pending: state.pending.clone(),
+            exit_task: state.exit_task,
+        }
+    }
+    WriteLanePopFrontProjection {
+        navigation: .Some(state.pending[0].clone()),
+        pending: state.pending.slice(1, state.pending.len()),
+        exit_task: state.exit_task,
+    }
+}
+
+priv fn write_lane_push_front_projection(
+    state: WriteLaneNavigationState,
+    navigation: WriteLaneNavigation
+) -> WriteLaneNavigationState {
+    let pending: Vec<WriteLaneNavigation> = [navigation.clone()]
+    for existing in state.pending {
+        pending.push(existing.clone())
+    }
+    WriteLaneNavigationState { pending: pending, exit_task: state.exit_task }
+}
+
+// Pure one-step projection of native/src/main.rs resume_navigation dispatch branches.
+// navigation_state is the queue after pop_front; window and queued-build effects are not implied.
+@derive(std.Eq)
+priv struct WriteLaneResumePayloadProjection {
+    pending: Vec<WriteLaneNavigation>,
+    exit_task: bool,
+    finish_close: bool,
+    requeue_front: bool,
+    stop: bool,
+    start_build: bool,
+}
+
+priv fn write_lane_resume_payload_projection(
+    navigation: WriteLaneNavigation,
+    navigation_state: WriteLaneNavigationState,
+    outcome: WriteLaneDispatchPayload
+) -> WriteLaneResumePayloadProjection {
+    let projected = write_lane_dispatch_payload_projection(outcome)
+    let closing_window = write_lane_navigation_exits(navigation)
+    let closing_tab = navigation is .CloseProjectTab
+    if projected.outcome is .Done {
+        if closing_window || closing_tab {
+            return WriteLaneResumePayloadProjection {
+                pending: navigation_state.pending.clone(),
+                exit_task: navigation_state.exit_task,
+                finish_close: false,
+                requeue_front: false,
+                stop: true,
+                start_build: false,
+            }
+        }
+        return WriteLaneResumePayloadProjection {
+            pending: navigation_state.pending.clone(),
+            exit_task: navigation_state.exit_task,
+            finish_close: false,
+            requeue_front: false,
+            stop: false,
+            start_build: navigation_state.pending.is_empty(),
+        }
+    }
+    if projected.outcome is .Blocked && closing_tab {
+        return WriteLaneResumePayloadProjection {
+            pending: navigation_state.pending.clone(),
+            exit_task: navigation_state.exit_task,
+            finish_close: true,
+            requeue_front: false,
+            stop: false,
+            start_build: navigation_state.pending.is_empty(),
+        }
+    }
+    let returned: WriteLaneNavigation = .Projects
+    if outcome is .Deferred(found) {
+        returned = found.clone()
+    } else if outcome is .Blocked(found) {
+        returned = found.clone()
+    }
+    let requeued = write_lane_push_front_projection(navigation_state, returned)
+    return WriteLaneResumePayloadProjection {
+        pending: requeued.pending.clone(),
+        exit_task: requeued.exit_task,
+        finish_close: false,
+        requeue_front: true,
+        stop: false,
+        start_build: false,
+    }
+}
+
+// Pure projection of native/src/main.rs resume_navigation queue draining.
+// Caller-supplied dispatch outcomes keep window behavior pure; an exhausted outcome
+// list is a projection boundary, and queued-build/window effects are not implied.
+@derive(std.Eq)
+priv struct WriteLaneDrainProjection {
+    pending: Vec<WriteLaneNavigation>,
+    exit_task: bool,
+    stop: bool,
+    start_build: bool,
+    finish_close: bool,
+    dispatch_pending: bool,
+}
+
+priv fn write_lane_queue_draining_projection(
+    state: WriteLaneState,
+    mut navigation_state: WriteLaneNavigationState,
+    ready_to_exit: bool,
+    outcomes: Vec<WriteLaneDispatchOutcome>
+) -> WriteLaneDrainProjection {
+    let stop: bool = false
+    let start_build: bool = false
+    let finish_close: bool = false
+    let dispatch_pending: bool = false
+    let outcome_index: u64 = 0
+    while !stop {
+        if write_lane_resume_gate(state, navigation_state, ready_to_exit) { break }
+        let popped = write_lane_pop_front_projection(navigation_state)
+        let .Some(navigation) = popped.navigation else { break }
+        navigation_state.pending = popped.pending
+        navigation_state.exit_task = popped.exit_task
+        if outcome_index >= outcomes.len() {
+            navigation_state = write_lane_push_front_projection(navigation_state, navigation)
+            dispatch_pending = true
+            break
+        }
+        let outcome = outcomes[outcome_index]
+        outcome_index += 1
+        let dispatch = write_lane_resume_dispatch_projection(
+            navigation, outcome, navigation_state.pending.is_empty()
+        )
+        if dispatch.stop {
+            stop = true
+            break
+        }
+        if dispatch.requeue_front {
+            navigation_state = write_lane_push_front_projection(navigation_state, navigation)
+            break
+        }
+        if dispatch.finish_close { finish_close = true }
+    }
+    if !stop && navigation_state.pending.is_empty() { start_build = true }
+    WriteLaneDrainProjection {
+        pending: navigation_state.pending.clone(),
+        exit_task: navigation_state.exit_task,
+        stop: stop,
+        start_build: start_build,
+        finish_close: finish_close,
+        dispatch_pending: dispatch_pending,
+    }
+}
+
+// Pure projection of native/src/main.rs file_to_restore and can_restore_project.
+// Version files and unsaved-change flags are caller-supplied data; restore tasks,
+// prompts, filesystem operations, and App/window effects are not implied.
+@derive(std.Eq)
+priv struct WriteLaneRestoreEligibilityProjection {
+    file: Option<str>,
+    can_restore_project: bool,
+}
+
+priv fn write_lane_restore_eligibility_projection(
+    state: WriteLaneState,
+    selection_present: bool,
+    active_file: Option<str>,
+    version_files: Vec<str>,
+    close_file_unsaved: bool,
+    projects_unsaved: bool
+) -> WriteLaneRestoreEligibilityProjection {
+    let project_idle_busy = write_lane_busy(state, WRITE_LANE_PROJECT_IDLE)
+    let file: Option<str> = .None
+    if selection_present && active_file is .Some(path) {
+        let found: bool = false
+        for name in version_files {
+            if name == path { found = true }
+        }
+        if !project_idle_busy && !close_file_unsaved && found {
+            file = .Some(path.clone())
+        }
+    }
+    return WriteLaneRestoreEligibilityProjection {
+        file: file,
+        can_restore_project: !project_idle_busy && !projects_unsaved,
+    }
+}
+
+// Pure projection of native/src/main.rs request_version_restore lookup and kind gates.
+// Version and eligibility payloads are in-memory data; prompts, restore tasks,
+// filesystem operations, and App/window effects are not implied.
+@derive(Copy, std.Eq)
+priv enum WriteLaneRestoreKind {
+    File,
+    Project,
+}
+
+@derive(std.Eq)
+priv struct WriteLaneVersionRestoreProjection {
+    found: bool,
+    file: Option<str>,
+    can_proceed: bool,
+}
+
+priv fn write_lane_version_restore_projection(
+    state: WriteLaneState,
+    selection_present: bool,
+    versions_present: bool,
+    versions_ok: bool,
+    versions: Vec<Version>,
+    version_id: str,
+    kind: WriteLaneRestoreKind,
+    active_file: Option<str>,
+    close_file_unsaved: bool,
+    projects_unsaved: bool
+) -> WriteLaneVersionRestoreProjection {
+    let found: bool = false
+    let found_files: Vec<str> = []
+    if selection_present && versions_present && versions_ok {
+        for version in versions {
+            if version.id == version_id {
+                found = true
+                found_files = version.files.clone()
+            }
+        }
+    }
+    if !found {
+        return WriteLaneVersionRestoreProjection {
+            found: false,
+            file: .None,
+            can_proceed: false,
+        }
+    }
+    let eligibility = write_lane_restore_eligibility_projection(
+        state,
+        selection_present,
+        active_file,
+        found_files,
+        close_file_unsaved,
+        projects_unsaved
+    )
+    let file: Option<str> = .None
+    let can_proceed: bool = false
+    if kind is .File {
+        if eligibility.file is .Some(path) {
+            file = .Some(path.clone())
+            can_proceed = true
+        }
+    } else if eligibility.can_restore_project {
+        can_proceed = true
+    }
+    return WriteLaneVersionRestoreProjection {
+        found: found,
+        file: file,
+        can_proceed: can_proceed,
+    }
+}
+
+// Pure projection of native/src/main.rs request_version_restore prompt payloads.
+// The payload is in-memory data; prompt_view::open, restore tasks, filesystem operations,
+// selection restore-error clearing, and App/window effects are not implied.
+@derive(std.Eq)
+priv struct WriteLaneRestorePromptProjection {
+    message: str,
+    detail: Option<str>,
+    action: str,
+    cancel: str,
+}
+
+priv fn write_lane_version_restore_prompt_projection(
+    restore: WriteLaneVersionRestoreProjection
+) -> Option<WriteLaneRestorePromptProjection> {
+    if !restore.found || !restore.can_proceed { return .None }
+    if restore.file is .Some(path) {
+        let message: str = "Restore "
+        message.push(path)
+        message.push(" from this version?")
+        return .Some(WriteLaneRestorePromptProjection {
+            message: message,
+            detail: .None,
+            action: version_restore_file_label(),
+            cancel: "Cancel",
+        })
+    }
+    return .Some(WriteLaneRestorePromptProjection {
+        message: "Restore all project files from this version?",
+        detail: .Some("The current project will be saved as a version first."),
+        action: version_restore_project_label(),
+        cancel: "Cancel",
+    })
+}
+
+// Pure projection of native/src/main.rs request_version_restore prompt-answer branches.
+// The restored result and operation are in-memory data; prompt delivery, executor tasks,
+// update routing, filesystem operations, and App/window effects are not implied.
+@derive(std.Eq)
+priv enum WriteLaneRestoreOperation {
+    File(str),
+    Project,
+}
+
+@derive(std.Eq)
+priv struct WriteLaneRestoreAnswerProjection {
+    accepted: bool,
+    restored: bool,
+    operation: Option<WriteLaneRestoreOperation>,
+}
+
+priv fn write_lane_version_restore_answer_projection(
+    restore: WriteLaneVersionRestoreProjection,
+    answer: Option<bool>
+) -> Option<WriteLaneRestoreAnswerProjection> {
+    if !restore.found || !restore.can_proceed { return .None }
+    let accepted: bool = false
+    if answer is .Some(value) { accepted = value }
+    let restored: bool = accepted
+    let operation: Option<WriteLaneRestoreOperation> = .None
+    if restored {
+        if restore.file is .Some(path) {
+            operation = .Some(.File(path.clone()))
+        } else {
+            operation = .Some(.Project)
+        }
+    }
+    return .Some(WriteLaneRestoreAnswerProjection {
+        accepted: accepted,
+        restored: restored,
+        operation: operation,
+    })
+}
+
+// Pure projection of native/src/main.rs request_version_restore update routing.
+// Caller-supplied update and selection presence keep actual task, selection, thumbnail,
+// write-resume, filesystem, and App/window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneRestoreUpdateProjection {
+    clear_restore_task: bool,
+    update_selection: bool,
+    clear_tree_task: bool,
+    refresh_thumbnails: bool,
+    resume_after_write: bool,
+}
+
+priv fn write_lane_version_restore_update_projection(
+    answer: Option<WriteLaneRestoreAnswerProjection>,
+    update_present: bool,
+    selection_present: bool
+) -> Option<WriteLaneRestoreUpdateProjection> {
+    if answer is .Some(value) {
+        let update_selection: bool = update_present && value.restored && selection_present
+        return .Some(WriteLaneRestoreUpdateProjection {
+            clear_restore_task: update_present,
+            update_selection: update_selection,
+            clear_tree_task: update_selection,
+            refresh_thumbnails: update_present,
+            resume_after_write: update_present,
+        })
+    }
+    return .None
+}
+
+// Pure projection of native/src/main.rs request_version_restore result branches.
+// Update/selection gates and caller-supplied restore data keep actual result handling,
+// project/selection mutation, build invalidation, restore-error assignment, retention,
+// filesystem operations, and App/window effects out of this projection.
+@derive(std.Eq)
+priv struct WriteLaneProjectRestoreData {
+    cleanup_pending: u64,
+    comment_warning: Option<str>,
+}
+
+@derive(std.Eq)
+priv enum WriteLaneRestoreResult {
+    Ok(Option<WriteLaneProjectRestoreData>),
+    Err(str),
+}
+
+@derive(Copy, std.Eq)
+priv enum WriteLaneRestoreResultBranch {
+    ProjectRestored,
+    FileRestored,
+    Error,
+}
+
+@derive(std.Eq)
+priv struct WriteLaneRestoreResultProjection {
+    branch: WriteLaneRestoreResultBranch,
+    invalidate_build: bool,
+    retention_pending: bool,
+    restore_error_update: bool,
+    restore_error: Option<str>,
+}
+
+priv fn write_lane_version_restore_result_projection(
+    update: Option<WriteLaneRestoreUpdateProjection>,
+    result: WriteLaneRestoreResult,
+    action: str
+) -> Option<WriteLaneRestoreResultProjection> {
+    if update is .Some(value) {
+        if !value.update_selection { return .None }
+        let branch: WriteLaneRestoreResultBranch = .FileRestored
+        let invalidate_build: bool = false
+        let retention_pending: bool = false
+        let restore_error_update: bool = false
+        let restore_error: Option<str> = .None
+        if result is .Ok(found) {
+            if found is .Some(restored) {
+                branch = .ProjectRestored
+                invalidate_build = true
+                if restored.cleanup_pending != 0 { retention_pending = true }
+                restore_error_update = true
+                if restored.comment_warning is .Some(warning) {
+                    let message: str = "Project restored. Comment anchors could not be updated. "
+                    message.push(warning)
+                    restore_error = .Some(message)
+                }
+            } else {
+                invalidate_build = true
+            }
+        } else if result is .Err(error) {
+            branch = .Error
+            restore_error_update = true
+            let message: str = ""
+            message.push(action)
+            message.push(" failed. ")
+            message.push(error)
+            restore_error = .Some(message)
+        }
+        return .Some(WriteLaneRestoreResultProjection {
+            branch: branch,
+            invalidate_build: invalidate_build,
+            retention_pending: retention_pending,
+            restore_error_update: restore_error_update,
+            restore_error: restore_error,
+        })
+    }
+    return .None
+}
+
+// Pure projection of native/src/main.rs request_version_restore selection data updates.
+// Caller-supplied tree/version results keep set_tree side effects, filesystem operations,
+// GPUI notification, painting, and App/window effects out of this projection.
+// Only comparison clearing, tree/version data assignment, and tree_revision increment are represented.
+@overflow(wrap)
+priv fn write_lane_restore_tree_revision_increment(value: u64) -> u64 {
+    value.wrapping_add(1)
+}
+
+priv enum WriteLaneRestoreTreeResult {
+    Ok(Vec<ProjectTreeNode>),
+    Err(str),
+}
+
+priv enum WriteLaneRestoreVersionsResult {
+    Ok(Vec<Version>),
+    Err(str),
+}
+
+priv struct WriteLaneRestoreSelectionUpdateProjection {
+    selection: VersionSelectionState,
+    tree: WriteLaneRestoreTreeResult,
+    tree_revision: u64,
+    versions: WriteLaneRestoreVersionsResult,
+}
+
+priv fn write_lane_version_restore_selection_update_projection(
+    update: Option<WriteLaneRestoreUpdateProjection>,
+    mut selection: VersionSelectionState,
+    tree: WriteLaneRestoreTreeResult,
+    tree_revision: u64,
+    versions: WriteLaneRestoreVersionsResult
+) -> Option<WriteLaneRestoreSelectionUpdateProjection> {
+    if update is .Some(value) {
+        if !value.update_selection { return .None }
+        selection.comparisons = std.Map<str, VersionComparisonState>.new()
+        if selection.tools_expansion == .Some(.Comparison) {
+            selection.tools_expansion = .None
+        }
+        return .Some(WriteLaneRestoreSelectionUpdateProjection {
+            selection: selection.clone(),
+            tree: tree.clone(),
+            tree_revision: write_lane_restore_tree_revision_increment(tree_revision),
+            versions: versions.clone(),
+        })
+    }
+    return .None
+}
+
+// Pure projection of native/src/file_move_view.rs FileOrder::apply and native/src/main.rs
+// set_tree entry-reorder data. Caller-supplied siblings and tree results keep sidebar
+// disclosure, drag, thumbnail, notification, painting, filesystem, and App/window effects
+// out of this projection.
+priv fn write_lane_file_order_rank(order: Vec<str>, name: str) -> u64 {
+    let rank: u64 = std.u64.MAX
+    let index: u64 = 0
+    while index < order.len() {
+        if order[index] == name { rank = index }
+        index += 1
+    }
+    rank
+}
+
+priv fn write_lane_file_order_sort_level(mut entries: Vec<ProjectTreeNode>, order: Vec<str>) {
+    let index: u64 = 1
+    while index < entries.len() {
+        let current = entries[index].clone()
+        let current_rank = write_lane_file_order_rank(order, current.name)
+        let position: u64 = index
+        while position > 0 {
+            let previous = entries[position - 1].clone()
+            let previous_rank = write_lane_file_order_rank(order, previous.name)
+            if previous_rank <= current_rank { break }
+            entries[position] = previous
+            position -= 1
+        }
+        entries[position] = current
+        index += 1
+    }
+}
+
+priv fn write_lane_file_order_apply(
+    parent: str,
+    mut entries: Vec<ProjectTreeNode>,
+    orders: std.Map<str, Vec<str>>
+) {
+    let found_order = orders.lookup_str(parent)
+    if found_order is .Some(order) {
+        write_lane_file_order_sort_level(mut entries, order)
+    }
+    let index: u64 = 0
+    while index < entries.len() {
+        let children = entries[index].children.clone()
+        if children is .Some(child_nodes) {
+            let path = entries[index].path.clone()
+            write_lane_file_order_apply(path, mut child_nodes, orders)
+            entries[index].children = .Some(child_nodes)
+        }
+        index += 1
+    }
+}
+
+priv struct WriteLaneRestoreSetTreeDataProjection {
+    tree: WriteLaneRestoreTreeResult,
+    entry_reorder_cleared: bool,
+}
+
+priv fn write_lane_version_restore_set_tree_data_projection(
+    update: Option<WriteLaneRestoreUpdateProjection>,
+    orders: std.Map<str, Vec<str>>,
+    tree: WriteLaneRestoreTreeResult
+) -> Option<WriteLaneRestoreSetTreeDataProjection> {
+    if update is .Some(value) {
+        if !value.update_selection { return .None }
+        if tree is .Ok(entries) {
+            let ordered = entries.clone()
+            write_lane_file_order_apply("", mut ordered, orders)
+            return .Some(WriteLaneRestoreSetTreeDataProjection {
+                tree: .Ok(ordered),
+                entry_reorder_cleared: true,
+            })
+        }
+        if tree is .Err(error) {
+            return .Some(WriteLaneRestoreSetTreeDataProjection {
+                tree: .Err(error.clone()),
+                entry_reorder_cleared: true,
+            })
+        }
+    }
+    return .None
+}
+
+// Pure projection of native/src/file_thumbnails.rs tree_changed invalidation data.
+// Caller-supplied revision keeps scan tasks, image loading, filesystem operations,
+// GPUI notification, painting, and App/window effects out of this projection.
+@overflow(wrap)
+priv fn write_lane_restore_thumbnail_revision_increment(value: u64) -> u64 {
+    value.wrapping_add(1)
+}
+
+@derive(Copy)
+priv struct WriteLaneRestoreThumbnailInvalidationProjection {
+    scan_cleared: bool,
+    dirty: bool,
+    revision: u64,
+}
+
+priv fn write_lane_version_restore_thumbnail_invalidation_projection(
+    update: Option<WriteLaneRestoreUpdateProjection>,
+    revision: u64
+) -> Option<WriteLaneRestoreThumbnailInvalidationProjection> {
+    if update is .Some(value) {
+        if !value.update_selection { return .None }
+        return .Some(WriteLaneRestoreThumbnailInvalidationProjection {
+            scan_cleared: true,
+            dirty: true,
+            revision: write_lane_restore_thumbnail_revision_increment(revision),
+        })
+    }
+    return .None
+}
+
+// Pure projection of native/src/main.rs request_version_restore project-selection reset.
+// Caller-supplied restored project data keeps selection mutation, preview-task clearing,
+// filesystem operations, and App/window effects out of this projection.
+@derive(std.Eq)
+priv struct WriteLaneRestoreSelectionResetProjection {
+    restored_project: Project,
+    active_file_cleared: bool,
+    tabs_cleared: bool,
+    pending_comment_cleared: bool,
+    comment_status_cleared: bool,
+    preview_task_cleared: bool,
+}
+
+priv fn write_lane_version_restore_selection_reset_projection(
+    update: Option<WriteLaneRestoreUpdateProjection>,
+    result: WriteLaneRestoreResult,
+    restored_project: Project
+) -> Option<WriteLaneRestoreSelectionResetProjection> {
+    if update is .Some(value) {
+        if !value.update_selection { return .None }
+        if result is .Ok(found) {
+            if found is .Some(_) {
+                return .Some(WriteLaneRestoreSelectionResetProjection {
+                    restored_project: restored_project.clone(),
+                    active_file_cleared: true,
+                    tabs_cleared: true,
+                    pending_comment_cleared: true,
+                    comment_status_cleared: true,
+                    preview_task_cleared: true,
+                })
+            }
+        }
+    }
+    return .None
+}
+
+// Pure projection of native/src/main.rs request_version_restore reload decisions.
+// Caller-supplied project/tree/selection data keeps open_file, load_comments,
+// editor clearing, filesystem operations, and App/window effects out of this projection.
+@derive(std.Eq)
+priv struct WriteLaneRestoreReloadProjection {
+    editor_cleared: bool,
+    cleared_tab: Option<str>,
+    reload_source: Option<str>,
+    reload_comments: bool,
+    expanded_folders: std.Set<str>,
+}
+
+priv fn write_lane_version_restore_reload_projection(
+    update: Option<WriteLaneRestoreUpdateProjection>,
+    operation: Option<WriteLaneRestoreOperation>,
+    result: WriteLaneRestoreResult,
+    project: Project,
+    entries: Vec<ProjectTreeNode>,
+    tree_ok: bool,
+    active_file: Option<str>,
+    tool: Option<WorkspaceTool>,
+    tabs: Vec<WriteLaneReleaseTabProjection>,
+    mut expanded_folders: std.Set<str>
+) -> Option<WriteLaneRestoreReloadProjection> {
+    if update is .Some(value) {
+        if !value.update_selection { return .None }
+        let file: Option<str> = .None
+        if operation is .Some(current) {
+            if current is .File(path) { file = .Some(path.clone()) }
+        }
+        let editor_cleared: bool = false
+        let cleared_tab: Option<str> = .None
+        if file is .Some(path) {
+            for index in 0..tabs.len() {
+                if tabs[index].path == path {
+                    editor_cleared = true
+                    cleared_tab = .Some(tabs[index].path.clone())
+                    break
+                }
+            }
+        }
+        let reload_source: Option<str> = .None
+        if result is .Ok(found) {
+            if found is .Some(_) {
+                if tree_ok {
+                    let root: str = "main.tex"
+                    let root_path = project_root_path(project)
+                    if root_path is .Some(path) { root = path.clone() }
+                    reload_source = file_tree_preferred_source(entries, root)
+                    if reload_source is .Some(path) {
+                        for ancestor in project_path_ancestors(path) {
+                            let owned: str = ancestor.clone()
+                            let _inserted = expanded_folders.insert(move owned)
+                        }
+                    }
+                }
+            }
+        }
+        if file is .Some(path) {
+            if active_file is .Some(current) && current == path {
+                reload_source = .Some(path.clone())
+            }
+        }
+        let reload_comments: bool = false
+        if tool is .Some(current) {
+            if current is .Comments { reload_comments = true }
+        }
+        return .Some(WriteLaneRestoreReloadProjection {
+            editor_cleared: editor_cleared,
+            cleared_tab: cleared_tab,
+            reload_source: reload_source,
+            reload_comments: reload_comments,
+            expanded_folders: expanded_folders.clone(),
+        })
+    }
+    return .None
+}
+
+// Pure payload-aware projection of native/src/main.rs resume_navigation queue draining.
+// Caller-supplied outcomes keep window behavior pure; exhausted outcomes are a projection boundary.
+priv fn write_lane_payload_queue_draining_projection(
+    state: WriteLaneState,
+    mut navigation_state: WriteLaneNavigationState,
+    ready_to_exit: bool,
+    outcomes: Vec<WriteLaneDispatchPayload>
+) -> WriteLaneDrainProjection {
+    let stop: bool = false
+    let start_build: bool = false
+    let finish_close: bool = false
+    let dispatch_pending: bool = false
+    let outcome_index: u64 = 0
+    while !stop {
+        if write_lane_resume_gate(state, navigation_state, ready_to_exit) { break }
+        let popped = write_lane_pop_front_projection(navigation_state)
+        let .Some(navigation) = popped.navigation else { break }
+        navigation_state.pending = popped.pending
+        navigation_state.exit_task = popped.exit_task
+        if outcome_index >= outcomes.len() {
+            navigation_state = write_lane_push_front_projection(navigation_state, navigation)
+            dispatch_pending = true
+            break
+        }
+        let outcome = outcomes[outcome_index]
+        outcome_index += 1
+        let dispatch = write_lane_resume_payload_projection(navigation, navigation_state, outcome)
+        navigation_state.pending = dispatch.pending
+        navigation_state.exit_task = dispatch.exit_task
+        if dispatch.finish_close { finish_close = true }
+        if dispatch.requeue_front { break }
+        if dispatch.stop {
+            stop = true
+            break
+        }
+    }
+    if !stop && navigation_state.pending.is_empty() { start_build = true }
+    WriteLaneDrainProjection {
+        pending: navigation_state.pending.clone(),
+        exit_task: navigation_state.exit_task,
+        stop: stop,
+        start_build: start_build,
+        finish_close: finish_close,
+        dispatch_pending: dispatch_pending,
+    }
+}

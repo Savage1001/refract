@@ -1,0 +1,38 @@
+namespace refract
+
+priv fn comments_edit_comment(quote: str, anchor: Option<CommentAnchor>) -> Comment {
+    Comment {
+        id: "one",
+        file: "main.tex",
+        quote: quote.clone(),
+        text: "Clarify",
+        created: .None,
+        resolved: false,
+        replies: [],
+        anchor: anchor.clone(),
+    }
+}
+
+test "plans unchanged and shifted comment selections" {
+    let comment = comments_edit_comment("item", .None)
+    assert comments_plan_comment_edit(comment, "same", "same").is_none()
+    let unchanged = comments_plan_comment_edit(comment, "item and rest", "item and rest!")
+    assert unchanged is .Some(found) && found.quote == "item" && found.anchor.start == 0 && found.anchor.end == 4
+    let shifted = comments_plan_comment_edit(comment, "prefix item", "xprefix item")
+    assert shifted is .Some(found) && found.quote == "item" && found.anchor.start == 8 && found.anchor.end == 12
+}
+
+test "rejects separate edits that change quote multiplicity" {
+    let before = "Start context: item and rest\nAnother item"
+    let after = "Start context:  and rest\nAnother item"
+    let anchor = CommentAnchor {
+        start: 15,
+        end: 19,
+        prefix: comment_utf16("Start context: "),
+        suffix: comment_utf16(" and rest"),
+        source_hash: sha256_hex(std.bytes.of_str(before)),
+        status: "attached",
+    }
+    let comment = comments_edit_comment("item", .Some(anchor))
+    assert comments_plan_comment_edit(comment, before, after).is_none()
+}

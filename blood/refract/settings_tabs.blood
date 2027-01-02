@@ -1,0 +1,52 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum SettingsTab {
+    General,
+    Keybinds,
+}
+
+priv fn settings_tab_default() -> SettingsTab {
+    .General
+}
+
+priv fn settings_tab_label(tab: SettingsTab) -> str {
+    match tab {
+        .General => "General",
+        .Keybinds => "Keybinds",
+    }
+}
+
+priv fn settings_tab_selector(tab: SettingsTab) -> str {
+    match tab {
+        .General => "settings-tab-general",
+        .Keybinds => "settings-tab-keybinds",
+    }
+}
+
+priv fn settings_tab_adjacent(tab: SettingsTab) -> SettingsTab {
+    if tab is .General { .Keybinds } else { .General }
+}
+
+priv fn settings_tab_switcher_selector() -> str {
+    "settings-tabs"
+}
+
+priv fn settings_tab_switcher_accessibility() -> str {
+    "Settings pages"
+}
+
+@derive(std.Eq)
+priv struct SettingsTabButtonProjection {
+    label: str,
+    selector: str,
+    selected: bool,
+}
+
+priv fn settings_tab_button_projection(tab: SettingsTab, selected: bool) -> SettingsTabButtonProjection {
+    SettingsTabButtonProjection {
+        label: settings_tab_label(tab),
+        selector: settings_tab_selector(tab),
+        selected: selected,
+    }
+}

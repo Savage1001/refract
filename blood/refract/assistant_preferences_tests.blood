@@ -1,0 +1,55 @@
+namespace refract
+
+test "checks UTF16 identifier lengths and reference whitespace" {
+    let hundred: str = ""
+    let i: u64 = 0
+    while i < 100 {
+        hundred.push("📄")
+        i += 1
+    }
+    assert valid_model_id(hundred)
+    hundred.push("📄")
+    assert !valid_model_id(hundred)
+    assert valid_model_id("model name")
+    assert !valid_model_id("\u{feff}model")
+    assert !valid_model_id("model\nname")
+    assert valid_opencode_variant("deep-long")
+    assert !valid_opencode_variant("deep\u{00a0}long")
+    assert !valid_opencode_variant("bad#variant")
+    assert !valid_opencode_variant("bad/variant")
+}
+
+test "validates preferences by connection and favorite uniqueness" {
+    assert assistant_connection_file_name(.CodexCli) == "codex-preferences.json"
+    assert assistant_connection_file_name(.CodexAccount) == "codex-account-preferences.json"
+    assert assistant_connection_file_name(.OpenCode) == "opencode-preferences.json"
+    assert assistant_connection_file_name(.Antigravity) == "antigravity-preferences.json"
+    let invalid_effort = AssistantPreferences {
+        model: .None,
+        reasoning_effort: .Some("deep"),
+        favorites: [],
+        fast_mode: .None,
+    }
+    assert !assistant_preferences_valid(invalid_effort, .CodexCli)
+    let open_code = AssistantPreferences {
+        model: .Some("vendor/model"),
+        reasoning_effort: .Some("deep"),
+        favorites: [],
+        fast_mode: .None,
+    }
+    assert assistant_preferences_valid(open_code, .OpenCode)
+    let forbidden_fast = AssistantPreferences {
+        model: .None,
+        reasoning_effort: .None,
+        favorites: [],
+        fast_mode: .Some(false),
+    }
+    assert !assistant_preferences_valid(forbidden_fast, .OpenCode)
+    let duplicate = AssistantPreferences {
+        model: .None,
+        reasoning_effort: .None,
+        favorites: ["same", "same"],
+        fast_mode: .None,
+    }
+    assert !assistant_preferences_valid(duplicate, .CodexCli)
+}

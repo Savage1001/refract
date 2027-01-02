@@ -1,0 +1,49 @@
+namespace refract
+
+priv fn comments_test_anchor(start: u64, end: u64, prefix: str, suffix: str, hash: str, status: str) -> CommentRecordAnchor {
+    CommentRecordAnchor {
+        start: start,
+        end: end,
+        prefix: prefix.clone(),
+        suffix: suffix.clone(),
+        source_hash: hash.clone(),
+        status: status.clone(),
+    }
+}
+
+priv fn comments_test_record(id: str, file: str, quote: str, anchor: Option<CommentRecordAnchor>) -> CommentRecord {
+    CommentRecord {
+        id: id.clone(),
+        file: file.clone(),
+        quote: quote.clone(),
+        text: "Clarify",
+        created: .None,
+        resolved: false,
+        replies: [],
+        anchor: anchor.clone(),
+    }
+}
+
+test "rewrites an updated in-memory comment record" {
+    let before = "item and rest"
+    let after = "item and rest!"
+    let anchor = comments_test_anchor(0, 4, std.json.encode(""), std.json.encode(" and rest"), sha256_hex(std.bytes.of_str(before)), "attached")
+    let records: Vec<CommentRecord> = [comments_test_record("one", "main.tex", "item", .Some(anchor))]
+    let updated = comments_update_records(mut records, "main.tex", before, after)
+    assert updated is .Some(json) && json.contains("\"quote\":\"item\"") && json.contains("\"status\":\"attached\"")
+}
+
+test "marks only matching attached anchors orphaned" {
+    let before = "Start context: item and rest\nAnother item"
+    let after = "Start context:  and rest\nAnother item"
+    let anchor = comments_test_anchor(15, 19, std.json.encode("Start context: "), std.json.encode(" and rest"), sha256_hex(std.bytes.of_str(before)), "attached")
+    let other = comments_test_anchor(0, 4, std.json.encode(""), std.json.encode(""), "", "attached")
+    let records: Vec<CommentRecord> = [
+        comments_test_record("one", "main.tex", "item", .Some(anchor)),
+        comments_test_record("two", "other.tex", "item", .Some(other)),
+    ]
+    let updated = comments_update_records(mut records, "main.tex", before, after)
+    assert updated is .Some(json) && json.contains("\"status\":\"orphaned\"") && json.contains("other.tex") && json.contains("\"status\":\"attached\"")
+    let unchanged: Vec<CommentRecord> = [comments_test_record("two", "other.tex", "item", .None)]
+    assert comments_update_records(mut unchanged, "main.tex", "a", "b").is_none()
+}

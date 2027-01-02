@@ -1,0 +1,535 @@
+namespace refract
+
+// Pure in-memory projections of native/src/project_tabs.rs.
+// GPUI focus, painting, scrolling handles, dialogs, and persistence are not implied.
+@derive(std.Eq)
+priv struct ClosedProjectTab {
+    id: str,
+    index: u64,
+}
+
+@derive(std.Eq)
+priv struct ProjectTabState {
+    ids: Vec<str>,
+    active: Option<str>,
+    closed: Vec<ClosedProjectTab>,
+}
+
+priv fn project_tab_has_id(ids: Vec<str>, id: str) -> bool {
+    for tab_id in ids {
+        if tab_id == id { return true }
+    }
+    false
+}
+
+priv fn project_tab_closed_remove(closed: Vec<ClosedProjectTab>, id: str) -> Vec<ClosedProjectTab> {
+    let kept: Vec<ClosedProjectTab> = []
+    for entry in closed {
+        if entry.id != id { kept.push(entry.clone()) }
+    }
+    kept
+}
+
+priv fn project_tab_closed_push(closed: Vec<ClosedProjectTab>, entry: ClosedProjectTab) -> Vec<ClosedProjectTab> {
+    let out = closed.clone()
+    out.push(entry.clone())
+    if out.len() <= 32 { return out }
+    out.slice(out.len() - 32, out.len())
+}
+
+priv fn project_tab_state_attach(
+    state: ProjectTabState,
+    id: str,
+    insert_at: Option<u64>,
+    reveal: bool,
+    can_switch: bool,
+    dialog: bool
+) -> ProjectTabState {
+    let closed = project_tab_closed_remove(state.closed, id)
+    let should_reveal = reveal && can_switch && !dialog
+    if project_tab_has_id(state.ids, id) {
+        return ProjectTabState {
+            ids: state.ids.clone(),
+            active: if should_reveal { .Some(id.clone()) } else { state.active.clone() },
+            closed: closed,
+        }
+    }
+    let at = if insert_at is .Some(index) {
+        if index > state.ids.len() { state.ids.len() } else { index }
+    } else {
+        state.ids.len()
+    }
+    let ids: Vec<str> = []
+    let i: u64 = 0
+    while i < state.ids.len() {
+        if i == at { ids.push(id.clone()) }
+        ids.push(state.ids[i].clone())
+        i += 1
+    }
+    if at == state.ids.len() { ids.push(id.clone()) }
+    ProjectTabState {
+        ids: ids,
+        active: if should_reveal { .Some(id.clone()) } else { state.active.clone() },
+        closed: closed,
+    }
+}
+
+priv fn project_tab_state_close(
+    state: ProjectTabState,
+    index: u64,
+    is_draft: bool,
+    project_survives: bool
+) -> ProjectTabState {
+    if index >= state.ids.len() { return state.clone() }
+    let removed_id = state.ids[index].clone()
+    let remaining: Vec<str> = []
+    let i: u64 = 0
+    while i < state.ids.len() {
+        if i != index { remaining.push(state.ids[i].clone()) }
+        i += 1
+    }
+    let was_active = if state.active is .Some(active_id) { active_id == removed_id } else { false }
+    let active: Option<str> = .None
+    if was_active {
+        if index < remaining.len() {
+            let next: str = remaining[index].clone()
+            active = .Some(next)
+        } else if index > 0 && index - 1 < remaining.len() {
+            let previous: str = remaining[index - 1].clone()
+            active = .Some(previous)
+        }
+    } else {
+        active = state.active.clone()
+    }
+    let closed = if !is_draft && project_survives {
+        project_tab_closed_push(state.closed, ClosedProjectTab { id: removed_id, index: index })
+    } else {
+        state.closed.clone()
+    }
+    ProjectTabState { ids: remaining, active: active, closed: closed }
+}
+
+priv fn project_tab_state_move(
+    state: ProjectTabState,
+    right: bool,
+    can_switch: bool,
+    searching: bool,
+    dialog: bool
+) -> ProjectTabState {
+    if !can_switch || searching || dialog { return state.clone() }
+    let index = project_tab_active_index(state.ids, state.active)
+    if index is .Some(current) {
+        let target: u64 = if right {
+            current + 1
+        } else {
+            if current == 0 { return state.clone() }
+            current - 1
+        }
+        if target >= state.ids.len() { return state.clone() }
+        let reordered: Vec<str> = []
+        let i: u64 = 0
+        while i < state.ids.len() {
+            if i == current { reordered.push(state.ids[target].clone()) }
+            else if i == target { reordered.push(state.ids[current].clone()) }
+            else { reordered.push(state.ids[i].clone()) }
+            i += 1
+        }
+        return ProjectTabState {
+            ids: reordered,
+            active: state.active.clone(),
+            closed: state.closed.clone(),
+        }
+    }
+    state.clone()
+}
+
+priv fn project_tab_state_activate(
+    state: ProjectTabState,
+    selected: Option<str>,
+    can_switch: bool,
+    dialog: bool
+) -> ProjectTabState {
+    if !can_switch || dialog { return state.clone() }
+    if selected is .Some(id) {
+        if !project_tab_has_id(state.ids, id) { return state.clone() }
+        return ProjectTabState {
+            ids: state.ids.clone(),
+            active: .Some(id.clone()),
+            closed: state.closed.clone(),
+        }
+    }
+    ProjectTabState {
+        ids: state.ids.clone(),
+        active: .None,
+        closed: state.closed.clone(),
+    }
+}
+
+priv fn project_tab_state_jump(
+    state: ProjectTabState,
+    index: u64,
+    can_switch: bool,
+    searching: bool,
+    dialog: bool
+) -> ProjectTabState {
+    if !can_switch || searching || dialog { return state.clone() }
+    if index >= state.ids.len() { return state.clone() }
+    ProjectTabState {
+        ids: state.ids.clone(),
+        active: .Some(state.ids[index].clone()),
+        closed: state.closed.clone(),
+    }
+}
+
+priv fn project_tab_state_cycle(
+    state: ProjectTabState,
+    forward: bool,
+    focused: Option<u64>,
+    can_switch: bool,
+    searching: bool,
+    dialog: bool
+) -> ProjectTabState {
+    let projection = project_tab_cycle_projection(
+        state.ids,
+        focused,
+        state.active,
+        forward,
+        can_switch,
+        searching,
+        dialog
+    )
+    if projection.id is .Some(id) {
+        return ProjectTabState {
+            ids: state.ids.clone(),
+            active: .Some(id.clone()),
+            closed: state.closed.clone(),
+        }
+    }
+    state.clone()
+}
+
+priv fn project_tab_state_reopen(
+    state: ProjectTabState,
+    library_ids: Vec<str>,
+    library_loaded: bool,
+    can_switch: bool,
+    searching: bool,
+    dialog: bool
+) -> ProjectTabState {
+    if !can_switch || searching || dialog { return state.clone() }
+    let current = state.clone()
+    while current.closed.len() > 0 {
+        let last = current.closed.len() - 1
+        let entry = current.closed[last].clone()
+        let id = entry.id.clone()
+        let index = entry.index
+        if project_tab_has_id(current.ids, id) {
+            return ProjectTabState {
+                ids: current.ids.clone(),
+                active: .Some(id),
+                closed: current.closed.slice(0, last),
+            }
+        }
+        if !library_loaded { return current }
+        let closed = current.closed.slice(0, last)
+        if !project_tab_has_id(library_ids, id) {
+            current = ProjectTabState {
+                ids: current.ids.clone(),
+                active: current.active.clone(),
+                closed: closed,
+            }
+            continue
+        }
+        return project_tab_state_attach(
+            ProjectTabState {
+                ids: current.ids.clone(),
+                active: current.active.clone(),
+                closed: closed,
+            },
+            id,
+            .Some(index),
+            true,
+            true,
+            false
+        )
+    }
+    current
+}
+
+@derive(Copy, std.Eq)
+priv struct TopBarState {
+    revealed: bool,
+    progress: f32,
+    next_tick_ms: Option<u64>,
+}
+
+@derive(Copy, std.Eq)
+priv struct TopBarSlideProjection {
+    state: TopBarState,
+    request_animation: bool,
+}
+
+priv fn project_tab_top_bar_update_pointer(
+    progress: f32,
+    revealed: bool,
+    next_tick_ms: Option<u64>,
+    y: f32,
+    strip_height: f32,
+    now_ms: u64
+) -> TopBarState {
+    let threshold = if progress > 0.0 || revealed { strip_height + 8.0 } else { 8.0 }
+    let reveal = y < threshold
+    if reveal == revealed {
+        return TopBarState { revealed: revealed, progress: progress, next_tick_ms: next_tick_ms }
+    }
+    let delay: u64 = if reveal { 0 } else { 150 }
+    TopBarState {
+        revealed: reveal,
+        progress: progress,
+        next_tick_ms: .Some(now_ms + delay),
+    }
+}
+
+priv fn project_tab_top_bar_slide(
+    progress: f32,
+    revealed: bool,
+    next_tick_ms: Option<u64>,
+    reduce_motion: bool,
+    now_ms: u64
+) -> TopBarSlideProjection {
+    let target: f32 = if revealed { 1.0 } else { 0.0 }
+    if reduce_motion {
+        return TopBarSlideProjection {
+            state: TopBarState { revealed: revealed, progress: target, next_tick_ms: .None },
+            request_animation: false,
+        }
+    }
+    if next_tick_ms is .Some(tick) {
+        let elapsed_ms: u64 = if now_ms > tick { now_ms - tick } else { 0 }
+        let step: f32 = elapsed_ms.to_f32() / 1000.0 / 0.2
+        let delta: f32 = std.f32.clamp(target - progress, 0.0 - step, step)
+        let next_progress: f32 = std.f32.clamp(progress + delta, 0.0, 1.0)
+        let request: bool = next_progress != target
+        let next_tick: Option<u64> = .None
+        if request {
+            let later: u64 = if now_ms > tick { now_ms } else { tick }
+            next_tick = .Some(later)
+        }
+        return TopBarSlideProjection {
+            state: TopBarState { revealed: revealed, progress: next_progress, next_tick_ms: next_tick },
+            request_animation: request,
+        }
+    }
+    TopBarSlideProjection {
+        state: TopBarState { revealed: revealed, progress: progress, next_tick_ms: .None },
+        request_animation: false,
+    }
+}
+
+priv fn project_tab_top_bar_eased_progress(progress: f32) -> f32 {
+    progress * progress * (3.0 - 2.0 * progress)
+}
+
+priv fn project_tab_top_bar_strip_height(
+    auto_hide: bool,
+    searching: bool,
+    strip_height: f32,
+    progress: f32
+) -> f32 {
+    if auto_hide && !searching {
+        return strip_height * project_tab_top_bar_eased_progress(progress)
+    }
+    strip_height
+}
+
+// Pure projection of native/src/project_tabs.rs restore_saved_tabs.
+// Window focus, notification, and actual persistence are not implied.
+@derive(std.Eq)
+priv struct StartupRestoreProjection {
+    state: ProjectTabState,
+    tabs: StartupTabs,
+    restoring: bool,
+    persist: bool,
+}
+
+priv fn project_tab_restore_saved_tabs_projection(
+    state: ProjectTabState,
+    tabs: StartupTabs,
+    available: Vec<str>,
+    projects_loaded: bool,
+    restoring: bool,
+    exit_present: bool,
+    dialog_open: bool
+) -> StartupRestoreProjection {
+    let eligible = tabs.restore_tabs_on_startup
+        && tabs.open_tab_ids.len() > 0
+        && !restoring
+        && state.ids.len() == 0
+        && !exit_present
+        && !dialog_open
+        && projects_loaded
+    if !eligible {
+        return StartupRestoreProjection {
+            state: state.clone(),
+            tabs: tabs.clone(),
+            restoring: restoring,
+            persist: false,
+        }
+    }
+    let plan = startup_tabs_plan(tabs, available)
+    let current = state.clone()
+    for id in plan.open {
+        current = project_tab_state_attach(current, id, .None, false, true, false)
+    }
+    let active: Option<str> = if plan.active is .Some(id) {
+        .Some(id.clone())
+    } else {
+        current.active.clone()
+    }
+    let restored = ProjectTabState {
+        ids: current.ids.clone(),
+        active: active,
+        closed: current.closed.clone(),
+    }
+    let persisted = startup_tabs_enqueue_projection(
+        tabs,
+        restored.ids,
+        [],
+        restored.active,
+        false,
+        false,
+        false
+    )
+    StartupRestoreProjection {
+        state: restored,
+        tabs: persisted.tabs,
+        restoring: false,
+        persist: persisted.enqueue,
+    }
+}
+
+priv fn project_tab_top_bar_default() -> TopBarState {
+    TopBarState { revealed: false, progress: 0.0, next_tick_ms: .None }
+}
+
+// Pure projection of native/src/project_tabs.rs set_auto_hide_top_bar.
+// Notification and actual persistence are not implied.
+@derive(std.Eq)
+priv struct AutoHideTopBarProjection {
+    tabs: StartupTabs,
+    top_bar: TopBarState,
+    enqueue: bool,
+}
+
+priv fn project_tab_set_auto_hide_top_bar_projection(
+    tabs: StartupTabs,
+    enabled: bool,
+    current_ids: Vec<str>,
+    draft_ids: Vec<str>,
+    active: Option<str>,
+    restoring: bool,
+    exit_present: bool
+) -> AutoHideTopBarProjection {
+    let changed = StartupTabs {
+        restore_tabs_on_startup: tabs.restore_tabs_on_startup,
+        auto_hide_top_bar: enabled,
+        open_tab_ids: tabs.open_tab_ids.clone(),
+        active_tab_id: tabs.active_tab_id.clone(),
+    }
+    let persisted = startup_tabs_enqueue_projection(
+        changed,
+        current_ids,
+        draft_ids,
+        active,
+        restoring,
+        exit_present,
+        false
+    )
+    AutoHideTopBarProjection {
+        tabs: persisted.tabs,
+        top_bar: project_tab_top_bar_default(),
+        enqueue: persisted.enqueue,
+    }
+}
+
+// Pure projections of native/src/project_tabs.rs creation eligibility.
+// Background creation, window dialogs, and attach effects are not implied.
+priv fn project_tab_can_create(
+    can_switch: bool,
+    searching: bool,
+    creating: bool,
+    projects_loaded: bool
+) -> bool {
+    can_switch && !searching && !creating && projects_loaded
+}
+
+priv fn project_tab_create_gate(
+    can_switch: bool,
+    searching: bool,
+    creating: bool,
+    projects_loaded: bool,
+    dialog: bool
+) -> bool {
+    project_tab_can_create(can_switch, searching, creating, projects_loaded) && !dialog
+}
+
+// Pure projection of native/src/project_tabs.rs blocks_active_input.
+priv fn project_tab_blocks_active_input(
+    exit: bool,
+    closing: Option<str>,
+    active: Option<str>
+) -> bool {
+    if exit { return true }
+    if closing is .Some(id) {
+        if active is .Some(active_id) { return id == active_id }
+    }
+    false
+}
+
+// Pure projections of native/src/project_tabs.rs projects-directory move queries.
+priv fn project_tab_has_active_project_turn(active_turns: Vec<bool>) -> bool {
+    for active in active_turns {
+        if active { return true }
+    }
+    false
+}
+
+priv fn project_tab_projects_dir_views_idle(home_idle: bool, tab_idle: Vec<bool>) -> bool {
+    if !home_idle { return false }
+    for idle in tab_idle {
+        if !idle { return false }
+    }
+    true
+}
+
+priv fn project_tab_projects_dir_save_failed(
+    home_failure: Option<str>,
+    tab_failures: Vec<Option<str>>
+) -> Option<str> {
+    if home_failure is .Some(id) { return .Some(id.clone()) }
+    for failure in tab_failures {
+        if failure is .Some(id) { return .Some(id.clone()) }
+    }
+    .None
+}
+
+// Pure projections of native/src/project_tabs.rs projects-directory move state.
+// Home/tab view updates, notifications, and window side effects are not implied.
+@derive(std.Eq)
+priv struct ProjectTabDirectoryMoveState {
+    projects_dir: str,
+    moving: bool,
+}
+
+priv fn project_tab_finish_projects_dir_move(
+    state: ProjectTabDirectoryMoveState,
+    new_dir: str
+) -> ProjectTabDirectoryMoveState {
+    ProjectTabDirectoryMoveState { projects_dir: new_dir.clone(), moving: false }
+}
+
+priv fn project_tab_abort_projects_dir_move(
+    state: ProjectTabDirectoryMoveState
+) -> ProjectTabDirectoryMoveState {
+    ProjectTabDirectoryMoveState { projects_dir: state.projects_dir.clone(), moving: false }
+}

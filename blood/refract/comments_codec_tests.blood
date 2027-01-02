@@ -1,0 +1,41 @@
+namespace refract
+
+priv fn comments_test_json(body: str) -> str {
+    let json: str = "\""
+    json.push(body)
+    json.push("\"")
+    json
+}
+
+priv fn comments_test_units_is(actual: Option<Vec<u16>>, expected: Vec<u16>) -> bool {
+    if actual is .Some(found) {
+        if found.len() != expected.len() { return false }
+        let index: u64 = 0
+        while index < expected.len() {
+            if found[index] != expected[index] { return false }
+            index += 1
+        }
+        return true
+    }
+    false
+}
+
+test "encodes valid UTF16 and escapes unpaired surrogates" {
+    assert comments_encode_context(comment_utf16("AB")) == comments_test_json("AB")
+    let unpaired: Vec<u16> = [56832]
+    let encoded = comments_encode_context(unpaired)
+    assert encoded == comments_test_json("\\ude00")
+    assert comments_test_units_is(comments_decode_context(encoded), unpaired)
+}
+
+test "decodes context escapes and rejects invalid escapes" {
+    let raw = comments_test_json("\\ude00 comments: ")
+    let expected: Vec<u16> = [56832]
+    for unit in comment_utf16(" comments: ") { expected.push(unit) }
+    assert comments_test_units_is(comments_decode_context(raw), expected)
+    let escaped = comments_test_json("\\u0041\\n")
+    assert comments_test_units_is(comments_decode_context(escaped), [65, 10])
+    assert comments_decode_context(comments_test_json("\\q")).is_none()
+    assert comments_decode_context(comments_test_json("\\u12")).is_none()
+    assert comments_decode_context("AB").is_none()
+}

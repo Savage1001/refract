@@ -1,0 +1,511 @@
+namespace refract
+
+// Pure in-memory projections of native/src/project_tab_strip.rs.
+// GPUI focus, painting, scrolling handles, and window side effects are not implied.
+priv fn project_tab_focused_reveal_offset_x(
+    viewport_left: f32,
+    viewport_width: f32,
+    tab_left: f32,
+    tab_width: f32,
+    close_focused: bool,
+    offset_x: f32
+) -> f32 {
+    let visible_width = std.f32.min(tab_width, viewport_width)
+    let left: f32 = if close_focused { tab_left + tab_width - visible_width } else { tab_left }
+    let min_offset = viewport_left - left
+    let max_offset = min_offset + (viewport_width - visible_width)
+    std.f32.clamp(offset_x, min_offset, max_offset)
+}
+
+priv fn project_tab_roving_id(ids: Vec<str>, active: Option<str>) -> Option<str> {
+    if active is .Some(id) {
+        for tab_id in ids {
+            if tab_id == id { return .Some(id.clone()) }
+        }
+    }
+    if ids.is_empty() { return .None }
+    .Some(ids[0].clone())
+}
+
+priv fn project_tab_close_label(name: str) -> str {
+    let label: str = "Close "
+    label.push(name)
+    label
+}
+
+priv fn project_tab_can_switch(closing: bool, exit: bool, moving_projects_dir: bool) -> bool {
+    !closing && !exit && !moving_projects_dir
+}
+
+@derive(Copy, std.Eq)
+priv enum ProjectTabCycleDirection {
+    Back,
+    Forward,
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabKeyProjection {
+    direction: Option<ProjectTabCycleDirection>,
+    routed: bool,
+}
+
+// Pure tab-strip key routing; window/default/prevent and focus side effects are not implied.
+priv fn project_tab_key_projection(
+    can_switch: bool,
+    control: bool,
+    alt: bool,
+    platform: bool,
+    key: str
+) -> ProjectTabKeyProjection {
+    if control || alt || platform {
+        return ProjectTabKeyProjection { direction: .None, routed: false }
+    }
+    if key == "right" {
+        return ProjectTabKeyProjection { direction: .Some(.Forward), routed: can_switch }
+    }
+    if key == "left" {
+        return ProjectTabKeyProjection { direction: .Some(.Back), routed: can_switch }
+    }
+    ProjectTabKeyProjection { direction: .None, routed: false }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabScrollProjection {
+    handled: bool,
+    changed: bool,
+    offset_x: f32,
+}
+
+// Pure vertical-to-horizontal scroll mapping; scroll handles and window events are not implied.
+priv fn project_tab_scroll_projection(
+    delta_x: f32,
+    delta_y: f32,
+    offset_x: f32,
+    max_offset_x: f32
+) -> ProjectTabScrollProjection {
+    if delta_x != 0.0 || delta_y == 0.0 {
+        return ProjectTabScrollProjection { handled: false, changed: false, offset_x: offset_x }
+    }
+    let x = std.f32.clamp(offset_x + delta_y, 0.0 - max_offset_x, 0.0)
+    ProjectTabScrollProjection {
+        handled: true,
+        changed: x != offset_x,
+        offset_x: x,
+    }
+}
+
+@derive(std.Eq)
+priv struct ProjectTabCycleProjection {
+    index: Option<u64>,
+    id: Option<str>,
+}
+
+priv fn project_tab_active_index(ids: Vec<str>, active: Option<str>) -> Option<u64> {
+    if active is .Some(id) {
+        let index: u64 = 0
+        while index < ids.len() {
+            if ids[index] == id { return .Some(index) }
+            index += 1
+        }
+    }
+    .None
+}
+
+priv fn project_tab_cycle_current(focused: Option<u64>, active: Option<u64>) -> Option<u64> {
+    if focused is .Some(index) { return .Some(index) }
+    active
+}
+
+// Pure ProjectTabs::cycle_project_tab selection; focus, dialog, and active-view effects are not implied.
+priv fn project_tab_cycle_projection(
+    ids: Vec<str>,
+    focused: Option<u64>,
+    active: Option<str>,
+    forward: bool,
+    can_switch: bool,
+    searching: bool,
+    dialog: bool
+) -> ProjectTabCycleProjection {
+    if ids.is_empty() || !can_switch || searching || dialog {
+        return ProjectTabCycleProjection { index: .None, id: .None }
+    }
+    let current = project_tab_cycle_current(focused, project_tab_active_index(ids, active))
+    if current is .Some(current_index) {
+        let last = ids.len() - 1
+        if forward && current_index < last {
+            let selected = current_index + 1
+            return ProjectTabCycleProjection {
+                index: .Some(selected),
+                id: .Some(ids[selected].clone()),
+            }
+        }
+        if !forward && current_index > 0 {
+            let selected = current_index - 1
+            return ProjectTabCycleProjection {
+                index: .Some(selected),
+                id: .Some(ids[selected].clone()),
+            }
+        }
+    }
+    let selected: u64 = if forward { 0 } else { ids.len() - 1 }
+    ProjectTabCycleProjection {
+        index: .Some(selected),
+        id: .Some(ids[selected].clone()),
+    }
+}
+
+// Pure drag-edge direction; pointer capture, auto-scroll timing, and drop slots are not implied.
+priv fn project_tab_drag_edge_direction(
+    viewport_left: f32,
+    viewport_right: f32,
+    x: f32
+) -> f32 {
+    let edge = std.f32.min(24.0, (viewport_right - viewport_left) / 3.0)
+    if edge == 0.0 { return 0.0 }
+    let left = std.f32.clamp((viewport_left + edge - x) / edge, 0.0, 1.0)
+    let right = std.f32.clamp((x - viewport_right + edge) / edge, 0.0, 1.0)
+    left - right
+}
+
+priv fn project_tab_drag_target_visible(
+    active: Option<str>,
+    target_id: str,
+    can_switch: bool
+) -> bool {
+    if !can_switch { return false }
+    if active is .Some(id) { return id == target_id }
+    false
+}
+
+priv fn project_tab_drag_elapsed(previous_elapsed_seconds: Option<f32>) -> f32 {
+    if previous_elapsed_seconds is .Some(seconds) {
+        return std.f32.min(std.f32.max(seconds, 0.0), 0.032)
+    }
+    0.0
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabDragScrollProjection {
+    apply: bool,
+    offset_x: f32,
+    request_animation: bool,
+    clear_frame: bool,
+    elapsed_seconds: f32,
+}
+
+// Pure scroll_tab_drag branch projection; scroll handles, frame timestamps, and window requests are not implied.
+priv fn project_tab_drag_scroll_projection(
+    has_press: bool,
+    live: bool,
+    drag_x_present: bool,
+    direction: f32,
+    offset_x: f32,
+    max_offset_x: f32,
+    previous_elapsed_seconds: Option<f32>
+) -> ProjectTabDragScrollProjection {
+    if !has_press {
+        return ProjectTabDragScrollProjection {
+            apply: false,
+            offset_x: offset_x,
+            request_animation: false,
+            clear_frame: false,
+            elapsed_seconds: 0.0,
+        }
+    }
+    if !live {
+        return ProjectTabDragScrollProjection {
+            apply: false,
+            offset_x: offset_x,
+            request_animation: false,
+            clear_frame: true,
+            elapsed_seconds: 0.0,
+        }
+    }
+    if !drag_x_present {
+        return ProjectTabDragScrollProjection {
+            apply: false,
+            offset_x: offset_x,
+            request_animation: false,
+            clear_frame: false,
+            elapsed_seconds: 0.0,
+        }
+    }
+    let min = 0.0 - max_offset_x
+    if (direction > 0.0 && offset_x < 0.0) || (direction < 0.0 && offset_x > min) {
+        let elapsed = project_tab_drag_elapsed(previous_elapsed_seconds)
+        let delta = 480.0 * (elapsed * direction)
+        let x = std.f32.clamp(offset_x + delta, min, 0.0)
+        return ProjectTabDragScrollProjection {
+            apply: true,
+            offset_x: x,
+            request_animation: true,
+            clear_frame: false,
+            elapsed_seconds: elapsed,
+        }
+    }
+    ProjectTabDragScrollProjection {
+        apply: false,
+        offset_x: offset_x,
+        request_animation: false,
+        clear_frame: true,
+        elapsed_seconds: 0.0,
+    }
+}
+
+priv const PROJECT_TAB_DRAG_GAP: f32 = 2.0
+
+priv fn project_tab_drop_shift(from: u64, to: u64, index: u64, width: f32) -> f32 {
+    if to <= index && index < from { return width + PROJECT_TAB_DRAG_GAP }
+    if from + 1 <= index && index <= to { return 0.0 - (width + PROJECT_TAB_DRAG_GAP) }
+    0.0
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabBoundsProjection {
+    present: bool,
+    left: f32,
+    width: f32,
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabDropSlotProjection {
+    from: u64,
+    to: u64,
+    width: f32,
+    left: f32,
+    original_left: f32,
+    preview_left: f32,
+}
+
+priv fn project_tab_drop_bound(
+    bounds: Vec<ProjectTabBoundsProjection>,
+    index: u64
+) -> Option<ProjectTabBoundsProjection> {
+    if index >= bounds.len() { return .None }
+    let bound = bounds[index]
+    if !bound.present { return .None }
+    .Some(bound)
+}
+
+// Pure DropSlot::at geometry; scroll bounds, persistence, and reordering effects are not implied.
+priv fn project_tab_drop_slot_at(
+    ids: Vec<str>,
+    target_id: str,
+    grab_x: f32,
+    x: f32,
+    offset_x: f32,
+    viewport_left: f32,
+    viewport_right: f32,
+    bounds: Vec<ProjectTabBoundsProjection>
+) -> Option<ProjectTabDropSlotProjection> {
+    let .Some(from) = project_tab_active_index(ids, .Some(target_id.clone())) else { return .None }
+    let .Some(source) = project_tab_drop_bound(bounds, from) else { return .None }
+    let width = source.width
+    let unscrolled_left = x - grab_x - offset_x
+    let center = unscrolled_left + width / 2.0
+    let to: u64 = 0
+    let index: u64 = 0
+    while index < ids.len() {
+        if index != from {
+            let bound = project_tab_drop_bound(bounds, index)
+            if bound is .Some(current_bound) {
+                let bound_center = current_bound.left + current_bound.width / 2.0
+                if !(bound_center < center) { break }
+                to += 1
+            }
+        }
+        index += 1
+    }
+    let .Some(target) = project_tab_drop_bound(bounds, to) else { return .None }
+    let left: f32 = if to > from { target.left + target.width - width } else { target.left }
+    let min = viewport_left - offset_x
+    let max = std.f32.max(viewport_right - offset_x - width, min)
+    let preview_left = std.f32.clamp(unscrolled_left, min, max)
+    .Some(ProjectTabDropSlotProjection {
+        from: from,
+        to: to,
+        width: width,
+        left: left,
+        original_left: source.left,
+        preview_left: preview_left,
+    })
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabDragMoveProjection {
+    cancel: bool,
+    drag_x: Option<f32>,
+    notify: bool,
+}
+
+// Pure move_tab_drag routing; pointer capture, cancellation, and context notification are not implied.
+priv fn project_tab_drag_move_projection(
+    has_press: bool,
+    pressed_left: bool,
+    current_drag_x: Option<f32>,
+    start_x: f32,
+    x: f32
+) -> ProjectTabDragMoveProjection {
+    if !has_press {
+        return ProjectTabDragMoveProjection { cancel: false, drag_x: current_drag_x, notify: false }
+    }
+    if !pressed_left {
+        return ProjectTabDragMoveProjection { cancel: true, drag_x: current_drag_x, notify: false }
+    }
+    let changed = current_drag_x != .Some(x)
+        && (current_drag_x.is_some() || std.f32.abs(x - start_x) >= 4.0)
+    if changed {
+        return ProjectTabDragMoveProjection { cancel: false, drag_x: .Some(x), notify: true }
+    }
+    ProjectTabDragMoveProjection { cancel: false, drag_x: current_drag_x, notify: false }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabDragCancelProjection {
+    dragging: bool,
+    clear_landing: bool,
+}
+
+// Pure cancel_tab_drag state decisions; window, context, and finish effects are not implied.
+priv fn project_tab_cancel_drag_projection(
+    has_press: bool,
+    drag_x_present: bool
+) -> ProjectTabDragCancelProjection {
+    ProjectTabDragCancelProjection {
+        dragging: has_press && drag_x_present,
+        clear_landing: !has_press,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabDragFinishProjection {
+    reorder: bool,
+    landing: bool,
+    landing_to: f32,
+}
+
+// Pure finish_tab_drag decisions; reordering, persistence, landing state, and window effects are not implied.
+priv fn project_tab_drag_finish_projection(
+    has_press: bool,
+    drag_x_present: bool,
+    slot: Option<ProjectTabDropSlotProjection>,
+    release_x_present: bool,
+    visible: bool,
+    dialog: bool,
+    reduce_motion: bool
+) -> ProjectTabDragFinishProjection {
+    if !has_press || !drag_x_present {
+        return ProjectTabDragFinishProjection { reorder: false, landing: false, landing_to: 0.0 }
+    }
+    let .Some(current) = slot else { return ProjectTabDragFinishProjection { reorder: false, landing: false, landing_to: 0.0 } }
+    let reorder = current.from != current.to && release_x_present && visible && !dialog
+    let to: f32 = if reorder { current.left } else { current.original_left }
+    let landing = !reduce_motion && visible && !dialog && current.preview_left != to
+    ProjectTabDragFinishProjection { reorder: reorder, landing: landing, landing_to: to }
+}
+
+@derive(Copy)
+priv struct ProjectTabShiftProjection {
+    shift: f32,
+    request_animation: bool,
+    position: Option<SlidingCardPosition>,
+}
+
+priv fn project_tab_shift_retarget(
+    previous: Option<SlidingCardPosition>,
+    rest: SlidingCardPosition,
+    target: f32,
+    now: f32,
+    animate: bool
+) -> SlidingCardPosition {
+    if previous is .Some(old) {
+        return sliding_card_retarget(.Some(old), target, now, animate)
+    }
+    sliding_card_retarget(.Some(rest), target, now, animate)
+}
+
+// Pure tab_shift projection; drag frames, stored positions, and window animation requests are not implied.
+priv fn project_tab_shift_projection(
+    target: f32,
+    previous: Option<SlidingCardPosition>,
+    now: f32,
+    animate: bool
+) -> ProjectTabShiftProjection {
+    if previous.is_none() && target == 0.0 {
+        return ProjectTabShiftProjection { shift: target, request_animation: false, position: .None }
+    }
+    let rest = SlidingCardPosition { target: 0.0, from: 0.0, start: now }
+    let position = project_tab_shift_retarget(previous, rest, target, now, animate)
+    let offset = sliding_card_offset(position, now)
+    let retained: Option<SlidingCardPosition> = if target != 0.0 || offset != 0.0 { .Some(position) } else { .None }
+    ProjectTabShiftProjection {
+        shift: target + offset,
+        request_animation: offset != 0.0,
+        position: retained,
+    }
+}
+
+@derive(Copy)
+priv struct ProjectTabDragFrameProjection {
+    lifted: u64,
+    preview_left: f32,
+    width: f32,
+    dragging: bool,
+    request_animation: bool,
+    slot: Option<ProjectTabDropSlotProjection>,
+}
+
+// Pure DragFrame::new press branch; window, scroll origin, and painting effects are not implied.
+priv fn project_tab_drag_frame_from_press(
+    has_press: bool,
+    visible: bool,
+    drag_x_present: bool,
+    slot: Option<ProjectTabDropSlotProjection>,
+    origin: f32
+) -> Option<ProjectTabDragFrameProjection> {
+    if !has_press || !visible || !drag_x_present { return .None }
+    let .Some(current) = slot else { return .None }
+    .Some(ProjectTabDragFrameProjection {
+        lifted: current.from,
+        preview_left: current.preview_left - origin,
+        width: current.width,
+        dragging: true,
+        request_animation: false,
+        slot: .Some(current),
+    })
+}
+
+@derive(std.Eq)
+priv struct ProjectTabDragLandingProjection {
+    id: str,
+    from: f32,
+    to: f32,
+    width: f32,
+    start: f32,
+}
+
+// Pure DragFrame::new landing branch; window animation, scroll origin, and painting effects are not implied.
+priv fn project_tab_drag_frame_from_landing(
+    ids: Vec<str>,
+    landing: ProjectTabDragLandingProjection,
+    active: Option<str>,
+    can_switch: bool,
+    origin: f32,
+    now: f32,
+    reduce_motion: bool,
+    window_visible: bool
+) -> Option<ProjectTabDragFrameProjection> {
+    let .Some(progress) = workspace_layout_progress(landing.start, now) else { return .None }
+    if reduce_motion || !window_visible { return .None }
+    let .Some(lifted) = project_tab_active_index(ids, .Some(landing.id.clone())) else { return .None }
+    if !project_tab_drag_target_visible(active, landing.id, can_switch) { return .None }
+    let x = landing.from + (landing.to - landing.from) * progress
+    .Some(ProjectTabDragFrameProjection {
+        lifted: lifted,
+        preview_left: x - origin,
+        width: landing.width,
+        dragging: false,
+        request_animation: true,
+        slot: .None,
+    })
+}

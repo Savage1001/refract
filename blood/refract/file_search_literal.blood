@@ -1,0 +1,47 @@
+namespace refract
+
+priv fn file_search_literal_search_line(text: str, line_index: u64) -> Option<str> {
+    let lines = text.split("\n")
+    if line_index >= lines.len() { return .None }
+    let raw_line = lines[line_index].clone()
+    let line_text = if raw_line.ends_with("\r") {
+        raw_line[..raw_line.len() - 1].clone()
+    } else {
+        raw_line
+    }
+    let bom = line_index == 0 && line_text.starts_with(std.text.from_scalar(0xFEFF))
+    let start = if bom { 3 } else { 0 }
+    if start > line_text.len() || !std.text.is_char_boundary(line_text, start) { return .None }
+    .Some(line_text[start..].clone())
+}
+
+priv fn file_search_first_literal_match(text: str, query: str) -> Option<EditorFindRange> {
+    if query.is_empty() { return .None }
+    let index: u64 = 0
+    while index < text.len() {
+        let consumed = editor_literal_match_bytes(text, query, index, false)
+        if consumed is .Some(consumed) {
+            return .Some(EditorFindRange { start: index, end: index + consumed })
+        }
+        let c = std.text.scalar_at(text, index)
+        index += pdf_text_char_bytes(c)
+    }
+    .None
+}
+
+priv fn file_search_literal_hit(
+    file: str,
+    text: str,
+    line_index: u64,
+    query: str,
+) -> Option<FileSearchHitProjection> {
+    if !file_search_query_accepted(query) { return .None }
+    let search_line = file_search_literal_search_line(text, line_index)
+    if search_line is .Some(line) {
+        let range = file_search_first_literal_match(line, query)
+        if range is .Some(found) {
+            return file_search_hit_from_match(file, text, line_index, found.start, found.end)
+        }
+    }
+    .None
+}

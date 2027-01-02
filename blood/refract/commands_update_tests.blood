@@ -1,0 +1,22 @@
+namespace refract
+
+test "ports commands update range adjustment and selection retention" {
+    let text = r#"λ \TeX rest"#
+    let caret = r#"λ \Te"#.len()
+    let suggestions = suggest_latex(text, caret, false)
+    if suggestions is .Some(found) {
+        assert commands_update_projection(false, true, found, 0, true, 0, false, false, 6).is_none()
+        assert commands_update_projection(true, false, found, 0, true, 0, false, false, 6).is_none()
+        let opened = commands_update_projection(true, true, found, 10, true, 0, false, false, 6)
+        assert opened is .Some(result) && result.range.0 == 13 && result.range.1 == 17 &&
+            result.item_count == 3 && result.selected == 0 && result.caret == 6 && !result.from_toolbar
+        let retained = commands_update_projection(true, true, found, 10, false, 2, true, true, 6)
+        assert retained is .Some(result) && result.selected == 2 && result.from_toolbar
+        let clamped = commands_update_projection(true, true, found, 10, false, 99, true, true, 6)
+        assert clamped is .Some(result) && result.selected == 2 && result.from_toolbar
+        let fresh = commands_update_projection(true, true, found, 10, false, 0, false, false, 6)
+        assert fresh is .Some(result) && result.selected == 0 && !result.from_toolbar
+    } else {
+        assert false
+    }
+}

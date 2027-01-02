@@ -1,0 +1,180 @@
+namespace refract
+
+@derive(std.Json, std.Eq)
+priv struct StartupTabs {
+    restore_tabs_on_startup: bool = false,
+    auto_hide_top_bar: bool = false,
+    open_tab_ids: Vec<str> = [],
+    active_tab_id: Option<str> = .None,
+}
+
+@derive(std.Eq)
+priv struct RestoredTabs {
+    open: Vec<str>,
+    active: Option<str>,
+}
+
+priv fn startup_tabs_default() -> StartupTabs {
+    StartupTabs {
+        restore_tabs_on_startup: false,
+        auto_hide_top_bar: false,
+        open_tab_ids: [],
+        active_tab_id: .None,
+    }
+}
+
+priv fn startup_tabs_parse(contents: str) -> StartupTabs {
+    if contents.len() > 65536 { return startup_tabs_default() }
+    let decoded: Option<StartupTabs> = try {
+        .Some(std.json.decode<StartupTabs>(contents)?)
+    } catch { std.json.Bad { .. } => .None }
+    if decoded is .Some(tabs) { return tabs.clone() }
+    startup_tabs_default()
+}
+
+priv fn startup_tabs_directory(path: str) -> str {
+    let os_path = std.path.OsPath.from_str(path)
+    let parent = std.path.OsPath.parent(os_path)
+    if parent is .Some(bytes) && bytes.len() > 0 {
+        return std.path.OsPath.from_bytes(bytes).to_str_lossy()
+    }
+    "."
+}
+
+priv fn startup_tabs_load(path: str) -> StartupTabs needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 65536)?? std.bytes.Bytes.new()
+    let decoded: Option<StartupTabs> = try {
+        .Some(std.json.decode_bytes<StartupTabs>(bytes.view_of())?)
+    } catch { std.json.Bad { .. } => .None }
+    if decoded is .Some(tabs) { return tabs.clone() }
+    startup_tabs_default()
+}
+
+priv fn startup_tabs_snapshot(tabs: StartupTabs) -> StartupTabs {
+    if tabs.restore_tabs_on_startup { return tabs.clone() }
+    StartupTabs {
+        restore_tabs_on_startup: false,
+        auto_hide_top_bar: tabs.auto_hide_top_bar,
+        open_tab_ids: [],
+        active_tab_id: .None,
+    }
+}
+
+priv fn startup_tabs_save_json(tabs: StartupTabs) -> str {
+    std.json.encode<StartupTabs>(startup_tabs_snapshot(tabs))
+}
+
+priv fn startup_tabs_save(path: str, tabs: StartupTabs) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = startup_tabs_directory(path)
+    if !(std.sys.Fs.exists(root)?) { std.sys.Fs.make_dir_all(root)? }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(startup_tabs_save_json(tabs))
+    bytes.push_byte(10)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+priv fn startup_tabs_plan(tabs: StartupTabs, available: Vec<str>) -> RestoredTabs {
+    if !tabs.restore_tabs_on_startup {
+        return RestoredTabs { open: [], active: .None }
+    }
+    let available_ids = std.Set<str>.new()
+    for id in available { available_ids.insert_str_view(id) }
+    let seen = std.Set<str>.new()
+    let open: Vec<str> = []
+    for id in tabs.open_tab_ids {
+        if !is_project_id(id) || !available_ids.contains_str(id) { continue }
+        if seen.insert_str_view(id) { open.push(id.clone()) }
+    }
+    let active: Option<str> = .None
+    if tabs.active_tab_id is .Some(selected) {
+        for id in open {
+            if id == selected { active = .Some(selected.clone()) }
+        }
+    }
+    RestoredTabs { open: open, active: active }
+}
+
+// Pure projection of native/src/project_tabs.rs enqueue_startup_tabs.
+// The enqueue flag is a decision only; actual persistence is not implied.
+@derive(std.Eq)
+priv struct StartupTabsEnqueueProjection {
+    tabs: StartupTabs,
+    enqueue: bool,
+}
+
+priv fn startup_tabs_enqueue_projection(
+    tabs: StartupTabs,
+    current_ids: Vec<str>,
+    draft_ids: Vec<str>,
+    active: Option<str>,
+    restoring: bool,
+    exit_present: bool,
+    for_exit: bool
+) -> StartupTabsEnqueueProjection {
+    let allowed = if for_exit {
+        tabs.restore_tabs_on_startup && !restoring
+    } else {
+        !restoring && !exit_present
+    }
+    if !allowed {
+        return StartupTabsEnqueueProjection { tabs: tabs.clone(), enqueue: false }
+    }
+    if !tabs.restore_tabs_on_startup {
+        return StartupTabsEnqueueProjection {
+            tabs: startup_tabs_snapshot(tabs),
+            enqueue: true,
+        }
+    }
+    let drafts = std.Set<str>.new()
+    for id in draft_ids { drafts.insert_str_view(id) }
+    let open: Vec<str> = []
+    for id in current_ids {
+        if !drafts.contains_str(id) { open.push(id.clone()) }
+    }
+    let selected: Option<str> = .None
+    if active is .Some(id) {
+        for tab_id in open {
+            if tab_id == id { selected = .Some(id.clone()) }
+        }
+    }
+    StartupTabsEnqueueProjection {
+        tabs: StartupTabs {
+            restore_tabs_on_startup: true,
+            auto_hide_top_bar: tabs.auto_hide_top_bar,
+            open_tab_ids: open,
+            active_tab_id: selected,
+        },
+        enqueue: true,
+    }
+}
+
+// Pure projection of native/src/project_tabs.rs set_restore_tabs_on_startup.
+// Current tabs stay untouched; actual persistence and notification are not implied.
+priv fn startup_tabs_set_restore_projection(
+    tabs: StartupTabs,
+    restore: bool,
+    current_ids: Vec<str>,
+    draft_ids: Vec<str>,
+    active: Option<str>,
+    restoring: bool,
+    exit_present: bool
+) -> StartupTabsEnqueueProjection {
+    if tabs.restore_tabs_on_startup == restore {
+        return StartupTabsEnqueueProjection { tabs: tabs.clone(), enqueue: false }
+    }
+    let changed = StartupTabs {
+        restore_tabs_on_startup: restore,
+        auto_hide_top_bar: tabs.auto_hide_top_bar,
+        open_tab_ids: tabs.open_tab_ids.clone(),
+        active_tab_id: tabs.active_tab_id.clone(),
+    }
+    startup_tabs_enqueue_projection(
+        changed,
+        current_ids,
+        draft_ids,
+        active,
+        restoring,
+        exit_present,
+        false
+    )
+}

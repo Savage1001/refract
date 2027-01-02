@@ -1,0 +1,1300 @@
+namespace refract
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+priv struct Project {
+    id: str,
+    name: str,
+    created: Option<str>,
+    root_file: Option<str>,
+    engine: std.json.Value = .Null,
+    draft_mode: std.json.Value = .Null,
+    tab_draft: bool = false,
+}
+
+priv fn is_project_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_hexdigit(b) && b != 45 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn read_project_metadata(path: str) -> Option<Project> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 65536)?? std.bytes.Bytes.new()
+    let decoded: Option<Project> = try {
+        .Some(std.json.decode_bytes<Project>(bytes.view_of())?)
+    } catch { std.json.Bad { .. } => .None }
+    decoded
+}
+
+priv fn created_timestamp(project: Project) -> Option<std.time.Timestamp> {
+    if project.created is .Some(text) {
+        let parsed: Option<std.time.Timestamp> = try {
+            .Some(std.time.parse_rfc3339(text)?)
+        } catch { std.Malformed { .. } => .None }
+        parsed
+    } else {
+        .None
+    }
+}
+
+priv fn compare_projects(left: Project, right: Project) -> std.Ordering {
+    let left_created = created_timestamp(left)
+    let right_created = created_timestamp(right)
+    let order = std.Ord.cmp(right_created, left_created)
+    if order != .Equal { return order }
+    let raw_order = std.Ord.cmp(right.created, left.created)
+    if raw_order != .Equal { return raw_order }
+    let name_order = std.text.cmp(left.name.lower(), right.name.lower())
+    if name_order != .Equal { return name_order }
+    std.text.cmp(left.id, right.id)
+}
+
+priv fn project_root_file(project: Project) -> str {
+    if project.root_file is .Some(path) && !path.is_empty() { return path.clone() }
+    "main.tex"
+}
+
+priv fn project_root_path(project: Project) -> Option<str> {
+    normalize_project_path(project_root_file(project))
+}
+
+priv fn list_projects(projects_dir: str) -> Vec<Project> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(projects_dir)?? false) { return [] }
+    let entries = std.sys.Fs.list(projects_dir)?? []
+    let projects = []
+    for entry in entries {
+        if is_project_id(entry.name) && entry.kind == .Dir {
+            let folder = std.path.join(projects_dir, entry.name)
+            let metadata_path = std.path.join(folder, ".refract.json")
+            let project = read_project_metadata(metadata_path)
+            if project is .Some(p) && p.id == entry.name && !p.tab_draft {
+                projects.push(p)
+            }
+        }
+    }
+    projects.sort_by({ (left: Project, right: Project) -> std.Ordering => compare_projects(left, right) })
+    projects
+}
+
+// Pure data projection of native/src/project_store.rs read_local_file
+// bounded-read size-limit rejection error gate. Caller-supplied open/metadata/
+// read/length outcomes and limit keep open_local_file, canonicalization,
+// symlink_metadata/metadata, File::open, file.metadata, take/read_to_end,
+// filesystem, JSON decoding, and App effects out. Existing project_store
+// filesystem readers and thumbnail-specific size-skip/preview projections remain
+// separate. bytes_returned represents Ok(bytes) as data only; too_large_error
+// represents Err(too_large()) as data only; error_propagated represents open,
+// metadata, and read failures plus size-limit rejection as data only; no
+// filesystem or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct LocalFileBoundedReadProjection {
+    open_succeeded: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_within_limit: bool,
+    read_attempted: bool,
+    read_succeeded: bool,
+    read_within_limit: bool,
+    bytes_returned: bool,
+    too_large_error: bool,
+    error_propagated: bool,
+}
+
+priv fn local_file_bounded_read_error_gate_projection(
+    open_ok: bool,
+    metadata_ok: bool,
+    metadata_len: u64,
+    read_ok: bool,
+    read_len: u64,
+    limit: u64
+) -> LocalFileBoundedReadProjection {
+    let open_succeeded = open_ok
+    let metadata_attempted = open_succeeded
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let metadata_within_limit = metadata_succeeded && metadata_len <= limit
+    let read_attempted = metadata_within_limit
+    let read_succeeded = read_attempted && read_ok
+    let read_within_limit = read_succeeded && read_len <= limit
+    let bytes_returned = read_within_limit
+    let open_failed = !open_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let read_failed = read_attempted && !read_ok
+    let metadata_too_large = metadata_succeeded && metadata_len > limit
+    let read_too_large = read_succeeded && read_len > limit
+    let too_large_error = metadata_too_large || read_too_large
+    let error_propagated = open_failed || metadata_failed || read_failed || too_large_error
+    return LocalFileBoundedReadProjection {
+        open_succeeded: open_succeeded,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_within_limit: metadata_within_limit,
+        read_attempted: read_attempted,
+        read_succeeded: read_succeeded,
+        read_within_limit: read_within_limit,
+        bytes_returned: bytes_returned,
+        too_large_error: too_large_error,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs read_local_file success value.
+// Caller-supplied owned bytes keep open_local_file, canonicalization, filesystem,
+// path, File::open, file.metadata, take/read_to_end, reading, and App effects out.
+// Existing local_file_bounded_read_error_gate_projection and filesystem readers remain
+// separate. bytes.clone() represents Ok(bytes) as data only; no filesystem, path,
+// reading, or App effect is performed.
+priv fn local_file_bounded_read_value_projection(bytes: Vec<u8>) -> Vec<u8> {
+    bytes.clone()
+}
+
+// Pure data projection of native/src/project_store.rs open_local_file
+// path-validation error gate. Caller-supplied folder/path-canonicalize,
+// containment/regular-file/metadata/open outcomes keep canonicalize,
+// starts_with, fs::metadata, File::open, filesystem, JSON decoding, and App
+// effects out. Existing bounded-read and thumbnail-specific path/open gates
+// remain separate. file_returned represents Ok(File) as data only;
+// invalid_input_error represents the native InvalidInput branch as data only;
+// error_propagated represents canonicalize/metadata/open failures plus
+// invalid-input rejection as data only; no filesystem or App effect is performed.
+// An outside path short-circuits metadata, matching native || evaluation.
+@derive(Copy, std.Eq)
+priv struct LocalFileOpenProjection {
+    folder_canonicalized: bool,
+    path_canonicalize_attempted: bool,
+    path_canonicalized: bool,
+    containment_checked: bool,
+    contained: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    regular_file: bool,
+    open_attempted: bool,
+    open_succeeded: bool,
+    file_returned: bool,
+    invalid_input_error: bool,
+    error_propagated: bool,
+}
+
+priv fn local_file_open_path_validation_error_gate_projection(
+    folder_canonicalize_ok: bool,
+    path_canonicalize_ok: bool,
+    contained: bool,
+    metadata_ok: bool,
+    regular_file: bool,
+    open_ok: bool
+) -> LocalFileOpenProjection {
+    let folder_canonicalized = folder_canonicalize_ok
+    let path_canonicalize_attempted = folder_canonicalized
+    let path_canonicalized = path_canonicalize_attempted && path_canonicalize_ok
+    let containment_checked = path_canonicalized
+    let path_contained = containment_checked && contained
+    let metadata_attempted = path_contained
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let regular_file_gate = metadata_succeeded && regular_file
+    let open_attempted = regular_file_gate
+    let open_succeeded = open_attempted && open_ok
+    let file_returned = open_succeeded
+    let folder_canonicalize_failed = !folder_canonicalize_ok
+    let path_canonicalize_failed = path_canonicalize_attempted && !path_canonicalize_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let outside = containment_checked && !contained
+    let not_regular = metadata_succeeded && !regular_file
+    let invalid_input_error = outside || not_regular
+    let open_failed = open_attempted && !open_ok
+    let error_propagated = folder_canonicalize_failed || path_canonicalize_failed || metadata_failed || invalid_input_error || open_failed
+    return LocalFileOpenProjection {
+        folder_canonicalized: folder_canonicalized,
+        path_canonicalize_attempted: path_canonicalize_attempted,
+        path_canonicalized: path_canonicalized,
+        containment_checked: containment_checked,
+        contained: path_contained,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        regular_file: regular_file_gate,
+        open_attempted: open_attempted,
+        open_succeeded: open_succeeded,
+        file_returned: file_returned,
+        invalid_input_error: invalid_input_error,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs list_projects
+// per-entry metadata decode/acceptance gate. Caller-supplied read/decode/
+// id-match/tab-draft outcomes keep read_local_file, serde_json::from_slice,
+// Project::is_tab_draft, project.refresh_derived, projects.push, filesystem,
+// JSON decoding, clock/derived, and App effects out. Existing read_project_metadata/
+// list_projects filesystem implementations and bounded-read/open-path projections
+// remain separate; later sorting is not implied. accepted and recorded represent
+// native acceptance/push as data only; skipped represents the native continue or
+// implicit skip branches as data only; no filesystem, JSON decoding, clock/derived,
+// or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectListMetadataAcceptanceProjection {
+    read_succeeded: bool,
+    decode_attempted: bool,
+    decode_succeeded: bool,
+    id_check_attempted: bool,
+    id_matched: bool,
+    tab_draft_checked: bool,
+    accepted: bool,
+    recorded: bool,
+    skipped: bool,
+}
+
+priv fn project_list_metadata_decode_acceptance_projection(
+    read_ok: bool,
+    decode_ok: bool,
+    id_matches: bool,
+    tab_draft: bool
+) -> ProjectListMetadataAcceptanceProjection {
+    let read_succeeded = read_ok
+    let decode_attempted = read_succeeded
+    let decode_succeeded = decode_attempted && decode_ok
+    let id_check_attempted = decode_succeeded
+    let id_matched = id_check_attempted && id_matches
+    let tab_draft_checked = id_matched
+    let accepted = tab_draft_checked && !tab_draft
+    let recorded = accepted
+    let skipped = !accepted
+    return ProjectListMetadataAcceptanceProjection {
+        read_succeeded: read_succeeded,
+        decode_attempted: decode_attempted,
+        decode_succeeded: decode_succeeded,
+        id_check_attempted: id_check_attempted,
+        id_matched: id_matched,
+        tab_draft_checked: tab_draft_checked,
+        accepted: accepted,
+        recorded: recorded,
+        skipped: skipped,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs list_projects
+// per-entry directory gate. Caller-supplied entry/file-type/directory outcomes
+// keep entry, file_name/to_str/is_project_id, entry.file_type, filesystem, JSON
+// decoding, metadata reading, clock/derived, and App effects out. Existing
+// is_project_id and metadata acceptance projections remain separate; ID filtering,
+// later metadata reading, and sorting are not implied. skipped represents the
+// native non-directory continue branch as data only; metadata_read_attempted
+// represents the subsequent read_local_file attempt as data only;
+// error_propagated represents entry/file_type failures as data only; no
+// filesystem, JSON decoding, clock/derived, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectListEntryDirectoryProjection {
+    entry_succeeded: bool,
+    file_type_attempted: bool,
+    file_type_succeeded: bool,
+    directory_checked: bool,
+    is_directory: bool,
+    skipped: bool,
+    metadata_read_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn project_list_entry_directory_gate_projection(
+    entry_ok: bool,
+    file_type_ok: bool,
+    directory: bool
+) -> ProjectListEntryDirectoryProjection {
+    let entry_succeeded = entry_ok
+    let file_type_attempted = entry_succeeded
+    let file_type_succeeded = file_type_attempted && file_type_ok
+    let directory_checked = file_type_succeeded
+    let directory_gate = directory_checked && directory
+    let metadata_read_attempted = directory_gate
+    let skipped = directory_checked && !directory
+    let entry_failed = !entry_ok
+    let file_type_failed = file_type_attempted && !file_type_ok
+    let error_propagated = entry_failed || file_type_failed
+    return ProjectListEntryDirectoryProjection {
+        entry_succeeded: entry_succeeded,
+        file_type_attempted: file_type_attempted,
+        file_type_succeeded: file_type_succeeded,
+        directory_checked: directory_checked,
+        is_directory: directory_gate,
+        skipped: skipped,
+        metadata_read_attempted: metadata_read_attempted,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs visit_project_directory
+// parent-depth limit rejection error gate. Caller-supplied parent-depth/max-depth/
+// read-dir outcomes keep parent.depth, MAX_PROJECT_FILE_DEPTH, root.join(parent),
+// fs::read_dir, entry iteration, filesystem, path evaluation, and App effects out.
+// Existing generic project-path depth checks and list/tree projections remain
+// separate; no directory enumeration or App effect is performed. depth_exceeded
+// and invalid_data_error represent the native InvalidData rejection as data only;
+// read_dir_attempted/read_dir_succeeded represent the subsequent read_dir gate as
+// data only; error_propagated represents depth rejection plus read_dir failure as
+// data only. Entry iteration, visitation, and the final Ok(()) are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeVisitDepthProjection {
+    depth_exceeded: bool,
+    within_limit: bool,
+    invalid_data_error: bool,
+    read_dir_attempted: bool,
+    read_dir_succeeded: bool,
+    error_propagated: bool,
+}
+
+priv fn project_tree_visit_directory_depth_gate_projection(
+    parent_depth: u64,
+    max_depth: u64,
+    read_dir_ok: bool
+) -> ProjectTreeVisitDepthProjection {
+    let depth_exceeded = parent_depth > max_depth
+    let within_limit = !depth_exceeded
+    let invalid_data_error = depth_exceeded
+    let read_dir_attempted = within_limit
+    let read_dir_succeeded = read_dir_attempted && read_dir_ok
+    let read_dir_failed = read_dir_attempted && !read_dir_ok
+    let error_propagated = invalid_data_error || read_dir_failed
+    return ProjectTreeVisitDepthProjection {
+        depth_exceeded: depth_exceeded,
+        within_limit: within_limit,
+        invalid_data_error: invalid_data_error,
+        read_dir_attempted: read_dir_attempted,
+        read_dir_succeeded: read_dir_succeeded,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs visit_project_directory
+// per-entry metadata NotFound skip/error gate. Caller-supplied entry metadata
+// outcome (0 success, 1 NotFound, 2 another error), entry-is-dir state, and
+// directory-recheck outcome keep entry.metadata, fs::symlink_metadata, entry.path,
+// filesystem, path evaluation, link checks, visitation, and App effects out.
+// Existing depth, list-entry, thumbnail-removal, and version-recheck projections
+// remain separate. Outcome roles outside 0..=2 are represented by valid as data
+// only. The recheck outcome is ignored when no directory recheck is attempted.
+// directory_recheck_attempted represents the native info.is_dir branch;
+// not_found_skipped represents the native continue branch; error_propagated
+// represents other metadata errors; metadata_returned represents Ok(info) as data
+// only. No filesystem, path, link, visitation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeVisitMetadataProjection {
+    entry_succeeded: bool,
+    directory_recheck_attempted: bool,
+    directory_recheck_succeeded: bool,
+    metadata_returned: bool,
+    not_found_skipped: bool,
+    error_propagated: bool,
+    valid: bool,
+}
+
+priv fn project_tree_visit_metadata_not_found_gate_projection(
+    entry_outcome: u64,
+    entry_is_dir: bool,
+    recheck_outcome: u64
+) -> ProjectTreeVisitMetadataProjection {
+    let entry_valid = entry_outcome <= 2
+    let entry_succeeded = entry_valid && entry_outcome == 0
+    let entry_not_found = entry_valid && entry_outcome == 1
+    let entry_failed = entry_valid && entry_outcome == 2
+    let directory_recheck_attempted = entry_succeeded && entry_is_dir
+    let recheck_valid = !directory_recheck_attempted || recheck_outcome <= 2
+    let valid = entry_valid && recheck_valid
+    let directory_recheck_succeeded = directory_recheck_attempted && recheck_valid && recheck_outcome == 0
+    let recheck_not_found = directory_recheck_attempted && recheck_valid && recheck_outcome == 1
+    let recheck_failed = directory_recheck_attempted && recheck_valid && recheck_outcome == 2
+    let metadata_returned = (entry_succeeded && !entry_is_dir) || directory_recheck_succeeded
+    let not_found_skipped = entry_not_found || recheck_not_found
+    let error_propagated = entry_failed || recheck_failed
+    return ProjectTreeVisitMetadataProjection {
+        entry_succeeded: entry_succeeded,
+        directory_recheck_attempted: directory_recheck_attempted,
+        directory_recheck_succeeded: directory_recheck_succeeded,
+        metadata_returned: metadata_returned,
+        not_found_skipped: not_found_skipped,
+        error_propagated: error_propagated,
+        valid: valid,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs visit_project_directory
+// per-entry link-skip gate. Caller-supplied symlink/link outcomes keep
+// info.file_type, project_management::is_link, entry.path, filesystem, path
+// evaluation, visitation, and App effects out. Existing source-path link-error
+// and thumbnail PDF link gates remain separate; this represents the native
+// continue branch as data only. link_checked represents the rhs of the native
+// || short-circuit; linked is ignored when symlink is true; link_skipped
+// represents the continue branch and link_check_passed is only a data gate.
+// No filesystem, path, link, visitation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeVisitLinkProjection {
+    symlink: bool,
+    link_checked: bool,
+    linked: bool,
+    link_skipped: bool,
+    link_check_passed: bool,
+}
+
+priv fn project_tree_visit_link_skip_gate_projection(
+    symlink: bool,
+    linked: bool
+) -> ProjectTreeVisitLinkProjection {
+    let link_checked = !symlink
+    let linked_gate = link_checked && linked
+    let link_skipped = symlink || linked_gate
+    let link_check_passed = !link_skipped
+    return ProjectTreeVisitLinkProjection {
+        symlink: symlink,
+        link_checked: link_checked,
+        linked: linked_gate,
+        link_skipped: link_skipped,
+        link_check_passed: link_check_passed,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs visit_project_directory
+// per-entry file/directory visitation gate. Caller-supplied is-dir/is-file/visit
+// outcomes keep info.is_dir, info.is_file, entry, path, visit, filesystem, path
+// evaluation, and App effects out. Existing list-entry directory and file-tree
+// projections remain separate. file_checked represents the rhs of the native
+// || short-circuit; is-file is ignored when is-dir is true. file_type_match
+// represents the native if branch; visit_attempted/visit_succeeded represent
+// the callback gate and result as data only; visit_skipped represents the
+// implicit no-visit branch; error_propagated represents visit failure as data
+// only. visit_directory represents the callback's is-dir argument as data only.
+// No filesystem, path, visitation, or App effect is performed; the final Ok(())
+// and later tree sorting are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeVisitFileDirectoryProjection {
+    visit_directory: bool,
+    file_checked: bool,
+    file_type_match: bool,
+    visit_attempted: bool,
+    visit_succeeded: bool,
+    visit_skipped: bool,
+    error_propagated: bool,
+}
+
+priv fn project_tree_visit_file_directory_gate_projection(
+    is_dir: bool,
+    is_file: bool,
+    visit_ok: bool
+) -> ProjectTreeVisitFileDirectoryProjection {
+    let file_checked = !is_dir
+    let file_gate = file_checked && is_file
+    let file_type_match = is_dir || file_gate
+    let visit_attempted = file_type_match
+    let visit_succeeded = visit_attempted && visit_ok
+    let visit_skipped = !file_type_match
+    let visit_failed = visit_attempted && !visit_ok
+    let error_propagated = visit_failed
+    return ProjectTreeVisitFileDirectoryProjection {
+        visit_directory: is_dir,
+        file_checked: file_checked,
+        file_type_match: file_type_match,
+        visit_attempted: visit_attempted,
+        visit_succeeded: visit_succeeded,
+        visit_skipped: visit_skipped,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs project_directory
+// validation error gate. Caller-supplied id/canonicalize/metadata/directory
+// outcomes keep is_project_id, canonicalize, join, fs::symlink_metadata,
+// filesystem, path evaluation, and App effects out. Existing local-file open
+// path-validation and version snapshot project-input projections remain separate.
+// invalid_id_error and invalid_folder_error represent the native InvalidInput
+// branches as data only; project_dir_returned represents Ok(project_dir) as data
+// only; error_propagated represents canonicalize/metadata failures plus
+// invalid-input rejection as data only. No filesystem, path, or App effect is
+// performed.
+@derive(Copy, std.Eq)
+priv struct ProjectDirectoryValidationProjection {
+    id_valid: bool,
+    canonicalize_attempted: bool,
+    canonicalized: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    directory_checked: bool,
+    is_directory: bool,
+    invalid_id_error: bool,
+    invalid_folder_error: bool,
+    project_dir_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn project_directory_validation_error_gate_projection(
+    id_valid: bool,
+    canonicalize_ok: bool,
+    metadata_ok: bool,
+    is_dir: bool
+) -> ProjectDirectoryValidationProjection {
+    let valid_id = id_valid
+    let canonicalize_attempted = valid_id
+    let canonicalized = canonicalize_attempted && canonicalize_ok
+    let metadata_attempted = canonicalized
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let directory_checked = metadata_succeeded
+    let directory_gate = directory_checked && is_dir
+    let invalid_id_error = !valid_id
+    let invalid_folder_error = directory_checked && !is_dir
+    let project_dir_returned = directory_gate
+    let canonicalize_failed = canonicalize_attempted && !canonicalize_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let error_propagated = invalid_id_error || canonicalize_failed || metadata_failed || invalid_folder_error
+    return ProjectDirectoryValidationProjection {
+        id_valid: valid_id,
+        canonicalize_attempted: canonicalize_attempted,
+        canonicalized: canonicalized,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        directory_checked: directory_checked,
+        is_directory: directory_gate,
+        invalid_id_error: invalid_id_error,
+        invalid_folder_error: invalid_folder_error,
+        project_dir_returned: project_dir_returned,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs read_project_entries
+// per-entry child-read error gate. Caller-supplied directory/child-read outcomes
+// keep path.name, read_project_entries, visit_project_directory, entry pushing,
+// thumbnail_stamp, sorting, filesystem, path evaluation, and App effects out.
+// Existing version snapshot tree-read and thumbnail-stamp projections remain
+// separate. child_read_attempted represents directory.then; child_read_succeeded
+// and children_present represent Ok(Some(children)) as data only; children_none
+// and child_read_skipped represent Ok(None) for a non-directory as data only;
+// error_propagated represents the native transpose()? failure as data only.
+// No child read, visitation, thumbnail, path, filesystem, sorting, or App effect
+// is performed; later entry and tree stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeChildReadProjection {
+    directory: bool,
+    child_read_attempted: bool,
+    child_read_succeeded: bool,
+    children_present: bool,
+    children_none: bool,
+    child_read_skipped: bool,
+    error_propagated: bool,
+}
+
+priv fn project_tree_child_read_error_gate_projection(
+    directory: bool,
+    child_read_ok: bool
+) -> ProjectTreeChildReadProjection {
+    let child_read_attempted = directory
+    let child_read_succeeded = child_read_attempted && child_read_ok
+    let children_present = child_read_succeeded
+    let children_none = !directory
+    let child_read_skipped = !directory
+    let child_read_failed = child_read_attempted && !child_read_ok
+    let error_propagated = child_read_failed
+    return ProjectTreeChildReadProjection {
+        directory: directory,
+        child_read_attempted: child_read_attempted,
+        child_read_succeeded: child_read_succeeded,
+        children_present: children_present,
+        children_none: children_none,
+        child_read_skipped: child_read_skipped,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs visit_project_directory
+// per-entry component-name skip and path-join error gate. Caller-supplied
+// UTF-8/component/join outcomes keep entry.file_name, to_str,
+// valid_project_component, parent.join_component, filesystem, path evaluation,
+// metadata, link checks, visitation, and App effects out. Existing project_path
+// component/join helpers and the earlier visit depth/metadata/link/file gates
+// remain separate. component_checked represents the filter predicate as data
+// only; component_accepted and component_skipped represent the Some/else
+// branches as data only; join_attempted/join_succeeded/path_returned represent
+// join_component and Ok(path) as data only; error_propagated represents the
+// native ? failure as data only. No filesystem, path, visitation, or App effect
+// is performed; later metadata and visitation stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeVisitComponentProjection {
+    utf8_present: bool,
+    component_checked: bool,
+    component_accepted: bool,
+    component_skipped: bool,
+    join_attempted: bool,
+    join_succeeded: bool,
+    path_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn project_tree_visit_component_gate_projection(
+    utf8_ok: bool,
+    component_ok: bool,
+    join_ok: bool
+) -> ProjectTreeVisitComponentProjection {
+    let utf8_present = utf8_ok
+    let component_checked = utf8_present
+    let component_accepted = component_checked && component_ok
+    let component_skipped = !component_accepted
+    let join_attempted = component_accepted
+    let join_succeeded = join_attempted && join_ok
+    let path_returned = join_succeeded
+    let join_failed = join_attempted && !join_ok
+    let error_propagated = join_failed
+    return ProjectTreeVisitComponentProjection {
+        utf8_present: utf8_present,
+        component_checked: component_checked,
+        component_accepted: component_accepted,
+        component_skipped: component_skipped,
+        join_attempted: join_attempted,
+        join_succeeded: join_succeeded,
+        path_returned: path_returned,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs visit_project_directory
+// per-entry `entry?` error gate. Caller-supplied entry-yield/entry outcomes keep
+// fs::read_dir, root.join(parent), entry iteration, entry.file_name, component
+// and path helpers, metadata, link checks, visitation, filesystem, and App
+// effects out. Existing depth/read-dir and version-list directory projections
+// remain separate. entry_yielded represents a yielded iterator item as data
+// only; entry_attempted/entry_succeeded/entry_failed represent `let entry =
+// entry?` as data only; error_propagated represents the native ? failure as
+// data only. No filesystem, path, visitation, or App effect is performed; later
+// component and metadata stages and the final Ok(()) are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeVisitEntryProjection {
+    entry_yielded: bool,
+    entry_attempted: bool,
+    entry_succeeded: bool,
+    entry_failed: bool,
+    error_propagated: bool,
+}
+
+priv fn project_tree_visit_entry_error_gate_projection(
+    entry_yielded: bool,
+    entry_ok: bool
+) -> ProjectTreeVisitEntryProjection {
+    let entry_attempted = entry_yielded
+    let entry_succeeded = entry_attempted && entry_ok
+    let entry_failed = entry_attempted && !entry_ok
+    let error_propagated = entry_failed
+    return ProjectTreeVisitEntryProjection {
+        entry_yielded: entry_yielded,
+        entry_attempted: entry_attempted,
+        entry_succeeded: entry_succeeded,
+        entry_failed: entry_failed,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs read_source
+// preview-match error gate. Caller-supplied inspect outcome and preview role
+// (0 Text, 1 Unsupported, other roles Image/Pdf/other) keep inspect_file,
+// project_directory, source_path, read_local_file, preview decoding,
+// filesystem, path evaluation, and App effects out. Existing
+// file_preview_inspect_projection remains separate. inspect_failed represents
+// the native inspect_file(...)? failure as data only; text_returned represents
+// Ok(source) as data only; unsupported_error and not_text_error represent the
+// InvalidData match branches as data only; error_propagated represents inspect
+// and match failures as data only. No filesystem, path, preview, or App effect
+// is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectReadSourcePreviewMatchProjection {
+    inspect_succeeded: bool,
+    inspect_failed: bool,
+    text_returned: bool,
+    unsupported_error: bool,
+    not_text_error: bool,
+    error_propagated: bool,
+}
+
+priv fn project_read_source_preview_match_gate_projection(
+    inspect_ok: bool,
+    preview_role: u64
+) -> ProjectReadSourcePreviewMatchProjection {
+    let inspect_succeeded = inspect_ok
+    let inspect_failed = !inspect_ok
+    let text_preview = preview_role == 0
+    let unsupported_preview = preview_role == 1
+    let text_returned = inspect_succeeded && text_preview
+    let unsupported_error = inspect_succeeded && unsupported_preview
+    let not_text_error = inspect_succeeded && !text_preview && !unsupported_preview
+    let error_propagated = inspect_failed || unsupported_error || not_text_error
+    return ProjectReadSourcePreviewMatchProjection {
+        inspect_succeeded: inspect_succeeded,
+        inspect_failed: inspect_failed,
+        text_returned: text_returned,
+        unsupported_error: unsupported_error,
+        not_text_error: not_text_error,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs read_source success value.
+// Caller-supplied source text keeps inspect_file, project_directory, source_path,
+// read_local_file, filesystem, path evaluation, preview decoding, and App effects out.
+// Existing project_read_source_preview_match_gate_projection and
+// file_preview_inspect_projection remain separate. source.clone() represents
+// Preview::Text(source) -> Ok(source) as data only. No filesystem, path, inspect,
+// preview-decoding, or App effect is performed.
+priv fn project_read_source_value_projection(source: str) -> str {
+    source.clone()
+}
+
+// Pure data projection of native/src/project_store.rs source_path success value.
+// Caller-supplied target text keeps ProjectFilePath::new, path components,
+// project_dir.to_owned, target.push, fs::symlink_metadata,
+// project_management::is_link, filesystem, path evaluation, link checks, and App
+// effects out. Existing source-path link gates and generic path-join projections
+// remain separate. target.clone() represents Ok(target) as data only. No
+// filesystem, path evaluation, link-check, or App effect is performed.
+priv fn project_source_path_value_projection(target: str) -> str {
+    target.clone()
+}
+
+// Pure data projection of native/src/project_store.rs save_lock_for.
+// Caller-supplied canonicalize/key/map/weak/lock outcomes keep SAVE_LOCKS,
+// get_or_init, fs::canonicalize, target.to_path_buf, Mutex::lock,
+// poisoned.into_inner, HashMap::retain/get/insert, Weak::upgrade, Arc::new,
+// Arc::downgrade, filesystem, canonicalization, lock-map mutation, lock
+// acquisition, and App effects out. Existing project-thumbnail save-lock
+// serialization/cancellation projections remain separate. canonical_key and
+// fallback_key represent canonicalize unwrap_or_else key selection as data only;
+// poison_recovered represents lock poison recovery as data only; dead_entry_removed
+// represents retain's weak.upgrade().is_some() filtering as data only;
+// existing_lock_reused and new_lock_inserted represent get/upgrade reuse versus
+// Arc::new plus insert as data only; lock_returned represents the returned Arc as
+// data only. No filesystem, canonicalization, lock-map mutation, lock acquisition,
+// or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveLockForProjection {
+    canonical_key: bool,
+    fallback_key: bool,
+    poison_recovered: bool,
+    dead_entry_removed: bool,
+    existing_lock_reused: bool,
+    new_lock_inserted: bool,
+    lock_returned: bool,
+}
+
+priv fn project_save_lock_for_data_projection(
+    canonicalized: bool,
+    poisoned: bool,
+    dead_entry: bool,
+    existing_live: bool
+) -> ProjectSaveLockForProjection {
+    let canonical_key = canonicalized
+    let fallback_key = !canonicalized
+    let poison_recovered = poisoned
+    let dead_entry_removed = dead_entry
+    let existing_lock_reused = existing_live
+    let new_lock_inserted = !existing_live
+    let lock_returned = true
+    return ProjectSaveLockForProjection {
+        canonical_key: canonical_key,
+        fallback_key: fallback_key,
+        poison_recovered: poison_recovered,
+        dead_entry_removed: dead_entry_removed,
+        existing_lock_reused: existing_lock_reused,
+        new_lock_inserted: new_lock_inserted,
+        lock_returned: lock_returned,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs save_source
+// initial expected-content conflict and no-op gate. Caller-supplied read/content/
+// expected-edited outcomes keep project_directory, source_path, save_lock_for,
+// lock acquisition, read_local_file, filesystem, path evaluation, draft
+// validation, comments, staging, persisting, and App effects out. Existing
+// source-path link, save-lock, and staging/atomic-write projections remain
+// separate. read_failed represents the initial read_local_file(...)? failure as
+// data only; content_match/conflict_error represent the expected-content check
+// as data only; noop_returned represents expected == edited -> Ok(()) as data
+// only; validation_attempted represents the later draft-validation gate as data
+// only; error_propagated represents initial read/conflict failures as data only.
+// No filesystem, path, save-lock, or App effect is performed; later stages are
+// not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceInitialProjection {
+    read_succeeded: bool,
+    read_failed: bool,
+    content_match: bool,
+    conflict_error: bool,
+    noop_returned: bool,
+    validation_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_initial_gate_projection(
+    read_ok: bool,
+    content_matches: bool,
+    expected_equals_edited: bool
+) -> ProjectSaveSourceInitialProjection {
+    let read_succeeded = read_ok
+    let read_failed = !read_ok
+    let content_match = read_succeeded && content_matches
+    let conflict_error = read_succeeded && !content_matches
+    let noop_returned = content_match && expected_equals_edited
+    let validation_attempted = content_match && !expected_equals_edited
+    let error_propagated = read_failed || conflict_error
+    return ProjectSaveSourceInitialProjection {
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        content_match: content_match,
+        conflict_error: conflict_error,
+        noop_returned: noop_returned,
+        validation_attempted: validation_attempted,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs save_source
+// draft-validation error gate. Caller-supplied edited-too-large/text-asset
+// outcomes keep edited.len, SOURCE_LIMIT, file_preview::is_text_asset,
+// edited.as_bytes, comments, staging, persisting, filesystem, path evaluation,
+// and App effects out. Existing file_preview_is_text_asset projection remains
+// separate. edit_too_large/within_limit represent the size gate as data only;
+// text_checked represents the native || rhs short-circuit as data only;
+// text_asset_accepted/validation_passed represent the accepted draft as data
+// only; invalid_draft_error/error_propagated represent the InvalidData branch
+// as data only; comments_attempted represents the later comments gate as data
+// only. No filesystem, path, comments, staging, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceDraftValidationProjection {
+    edit_too_large: bool,
+    within_limit: bool,
+    text_checked: bool,
+    text_asset_accepted: bool,
+    invalid_draft_error: bool,
+    validation_passed: bool,
+    comments_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_draft_validation_gate_projection(
+    edited_too_large: bool,
+    text_asset: bool
+) -> ProjectSaveSourceDraftValidationProjection {
+    let edit_too_large = edited_too_large
+    let within_limit = !edit_too_large
+    let text_checked = within_limit
+    let text_asset_accepted = text_checked && text_asset
+    let text_rejected = text_checked && !text_asset
+    let invalid_draft_error = edit_too_large || text_rejected
+    let validation_passed = text_asset_accepted
+    let comments_attempted = validation_passed
+    let error_propagated = invalid_draft_error
+    return ProjectSaveSourceDraftValidationProjection {
+        edit_too_large: edit_too_large,
+        within_limit: within_limit,
+        text_checked: text_checked,
+        text_asset_accepted: text_asset_accepted,
+        invalid_draft_error: invalid_draft_error,
+        validation_passed: validation_passed,
+        comments_attempted: comments_attempted,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs save_source
+// comments recheck conflict gate. Caller-supplied recheck/current-comments
+// outcomes keep read_comments_file, original_comments comparison, plan_edit,
+// staging, source recheck, persisting, filesystem, path evaluation, and App
+// effects out. Existing comments planning/codec and staging/atomic-write
+// projections remain separate. recheck_failed represents the native
+// read_comments_file(...)? failure as data only; comments_match represents
+// the equality gate as data only; comments_conflict_error represents the
+// AlreadyExists comments-changed branch as data only; error_propagated
+// represents recheck read/conflict failures as data only. No filesystem, path,
+// staging, or App effect is performed; later staging and persistence stages
+// are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceCommentsRecheckProjection {
+    recheck_succeeded: bool,
+    recheck_failed: bool,
+    comments_match: bool,
+    comments_conflict_error: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_comments_recheck_gate_projection(
+    recheck_ok: bool,
+    current_matches_original: bool
+) -> ProjectSaveSourceCommentsRecheckProjection {
+    let recheck_succeeded = recheck_ok
+    let recheck_failed = !recheck_ok
+    let comments_match = recheck_succeeded && current_matches_original
+    let comments_conflict_error = recheck_succeeded && !current_matches_original
+    let error_propagated = recheck_failed || comments_conflict_error
+    return ProjectSaveSourceCommentsRecheckProjection {
+        recheck_succeeded: recheck_succeeded,
+        recheck_failed: recheck_failed,
+        comments_match: comments_match,
+        comments_conflict_error: comments_conflict_error,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs save_source
+// source recheck conflict gate. Caller-supplied recheck/content
+// outcomes keep read_local_file, source_path, expected.as_bytes comparison,
+// staging, persisting, filesystem, path evaluation, and App effects out.
+// Existing source-path link and staging/atomic-write projections remain
+// separate. recheck_failed represents the native read_local_file(...)?
+// failure as data only; source_content_match represents the equality gate as
+// data only; source_conflict_error represents the conflict branch as data
+// only; error_propagated represents recheck read/conflict failures as data
+// only. No filesystem, path, staging, persisting, or App effect is performed;
+// later staging and persistence stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceSourceRecheckProjection {
+    recheck_succeeded: bool,
+    recheck_failed: bool,
+    source_content_match: bool,
+    source_conflict_error: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_source_recheck_gate_projection(
+    recheck_ok: bool,
+    current_matches_expected: bool
+) -> ProjectSaveSourceSourceRecheckProjection {
+    let recheck_succeeded = recheck_ok
+    let recheck_failed = !recheck_ok
+    let source_content_match = recheck_succeeded && current_matches_expected
+    let source_conflict_error = recheck_succeeded && !current_matches_expected
+    let error_propagated = recheck_failed || source_conflict_error
+    return ProjectSaveSourceSourceRecheckProjection {
+        recheck_succeeded: recheck_succeeded,
+        recheck_failed: recheck_failed,
+        source_content_match: source_content_match,
+        source_conflict_error: source_conflict_error,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs save_source
+// comments commit rollback error gate. Caller-supplied commit/recheck/rollback
+// outcomes keep commit_comments, read_comments_file, staged_comments.persist,
+// source_path, read_local_file, edited.as_bytes comparison, rollback.persist,
+// staging, persisting, filesystem, path evaluation, comments, and App effects
+// out. Existing comments recheck, source recheck, and staging/atomic-write
+// projections remain separate. commit_failed represents the native
+// commit_comments Err branch as data only; source_recheck_* represents the
+// short-circuited source verification as data only; rollback_* represents
+// rollback.persist as data only; original_error_returned/rollback_failure_error
+// represent the two Err branches as data only; error_propagated represents any
+// returned error as data only. No filesystem, path, comments, staging,
+// persisting, or App effect is performed; later stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceCommentsCommitRollbackProjection {
+    commit_succeeded: bool,
+    commit_failed: bool,
+    source_recheck_attempted: bool,
+    source_recheck_succeeded: bool,
+    source_recheck_failed: bool,
+    source_verified: bool,
+    rollback_attempted: bool,
+    rollback_succeeded: bool,
+    original_error_returned: bool,
+    rollback_failure_error: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_comments_commit_rollback_gate_projection(
+    commit_ok: bool,
+    source_recheck_ok: bool,
+    source_matches_edited: bool,
+    rollback_ok: bool
+) -> ProjectSaveSourceCommentsCommitRollbackProjection {
+    let commit_succeeded = commit_ok
+    let commit_failed = !commit_ok
+    let source_recheck_attempted = commit_failed
+    let source_recheck_succeeded = source_recheck_attempted && source_recheck_ok
+    let source_recheck_failed = source_recheck_attempted && !source_recheck_ok
+    let source_verified = source_recheck_succeeded && source_matches_edited
+    let rollback_attempted = source_verified
+    let rollback_succeeded = rollback_attempted && rollback_ok
+    let original_error_returned = rollback_succeeded
+    let rollback_failure_error = commit_failed && !rollback_succeeded
+    let error_propagated = commit_failed
+    return ProjectSaveSourceCommentsCommitRollbackProjection {
+        commit_succeeded: commit_succeeded,
+        commit_failed: commit_failed,
+        source_recheck_attempted: source_recheck_attempted,
+        source_recheck_succeeded: source_recheck_succeeded,
+        source_recheck_failed: source_recheck_failed,
+        source_verified: source_verified,
+        rollback_attempted: rollback_attempted,
+        rollback_succeeded: rollback_succeeded,
+        original_error_returned: original_error_returned,
+        rollback_failure_error: rollback_failure_error,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs save_source
+// stage_file read-only error gate. Caller-supplied parent/metadata/permissions
+// outcomes keep target.parent, fs::metadata, permissions.readonly,
+// tempfile/Builder, write_all, set_permissions, sync_all, staging, persisting,
+// filesystem, path evaluation, and App effects out. Existing metadata and
+// staging/atomic-write projections remain separate. parent_missing and
+// invalid_parent_error represent the Missing project folder branch as data
+// only; metadata_* represents the short-circuited fs::metadata(...)? gate as
+// data only; readonly_attempted/readonly_error represent the read-only branch
+// as data only; writable represents accepted permissions as data only;
+// error_propagated represents any returned error as data only. No filesystem,
+// path, staging, persisting, or App effect is performed; later stages are not
+// implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceStageFileReadOnlyProjection {
+    parent_missing: bool,
+    invalid_parent_error: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_failed: bool,
+    readonly_attempted: bool,
+    readonly_error: bool,
+    writable: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_stage_file_read_only_gate_projection(
+    parent_present: bool,
+    metadata_ok: bool,
+    readonly: bool
+) -> ProjectSaveSourceStageFileReadOnlyProjection {
+    let parent_missing = !parent_present
+    let invalid_parent_error = parent_missing
+    let metadata_attempted = parent_present
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let readonly_attempted = metadata_succeeded
+    let readonly_error = readonly_attempted && readonly
+    let writable = readonly_attempted && !readonly
+    let error_propagated = invalid_parent_error || metadata_failed || readonly_error
+    return ProjectSaveSourceStageFileReadOnlyProjection {
+        parent_missing: parent_missing,
+        invalid_parent_error: invalid_parent_error,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_failed: metadata_failed,
+        readonly_attempted: readonly_attempted,
+        readonly_error: readonly_error,
+        writable: writable,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs stage_file success value.
+// Caller-supplied staged target/content/permissions outcomes keep target.parent,
+// fs::metadata, permissions.readonly, tempfile::Builder, prefix, tempfile_in,
+// write_all, set_permissions, sync_all, NamedTempFile, staging, persisting,
+// filesystem, and App effects out. Existing
+// project_save_source_stage_file_read_only_gate_projection and generic thumbnail
+// atomic-write staging projections remain separate. target.clone() and
+// content.clone() represent the successful staged value as data only;
+// permissions_readonly represents the native readonly rejection as data only;
+// returned represents Ok(file) only when staged and writable as data only. No
+// tempfile creation, writing, permission changes, syncing, persisting, filesystem,
+// or App effect is performed.
+@derive(std.Eq)
+priv struct ProjectStageFileValueProjection {
+    target: str,
+    content: Vec<u8>,
+    permissions_readonly: bool,
+    returned: bool,
+}
+
+priv fn project_stage_file_value_projection(
+    target: str,
+    content: Vec<u8>,
+    permissions_readonly: bool,
+    staged: bool
+) -> ProjectStageFileValueProjection {
+    return ProjectStageFileValueProjection {
+        target: target.clone(),
+        content: content.clone(),
+        permissions_readonly: permissions_readonly,
+        returned: staged && !permissions_readonly,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs save_source
+// comments plan error gate. Caller-supplied comments/path/plan outcomes keep
+// read_comments_file, original_comments matching, folder.join,
+// ProjectFilePath::new, comments::plan_edit, expected/edited selection,
+// staging, persisting, filesystem, path evaluation, comments, and App effects
+// out. Existing comments planning/codec, comments recheck, source recheck, and
+// staging/atomic-write projections remain separate. original_comments_present
+// represents the Some(bytes) match arm as data only; path_* represents the
+// ProjectFilePath::new error gate as data only; plan_* represents plan_edit as
+// data only; next_comments_present represents Ok(Some(bytes)) versus Ok(None)
+// as data only; error_propagated represents InvalidInput/plan_edit errors as
+// data only. No filesystem, path, comments, staging, persisting, or App effect
+// is performed; later stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceCommentsPlanProjection {
+    original_comments_present: bool,
+    path_attempted: bool,
+    path_valid: bool,
+    invalid_path_error: bool,
+    plan_attempted: bool,
+    plan_succeeded: bool,
+    plan_failed: bool,
+    next_comments_present: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_comments_plan_gate_projection(
+    comments_present: bool,
+    path_ok: bool,
+    plan_ok: bool,
+    plan_comment_present: bool
+) -> ProjectSaveSourceCommentsPlanProjection {
+    let original_comments_present = comments_present
+    let path_attempted = original_comments_present
+    let path_valid = path_attempted && path_ok
+    let invalid_path_error = path_attempted && !path_ok
+    let plan_attempted = path_valid
+    let plan_succeeded = plan_attempted && plan_ok
+    let plan_failed = plan_attempted && !plan_ok
+    let next_comments_present = plan_succeeded && plan_comment_present
+    let error_propagated = invalid_path_error || plan_failed
+    return ProjectSaveSourceCommentsPlanProjection {
+        original_comments_present: original_comments_present,
+        path_attempted: path_attempted,
+        path_valid: path_valid,
+        invalid_path_error: invalid_path_error,
+        plan_attempted: plan_attempted,
+        plan_succeeded: plan_succeeded,
+        plan_failed: plan_failed,
+        next_comments_present: next_comments_present,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs save_source
+// source persist error propagation. Caller-supplied persist outcome keeps
+// staged.persist, target, error.error mapping, staging, persisting,
+// filesystem, path evaluation, comments commit/rollback, and App effects out.
+// Existing generic thumbnail atomic-write decision and comments commit/rollback
+// projections remain separate. persist_succeeded represents successful persist
+// as data only; persist_failed/error_propagated represent map_err(...)? as data
+// only. No filesystem, path, staging, persisting, or App effect is performed;
+// later comments commit and rollback stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceSourcePersistProjection {
+    persist_succeeded: bool,
+    persist_failed: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_source_persist_error_projection(
+    persist_ok: bool
+) -> ProjectSaveSourceSourcePersistProjection {
+    let persist_succeeded = persist_ok
+    let persist_failed = !persist_ok
+    let error_propagated = persist_failed
+    return ProjectSaveSourceSourcePersistProjection {
+        persist_succeeded: persist_succeeded,
+        persist_failed: persist_failed,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/project_store.rs save_source
+// initial comments read error gate. Caller-supplied read outcome keeps
+// read_comments_file, folder, original_comments matching, comments::plan_edit,
+// staging, persisting, filesystem, path evaluation, comments, and App effects
+// out. Existing later comments recheck and comments plan projections remain
+// separate. read_succeeded/read_failed represent the native read_comments_file
+// (...)? result as data only; comments_present represents Ok(Some(bytes))
+// versus Ok(None) as data only; error_propagated represents read failure as
+// data only. No filesystem, path, comments, staging, persisting, or App effect
+// is performed; later matching and planning stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceInitialCommentsReadProjection {
+    read_succeeded: bool,
+    read_failed: bool,
+    comments_present: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_initial_comments_read_gate_projection(
+    read_ok: bool,
+    comments_some: bool
+) -> ProjectSaveSourceInitialCommentsReadProjection {
+    let read_succeeded = read_ok
+    let read_failed = !read_ok
+    let comments_present = read_succeeded && comments_some
+    let error_propagated = read_failed
+    return ProjectSaveSourceInitialCommentsReadProjection {
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        comments_present: comments_present,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/comments.rs read_comments_file success value.
+// Caller-supplied present/bytes outcomes keep folder.join, symlink_metadata,
+// metadata.is_file, read_local_file, COMMENTS_LIMIT, filesystem, path evaluation,
+// reading, JSON decoding, comments planning/codec, and App effects out. Existing
+// project_save_source_initial_comments_read_gate_projection,
+// project_save_source_comments_read_metadata_gate_projection, and comments
+// planning/codec projections remain separate. present represents Ok(None) versus
+// Ok(Some(bytes)) as data only; bytes.clone() represents the successful Some
+// value as data only. No filesystem, path, metadata, reading, JSON decoding, or
+// App effect is performed; error gates and later decoding stages are not implied.
+priv fn project_read_comments_file_value_projection(
+    bytes: Vec<u8>,
+    present: bool
+) -> Option<Vec<u8>> {
+    if present {
+        return .Some(bytes.clone())
+    }
+    return .None
+}
+
+// Pure data projection of native/src/comments.rs read_comments_file
+// metadata error gate, used by native/src/project_store.rs save_source initial
+// comments read. Caller-supplied metadata outcome (0 success, 1 NotFound,
+// 2 another error) and regular-file state keep folder.join, symlink_metadata,
+// metadata.is_file, read_local_file, staging, persisting, filesystem, path
+// evaluation, comments, and App effects out. Existing generic metadata
+// NotFound and bounded-read projections remain separate. metadata_succeeded,
+// not_found_none, metadata_error, invalid_comments_error, and error_propagated
+// represent native branches as data only; valid represents caller-supplied
+// outcome roles 0/1/2. No filesystem, path, comments, staging, persisting, or
+// App effect is performed; the later read_local_file stage is not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceCommentsReadMetadataProjection {
+    metadata_succeeded: bool,
+    not_found_none: bool,
+    metadata_error: bool,
+    invalid_comments_error: bool,
+    error_propagated: bool,
+    valid: bool,
+}
+
+priv fn project_save_source_comments_read_metadata_gate_projection(
+    metadata_outcome: u64,
+    regular_file: bool
+) -> ProjectSaveSourceCommentsReadMetadataProjection {
+    let metadata_succeeded = metadata_outcome == 0
+    let not_found_none = metadata_outcome == 1
+    let metadata_error = metadata_outcome == 2
+    let invalid_comments_error = metadata_succeeded && !regular_file
+    let error_propagated = metadata_error || invalid_comments_error
+    let valid = metadata_outcome <= 2
+    return ProjectSaveSourceCommentsReadMetadataProjection {
+        metadata_succeeded: metadata_succeeded,
+        not_found_none: not_found_none,
+        metadata_error: metadata_error,
+        invalid_comments_error: invalid_comments_error,
+        error_propagated: error_propagated,
+        valid: valid,
+    }
+}

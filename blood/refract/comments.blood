@@ -1,0 +1,606 @@
+namespace refract
+
+priv struct CommentReply {
+    text: str,
+}
+
+priv struct CommentAnchor {
+    start: u64,
+    end: u64,
+    prefix: Vec<u16>,
+    suffix: Vec<u16>,
+    source_hash: str,
+    status: str,
+}
+
+priv struct Comment {
+    id: str,
+    file: str,
+    quote: str,
+    text: str,
+    created: Option<str>,
+    resolved: bool,
+    replies: Vec<CommentReply>,
+    anchor: Option<CommentAnchor>,
+}
+
+@derive(Copy) priv struct CommentRange {
+    start: u64,
+    end: u64,
+}
+
+@derive(Copy) priv struct CommentBest {
+    range: CommentRange,
+    score: u64,
+    tied: bool,
+}
+
+@derive(Copy) priv struct CommentPosition {
+    line: u32,
+    column: u32,
+}
+
+priv fn comment_char_bytes(c: u32) -> u64 {
+    if c <= 127 { 1 } else if c <= 2047 { 2 } else if c <= 65535 { 3 } else { 4 }
+}
+
+priv fn comment_char_units(c: u32) -> u64 {
+    if c <= 65535 { 1 } else { 2 }
+}
+
+priv fn comment_char_at(text: str, at: u64) -> u32 {
+    for c: u32 in text[at..].chars() { return c }
+    0
+}
+
+priv fn comment_utf16(text: str) -> Vec<u16> {
+    let units: Vec<u16> = []
+    for c: u32 in text.chars() {
+        if c <= 65535 {
+            units.push(c.to_u16())
+        } else {
+            let value = c - 65536
+            units.push((55296 + value / 1024).to_u16())
+            units.push((56320 + value % 1024).to_u16())
+        }
+    }
+    units
+}
+
+priv fn comment_units_equal_at(units: Vec<u16>, start: u64, quote: Vec<u16>) -> bool {
+    if start > units.len() || quote.len() > units.len() - start { return false }
+    let i: u64 = 0
+    while i < quote.len() {
+        if units[start + i] != quote[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn comment_prefix_score(units: Vec<u16>, start: u64, prefix: Vec<u16>) -> u64 {
+    let count: u64 = 0
+    while count < start && count < prefix.len() {
+        if units[start - count - 1] != prefix[prefix.len() - count - 1] { break }
+        count += 1
+    }
+    count
+}
+
+priv fn comment_suffix_score(units: Vec<u16>, start: u64, suffix: Vec<u16>) -> u64 {
+    let count: u64 = 0
+    while count < suffix.len() && start + count < units.len() {
+        if units[start + count] != suffix[count] { break }
+        count += 1
+    }
+    count
+}
+
+priv fn comment_best_update(best: Option<CommentBest>, range: CommentRange, score: u64) -> Option<CommentBest> {
+    if best is .Some(current) {
+        if score == current.score {
+            return .Some(CommentBest { range: current.range, score: current.score, tied: true })
+        }
+        if score < current.score { return best }
+        return .Some(CommentBest { range: range, score: score, tied: false })
+    }
+    .Some(CommentBest { range: range, score: score, tied: false })
+}
+
+priv fn comment_selection_unavailable(comment: Comment) -> bool {
+    if comment.anchor is .Some(anchor) { return anchor.status == "orphaned" }
+    false
+}
+
+priv fn comment_locate(comment: Comment, text: str, units: Vec<u16>) -> Option<CommentRange> {
+    if comment.quote.is_empty() || comment_selection_unavailable(comment) { return .None }
+    let quote_units = comment_utf16(comment.quote)
+    if comment.anchor is .Some(anchor) {
+        if anchor.end >= anchor.start && comment_units_equal_at(units, anchor.start, quote_units)
+            && anchor.end - anchor.start == quote_units.len()
+            && sha256_hex(std.bytes.of_str(text)) == anchor.source_hash
+        {
+            return .Some(CommentRange { start: anchor.start, end: anchor.end })
+        }
+    }
+    let found: u64 = 0
+    let best: Option<CommentBest> = .None
+    let bytes: u64 = 0
+    let offset: u64 = 0
+    while bytes < text.len() {
+        let at = text.find_from(comment.quote, bytes)?? text.len()
+        if at == text.len() { break }
+        offset += utf16_len(text[bytes..at])
+        let range = CommentRange { start: offset, end: offset + quote_units.len() }
+        found += 1
+        if found > 10000 { return .None }
+        let first = comment_char_at(text, at)
+        bytes = at + comment_char_bytes(first)
+        offset += comment_char_units(first)
+        if comment.anchor is .None {
+            if found > 1 { return .None }
+            best = .Some(CommentBest { range: range, score: 0, tied: false })
+        } else if comment.anchor is .Some(anchor) {
+            let prefix = comment_prefix_score(units, range.start, anchor.prefix)
+            let suffix = comment_suffix_score(units, range.end, anchor.suffix)
+            best = comment_best_update(best, range, prefix + suffix)
+        }
+    }
+    if best is .Some(current) {
+        if comment.anchor is .None {
+            if !current.tied { return .Some(current.range) }
+            return .None
+        }
+        if comment.anchor is .Some(anchor) && !current.tied {
+            let context = anchor.prefix.len() + anchor.suffix.len()
+            let minimum = if context < 8 { context } else { 8 }
+            let located = if minimum > 0 { current.score >= minimum } else { found == 1 }
+            if located { return .Some(current.range) }
+        }
+    }
+    .None
+}
+
+priv fn comment_source_position(comment: Comment, source: str) -> Option<CommentPosition> {
+    let text = source.replace("\r\n", "\n").replace("\r", "\n")
+    let units = comment_utf16(text)
+    if comment_locate(comment, text, units) is .Some(selection) {
+        let start = selection.start
+        let byte: u64 = 0
+        let offset: u64 = 0
+        let line: u32 = 0
+        let column: u32 = 0
+        while byte < source.len() {
+            if offset == start { return .Some(CommentPosition { line: line, column: column }) }
+            let current = comment_char_at(source, byte)
+            let advance = if current == 13 && byte + 1 < source.len() && source.byte(byte + 1) == 10 { 2 } else { comment_char_bytes(current) }
+            let normalized = if current == 13 { 10 } else { current }
+            offset += comment_char_units(normalized)
+            if normalized == 10 {
+                line += 1
+                column = 0
+            } else {
+                column += 1
+            }
+            byte += advance
+        }
+        if offset == start { return .Some(CommentPosition { line: line, column: column }) }
+    }
+    .None
+}
+
+// Pure in-memory projections of native/src/comments_view.rs. Comment loading,
+// draft persistence, write tasks, and GPUI controls are not implied here.
+priv fn comments_loading_message() -> str {
+    "Loading comments…"
+}
+
+priv fn comments_load_error_message(error: str) -> str {
+    let message: str = "Couldn’t load comments: "
+    message.push(error)
+    message
+}
+
+priv fn comments_update_error_message(error: str) -> str {
+    let message: str = "Couldn’t update comments. "
+    message.push(error)
+    message
+}
+
+priv fn comments_empty_message(query_empty: bool) -> str {
+    if query_empty { return "No comments yet. Add one to start a discussion." }
+    "No comments match your search."
+}
+
+priv fn comments_search_query(query: str) -> str {
+    build_log_lowercase(query)
+}
+
+priv fn comments_search_matches(comment: Comment, folded_query: str) -> bool {
+    if folded_query.is_empty() { return true }
+    let text: str = comment.text.clone()
+    text.push(" ")
+    text.push(comment.quote)
+    text.push(" ")
+    text.push(comment.file)
+    build_log_lowercase(text).contains(folded_query)
+}
+
+// Pure data projection of native/src/comments.rs read_comments initial error gate.
+// Caller-supplied project-directory/read-file outcomes keep project_directory,
+// read_comments_file, folder.join, serde_json::from_slice, filesystem, path
+// evaluation, comments-file reading, JSON decoding, comments codec/planning, and
+// App effects out. Existing project-directory validation, project_store
+// read_comments_file gates, comments_read_value_projection, and comments
+// codec/planning projections remain separate. directory_*/read_* represent the
+// native project_directory(...)? and read_comments_file(...)? outcomes as data
+// only; read_attempted preserves directory-error short-circuiting, and
+// error_propagated represents either initial ? failure as data only. A successful
+// initial gate does not imply JSON decoding or a comments value. No filesystem,
+// path, project-directory, comments-file reading, JSON decoding, or App effect is
+// performed.
+@derive(Copy, std.Eq)
+priv struct CommentsReadInitialErrorProjection {
+    directory_attempted: bool,
+    directory_succeeded: bool,
+    directory_failed: bool,
+    read_attempted: bool,
+    read_succeeded: bool,
+    read_failed: bool,
+    error_propagated: bool,
+}
+
+priv fn comments_read_initial_error_gate_projection(
+    directory_ok: bool,
+    read_ok: bool
+) -> CommentsReadInitialErrorProjection {
+    let directory_attempted = true
+    let directory_succeeded = directory_ok
+    let directory_failed = !directory_ok
+    let read_attempted = directory_succeeded
+    let read_succeeded = read_attempted && read_ok
+    let read_failed = read_attempted && !read_ok
+    let error_propagated = directory_failed || read_failed
+    return CommentsReadInitialErrorProjection {
+        directory_attempted: directory_attempted,
+        directory_succeeded: directory_succeeded,
+        directory_failed: directory_failed,
+        read_attempted: read_attempted,
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/comments.rs read_comments JSON decoding error gate.
+// Caller-supplied present/bytes/decode outcomes keep project_directory,
+// read_comments_file, folder.join, serde_json::from_slice, filesystem, path
+// evaluation, comments-file reading, JSON decoding, comments codec/planning, and
+// App effects out. Existing project-directory validation, project_store
+// read_comments_file gates, comments_read_initial_error_gate_projection,
+// comments_read_value_projection, and comments codec/planning projections remain
+// separate. bytes_present/bytes_len represent Some(bytes) versus None as data
+// only; decode_attempted preserves the Some branch, and decode_succeeded,
+// decode_failed, and error_propagated represent serde_json::from_slice(&bytes)?
+// outcomes as data only. None does not attempt decoding; its empty-vector value
+// remains in the separate comments_read_value_projection. A successful decode
+// does not imply a comments value. No filesystem, path, project-directory,
+// comments-file reading, JSON decoding, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct CommentsReadJsonDecodeProjection {
+    bytes_present: bool,
+    bytes_len: u64,
+    decode_attempted: bool,
+    decode_succeeded: bool,
+    decode_failed: bool,
+    error_propagated: bool,
+}
+
+priv fn comments_read_json_decode_gate_projection(
+    bytes: Vec<u8>,
+    present: bool,
+    decode_ok: bool
+) -> CommentsReadJsonDecodeProjection {
+    let bytes_present = present
+    let bytes_len: u64 = if present { bytes.len() } else { 0 }
+    let decode_attempted = bytes_present
+    let decode_succeeded = decode_attempted && decode_ok
+    let decode_failed = decode_attempted && !decode_ok
+    let error_propagated = decode_failed
+    return CommentsReadJsonDecodeProjection {
+        bytes_present: bytes_present,
+        bytes_len: bytes_len,
+        decode_attempted: decode_attempted,
+        decode_succeeded: decode_succeeded,
+        decode_failed: decode_failed,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/comments.rs read_comments success value.
+// Caller-supplied decoded-comments/present outcomes keep project_directory,
+// read_comments_file, serde_json::from_slice, filesystem, path evaluation,
+// comments-file reading, JSON decoding, comments codec/planning, and App effects
+// out. Existing comments codec/planning and project_store read_comments_file
+// projections remain separate. present represents Some(bytes) decoded comments
+// versus None -> Ok(Vec::new()) as data only; comments.clone() represents the
+// successful Vec<Comment> value as data only. No filesystem, path,
+// project-directory, comments-file reading, JSON decoding, or App effect is
+// performed; error gates and later decoding stages are not implied.
+priv fn comments_read_value_projection(
+    comments: Vec<Comment>,
+    present: bool
+) -> Vec<Comment> {
+    if present {
+        return comments.clone()
+    }
+    let empty: Vec<Comment> = []
+    return empty
+}
+
+// Pure data projection of native/src/comments.rs has_attached_anchors.
+// Caller-supplied commented-files/get/presence/attached outcomes keep metadata,
+// serde_json::from_slice, commented_files aggregation, filesystem, path, map
+// get/mutation, comments codec/planning/update, read_comments, and App effects
+// out. Existing commented_files aggregation, comments codec/planning/update, and
+// read_comments projections remain separate. files_succeeded/files_failed
+// represent commented_files(metadata)? as data only; file_checked/file_present/
+// attached represent the map lookup as data only; value_returned/result and
+// error_propagated represent Ok(bool) versus Err as data only. A missing file
+// defaults to false without implying map mutation or JSON decoding. No
+// filesystem, path, JSON decoding, map mutation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct CommentsHasAttachedAnchorsProjection {
+    files_succeeded: bool,
+    files_failed: bool,
+    file_checked: bool,
+    file_present: bool,
+    attached: bool,
+    value_returned: bool,
+    result: bool,
+    error_propagated: bool,
+}
+
+priv fn comments_has_attached_anchors_projection(
+    files_ok: bool,
+    file_present_ok: bool,
+    attached_ok: bool
+) -> CommentsHasAttachedAnchorsProjection {
+    let files_succeeded = files_ok
+    let files_failed = !files_ok
+    let file_checked = files_succeeded
+    let file_present = file_checked && file_present_ok
+    let attached = file_present && attached_ok
+    let value_returned = files_succeeded
+    let result = value_returned && file_present && attached
+    let error_propagated = files_failed
+    return CommentsHasAttachedAnchorsProjection {
+        files_succeeded: files_succeeded,
+        files_failed: files_failed,
+        file_checked: file_checked,
+        file_present: file_present,
+        attached: attached,
+        value_returned: value_returned,
+        result: result,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/comments.rs commented_files aggregation step.
+// Caller-supplied decoded-comment/decode/file/attached outcomes keep metadata,
+// serde_json::from_slice, filesystem, path, map entry/mutation, comments
+// codec/planning/update, has_attached_anchors lookup, read_comments, and App
+// effects out. Existing has_attached_anchors lookup, comments codec/planning/update,
+// and read_comments projections remain separate. decode_succeeded/decode_failed
+// represent serde_json::from_slice(metadata)? as data only; attached represents
+// anchor.is_some_and(|anchor| anchor.status != "orphaned") as data only;
+// file_matched/prior_matched/accumulated represent files.entry(comment.file)
+// .or_default() |= attached as data only; entry_updated does not imply actual
+// map mutation; success_returned/error_propagated represent Ok(map) versus Err
+// as data only. No filesystem, path, JSON decoding, map mutation, or App effect
+// is performed.
+@derive(Copy, std.Eq)
+priv struct CommentsCommentedFilesProjection {
+    decode_succeeded: bool,
+    decode_failed: bool,
+    iteration_attempted: bool,
+    file_matched: bool,
+    attached: bool,
+    entry_updated: bool,
+    accumulated: bool,
+    success_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn comments_commented_files_aggregation_projection(
+    comment: Comment,
+    decode_ok: bool,
+    same_file: bool,
+    prior_attached: bool
+) -> CommentsCommentedFilesProjection {
+    let decode_succeeded = decode_ok
+    let decode_failed = !decode_ok
+    let iteration_attempted = decode_succeeded
+    let attached = false
+    if iteration_attempted {
+        if comment.anchor is .Some(anchor) {
+            attached = anchor.status != "orphaned"
+        }
+    }
+    let file_matched = iteration_attempted && same_file
+    let prior_matched = file_matched && prior_attached
+    let entry_updated = iteration_attempted
+    let accumulated = iteration_attempted && (prior_matched || attached)
+    let success_returned = decode_succeeded
+    let error_propagated = decode_failed
+    return CommentsCommentedFilesProjection {
+        decode_succeeded: decode_succeeded,
+        decode_failed: decode_failed,
+        iteration_attempted: iteration_attempted,
+        file_matched: file_matched,
+        attached: attached,
+        entry_updated: entry_updated,
+        accumulated: accumulated,
+        success_returned: success_returned,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/comments.rs remap_files record/encode flow.
+// Caller-supplied decoded-records/remap/change/encoded outcomes keep metadata,
+// serde_json::from_slice/from_str/to_vec, filesystem, path, record mutation,
+// comments update/orphan_file_anchors, codec/planning, commented_files,
+// read_comments, and App effects out. Existing comments update/orphan_file_anchors,
+// codec/planning, commented_files, and read_comments projections remain separate.
+// records_succeeded/records_failed and record_* represent the native decode ?
+// gates as data only; remap_present/changed represent remap and changed state as
+// data only; encode_attempted/encode_succeeded/encode_failed/too_large represent
+// encode_changed_comments and the COMMENTS_LIMIT comparison as data only;
+// some_returned/none_returned/error_propagated represent the native result as
+// data only. No filesystem, path, JSON decoding, record mutation, serialization,
+// or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct CommentsRemapFilesProjection {
+    records_succeeded: bool,
+    records_failed: bool,
+    record_attempted: bool,
+    record_succeeded: bool,
+    record_failed: bool,
+    remap_present: bool,
+    changed: bool,
+    encode_attempted: bool,
+    encode_succeeded: bool,
+    encode_failed: bool,
+    too_large: bool,
+    some_returned: bool,
+    none_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn comments_remap_files_projection(
+    records_ok: bool,
+    record_ok: bool,
+    remap_ok: bool,
+    changed_ok: bool,
+    encode_ok: bool,
+    bytes_len: u64
+) -> CommentsRemapFilesProjection {
+    let records_succeeded = records_ok
+    let records_failed = !records_ok
+    let record_attempted = records_succeeded
+    let record_succeeded = record_attempted && record_ok
+    let record_failed = record_attempted && !record_ok
+    let remap_present = record_succeeded && remap_ok
+    let changed = records_succeeded && record_succeeded && changed_ok
+    let encode_attempted = changed
+    let encode_succeeded = encode_attempted && encode_ok
+    let encode_failed = encode_attempted && !encode_ok
+    let too_large = encode_succeeded && bytes_len > 4_194_304
+    let some_returned = encode_succeeded && !too_large
+    let none_returned = records_succeeded && record_succeeded && !changed_ok
+    let error_propagated = records_failed || record_failed || encode_failed || too_large
+    return CommentsRemapFilesProjection {
+        records_succeeded: records_succeeded,
+        records_failed: records_failed,
+        record_attempted: record_attempted,
+        record_succeeded: record_succeeded,
+        record_failed: record_failed,
+        remap_present: remap_present,
+        changed: changed,
+        encode_attempted: encode_attempted,
+        encode_succeeded: encode_succeeded,
+        encode_failed: encode_failed,
+        too_large: too_large,
+        some_returned: some_returned,
+        none_returned: none_returned,
+        error_propagated: error_propagated,
+    }
+}
+
+priv fn comments_filter(comments: Vec<Comment>, query: str) -> Vec<Comment> {
+    let folded = comments_search_query(query)
+    let matches: Vec<Comment> = []
+    for comment in comments {
+        if comments_search_matches(comment, folded) { matches.push(comment.clone()) }
+    }
+    matches
+}
+
+priv fn comments_reference_label(comment: Comment) -> str {
+    if comment.quote.is_empty() { return comment.file.clone() }
+    let label: str = comment.file.clone()
+    label.push(": ")
+    label.push(comment.quote)
+    label
+}
+
+priv fn comments_status_label(resolved: bool) -> str {
+    if resolved { return "Resolved" }
+    "Open"
+}
+
+priv fn comments_reply_label(expanded: bool) -> str {
+    if expanded { return "▾ Reply" }
+    "▸ Reply"
+}
+
+priv fn comments_reply_accessibility_label() -> str {
+    "Reply"
+}
+
+priv fn comments_resolve_label(resolved: bool) -> str {
+    if resolved { return "Reopen" }
+    "Resolve"
+}
+
+priv fn comments_selection_unavailable_message() -> str {
+    "Selection unavailable"
+}
+
+priv fn comments_submit_enabled(ready: bool, file_present: bool) -> bool {
+    ready && file_present
+}
+
+priv fn comments_status_colors(
+    resolved: bool,
+    canvas: u32,
+    selection: u32,
+    muted: u32
+) -> (u32, u32) {
+    if !resolved { return (selection, muted) }
+    if canvas == 0x0a0a0a { return (0x28483a, 0xb7e9ca) }
+    (0xe4f2e9, 0x28674a)
+}
+
+priv struct CommentSourceSelection {
+    quote: str,
+    range: CommentRange,
+}
+
+// Pure projection of native/src/comments_view.rs source_selection. Editor
+// window queries and comment write/persistence tasks are not implied here.
+priv fn comments_source_selection(
+    selected_empty: bool,
+    prefix: str,
+    quote: str
+) -> Option<CommentSourceSelection> {
+    if selected_empty { return .None }
+    let normalized_prefix = prefix.replace("\r\n", "\n")
+    let start = comment_utf16(normalized_prefix).len()
+    let normalized_quote = quote.replace("\r\n", "\n").replace("\r", "\n")
+    let quote_units = comment_utf16(normalized_quote)
+    Option.Some(CommentSourceSelection {
+        quote: normalized_quote,
+        range: CommentRange {
+            start: start,
+            end: start + quote_units.len(),
+        },
+    })
+}
+
+// Pure projection of the comments_view date child after local date resolution;
+// no RFC3339 parser, filesystem access, or GPUI element is implied here.
+priv fn comments_date_text(created: Option<str>, date: Option<VersionDate>) -> Option<str> {
+    if created.is_none() { return .None }
+    if date is .Some(found) { return Option.Some(version_timestamp_text(found)) }
+    .None
+}

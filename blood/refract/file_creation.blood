@@ -1,0 +1,279 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum FileCreationKind {
+    File,
+    Folder,
+}
+
+@derive(std.Eq)
+priv struct FileCreationProjection {
+    title: str,
+    destination_label: str,
+    create_new_label: str,
+    name_label: str,
+    create_label: str,
+    upload_existing_label: str,
+    file_mode_id: str,
+    file_mode_label: str,
+    folder_mode_id: str,
+    folder_mode_label: str,
+    upload_files_id: str,
+    upload_files_label: str,
+    upload_folder_id: str,
+    upload_folder_label: str,
+}
+
+priv fn file_creation_projection(kind: FileCreationKind) -> FileCreationProjection {
+    let name_label: str = if kind is .File { "File name" } else { "Folder name" }
+    let create_label: str = if kind is .File { "Create file" } else { "Create folder" }
+    FileCreationProjection {
+        title: "Add to project",
+        destination_label: "Destination",
+        create_new_label: "Create new",
+        name_label: name_label,
+        create_label: create_label,
+        upload_existing_label: "Upload existing",
+        file_mode_id: "create-file-mode",
+        file_mode_label: "File",
+        folder_mode_id: "create-folder-mode",
+        folder_mode_label: "Folder",
+        upload_files_id: "upload-files",
+        upload_files_label: "Upload file",
+        upload_folder_id: "upload-folder",
+        upload_folder_label: "Upload folder",
+    }
+}
+
+priv fn file_creation_folder_title(path: str) -> str {
+    if path.is_empty() { return "Project root" }
+    path.clone()
+}
+
+priv fn file_creation_name_error(value: str) -> Option<str> {
+    let name = value.trim()
+    if name.is_empty() { return .Some("Enter a file or folder name.") }
+    if name.contains("/") || name.contains("\\") {
+        return .Some("Enter a file or folder name without a slash.")
+    }
+    if !is_valid_project_component(name, true) {
+        if name.starts_with(".") {
+            return .Some("Choose a name that begins with a character other than a dot.")
+        }
+        return .Some("Choose a valid file or folder name.")
+    }
+    .None
+}
+
+priv fn file_creation_submit_path(destination: str, value: str) -> Option<str> {
+    let name = value.trim()
+    if file_creation_name_error(name).is_some() { return .None }
+    project_path_join_component(destination, name)
+}
+
+priv fn file_creation_create_error(kind: FileCreationKind, error: str) -> str {
+    let item: str = if kind is .File { "file" } else { "folder" }
+    let message: str = "Couldn’t create "
+    message.push(item)
+    message.push(". ")
+    message.push(error)
+    message
+}
+
+priv fn file_creation_upload_error(files: bool, error: str) -> str {
+    let action: str = if files { "upload files" } else { "upload folder" }
+    let message: str = "Couldn’t "
+    message.push(action)
+    message.push(". ")
+    message.push(error)
+    message
+}
+
+// Pure dialog projections; GPUI dialogs, focus, prompts, and project I/O are not implied.
+priv fn file_creation_dialog_open_gate(
+    busy: bool,
+    active_dialog: bool,
+    selection_present: bool,
+    tree_ready: bool
+) -> bool {
+    !busy && !active_dialog && selection_present && tree_ready
+}
+
+priv fn file_creation_destination_folder(
+    folder: str,
+    folder_valid: bool,
+    folder_in_choices: bool
+) -> str {
+    if folder_valid && folder_in_choices { return folder.clone() }
+    ""
+}
+
+// Pure submit-state projection; dialog focus, background writes, and project I/O are not implied.
+@derive(std.Eq)
+priv struct FileCreationSubmission {
+    path: str,
+}
+
+@derive(std.Eq)
+priv enum FileCreationSubmitProjection {
+    Closed,
+    Invalid(str),
+    Busy,
+    Ready(FileCreationSubmission),
+}
+
+priv fn file_creation_submit_projection(
+    draft_present: bool,
+    selection_present: bool,
+    value: str,
+    destination: str,
+    busy_ready: bool
+) -> FileCreationSubmitProjection {
+    if !draft_present || !selection_present { return .Closed }
+    let name = value.trim()
+    let validation = file_creation_name_error(name)
+    if validation is .Some(error) { return .Invalid(error.clone()) }
+    let path = file_creation_submit_path(destination, name)
+    if path is .None { return .Invalid("Choose a valid file or folder name.") }
+    if busy_ready { return .Busy }
+    let path_text: str = path?? ""
+    .Ready(FileCreationSubmission { path: path_text })
+}
+
+// Pure create-result routing; actual tree updates, file opening, toasts, and write resume are excluded.
+@derive(Copy, std.Eq)
+priv struct FileCreationResultProjection {
+    update_tree: bool,
+    invalidate_build: bool,
+    expand_folders: bool,
+    open_file: bool,
+    show_error: bool,
+    refresh_thumbnails: bool,
+    resume_after_write: bool,
+}
+
+priv fn file_creation_result_projection(
+    result_ok: bool,
+    kind: FileCreationKind,
+    selection_matches: bool
+) -> FileCreationResultProjection {
+    let file_kind: bool = if kind is .File { true } else { false }
+    FileCreationResultProjection {
+        update_tree: selection_matches,
+        invalidate_build: result_ok && selection_matches,
+        expand_folders: result_ok && selection_matches,
+        open_file: result_ok && selection_matches && file_kind,
+        show_error: !result_ok && selection_matches,
+        refresh_thumbnails: true,
+        resume_after_write: true,
+    }
+}
+
+// Pure upload-pick gate; path prompts, draft clearing, and upload I/O are not implied.
+@derive(std.Eq)
+priv enum FileCreationUploadPickProjection {
+    Skip,
+    Busy(str),
+    Ready,
+}
+
+priv fn file_creation_upload_pick_projection(
+    draft_present: bool,
+    selection_present: bool,
+    busy_ready: bool
+) -> FileCreationUploadPickProjection {
+    if !draft_present || !selection_present { return .Skip }
+    if busy_ready { return .Busy("Wait for the current project operation to finish.") }
+    .Ready
+}
+
+// Pure upload-result routing; path prompts, uploads, tree updates, toasts, and write resume are excluded.
+@derive(std.Eq)
+priv enum FileCreationUploadOutcome {
+    Applied,
+    AppliedError(str),
+    PromptError(str),
+    Cancelled,
+}
+
+@derive(std.Eq)
+priv struct FileCreationUploadResultProjection {
+    clear_entry_write: bool,
+    update_tree: bool,
+    clear_tree_task: bool,
+    invalidate_build: bool,
+    error_message: Option<str>,
+    refresh_thumbnails: bool,
+    resume_after_write: bool,
+}
+
+priv fn file_creation_upload_result_projection(
+    outcome: FileCreationUploadOutcome,
+    files: bool,
+    update_present: bool,
+    selection_matches: bool
+) -> FileCreationUploadResultProjection {
+    let tree_present: bool = false
+    let error_message: Option<str> = .None
+    if outcome is .Applied {
+        tree_present = true
+    } else {
+        if outcome is .AppliedError(error) {
+            tree_present = true
+            if update_present && selection_matches {
+                error_message = .Some(file_creation_upload_error(files, error))
+            }
+        } else {
+            if outcome is .PromptError(error) {
+                if update_present && selection_matches {
+                    error_message = .Some(file_creation_upload_error(files, error))
+                }
+            }
+        }
+    }
+    let update_tree: bool = update_present && tree_present && selection_matches
+    FileCreationUploadResultProjection {
+        clear_entry_write: update_present,
+        update_tree: update_tree,
+        clear_tree_task: update_tree,
+        invalidate_build: update_tree,
+        error_message: error_message,
+        refresh_thumbnails: update_present,
+        resume_after_write: update_present,
+    }
+}
+
+// Pure folder-choice collection and destination selection; tree I/O and dialogs are not implied.
+priv fn file_creation_collect_folders_into(
+    entries: Vec<ProjectTreeNode>,
+    mut folders: Vec<str>
+) {
+    for entry in entries {
+        let children = entry.children.clone()
+        if children is .Some(child_nodes) {
+            folders.push(entry.path.clone())
+            file_creation_collect_folders_into(child_nodes, mut folders)
+        }
+    }
+}
+
+priv fn file_creation_folder_choices(entries: Vec<ProjectTreeNode>) -> Vec<str> {
+    let folders: Vec<str> = [""]
+    file_creation_collect_folders_into(entries, mut folders)
+    folders
+}
+
+priv fn file_creation_folder_choice_contains(choices: Vec<str>, folder: str) -> bool {
+    for choice in choices {
+        if choice == folder { return true }
+    }
+    false
+}
+
+priv fn file_creation_destination_selection(folder: str, choices: Vec<str>) -> str {
+    let normalized = normalize_project_path(folder)
+    if normalized is .None { return "" }
+    let folder_text: str = normalized?? ""
+    if file_creation_folder_choice_contains(choices, folder_text) { return folder_text }
+    ""
+}

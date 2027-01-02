@@ -1,0 +1,172 @@
+namespace refract
+
+priv fn file_preview_test_pe(offset: u8) -> Vec<u8> {
+    let bytes = Vec.filled<u8>(128, 32)
+    bytes[0] = 77
+    bytes[1] = 90
+    bytes[60] = offset
+    bytes[61] = 0
+    bytes[62] = 0
+    bytes[63] = 0
+    bytes[64] = 80
+    bytes[65] = 69
+    bytes[66] = 0
+    bytes[67] = 0
+    bytes
+}
+
+priv fn file_preview_test_dos() -> Vec<u8> {
+    let bytes = Vec.filled<u8>(64, 0)
+    bytes[0] = 77
+    bytes[1] = 90
+    bytes
+}
+
+test "file preview extension and asset kinds match native" {
+    assert file_preview_extension("folder.name/diagram.SVG") == "svg"
+    assert file_preview_extension("plain") == ""
+    assert file_preview_kind("note.txt", std.bytes.of_str("\u{feff}Plain UTF-8 ✓")) is .Text
+    assert file_preview_is_text_asset("note.txt", std.bytes.of_str("Plain UTF-8 ✓"))
+    assert file_preview_kind("binary.txt", [65, 0, 66]) is .Binary
+    assert !file_preview_is_text_asset("binary.txt", [65, 0, 66])
+    assert file_preview_kind("program.EXE", std.bytes.of_str("printable bytes")) is .Binary
+    assert file_preview_kind("empty-archive.txt", [80, 75, 5, 6]) is .Binary
+    assert file_preview_kind("paper.dat", std.bytes.of_str("%PDF-1.7\n")) is .Pdf
+    assert file_preview_kind("document.pdf", std.bytes.of_str("plain")) is .Pdf
+    assert file_preview_kind("diagram.SVG", std.bytes.of_str("<svg/>")) is .Image(kind) && kind == .Svg
+    assert file_preview_kind("image.bmp", []) is .Image(kind) && kind == .Bmp
+    assert file_preview_kind("image.png", []) is .Image(kind) && kind == .Png
+    assert file_preview_kind("image.jpg", []) is .Image(kind) && kind == .Jpeg
+    assert file_preview_kind("image.jpeg", []) is .Image(kind) && kind == .Jpeg
+    assert file_preview_kind("image.gif", []) is .Image(kind) && kind == .Gif
+    assert file_preview_kind("image.webp", []) is .Image(kind) && kind == .WebP
+    assert file_preview_kind("mz.tex", std.bytes.of_str("MZ theorem: every non-empty set of natural numbers has a least element.\n")) is .Text
+    assert file_preview_is_text_asset("mz.csv", std.bytes.of_str("MZ,value\nfirst,1\nsecond,2\nthird,3\n"))
+}
+
+test "file preview binary signatures and messages match native" {
+    assert file_preview_pe_executable(file_preview_test_pe(64))
+    assert file_preview_kind("program", file_preview_test_pe(64)) is .Binary
+    assert !file_preview_is_text_asset("program", file_preview_test_pe(64))
+    assert !file_preview_pe_executable(file_preview_test_pe(16))
+    assert file_preview_kind("short.tex", [77, 90]) is .Text
+    assert file_preview_kind("dos.com", file_preview_test_dos()) is .Binary
+    assert file_preview_kind("control.txt", [77, 90, 1, 116, 101, 120, 116]) is .Binary
+    assert file_preview_kind("program", [127, 69, 76, 70]) is .Binary
+    assert file_preview_kind("archive", [80, 75, 3, 4]) is .Binary
+    assert file_preview_kind("archive", [80, 75, 7, 8]) is .Binary
+    assert file_preview_not_text_message() == "This file cannot be previewed as text."
+    assert file_preview_too_large_message() == "This file is too large to preview."
+}
+
+test "file preview inspect projections preserve UTF-8 and unsupported messages" {
+    assert file_preview_inspect_projection("note.txt", std.bytes.of_str("\u{feff}Plain UTF-8 ✓"), false) is .Text(text) && text == "\u{feff}Plain UTF-8 ✓"
+    assert file_preview_inspect_projection("bad.tex", [255, 128], false) is .Unsupported(message) && message == "This file cannot be previewed as text."
+    assert file_preview_inspect_projection("binary.txt", [65, 0, 66], false) is .Unsupported(message) && message == "This file cannot be previewed as text."
+    assert file_preview_inspect_projection("paper.dat", std.bytes.of_str("%PDF-1.7\n"), false) is .Pdf
+    assert file_preview_inspect_projection("diagram.SVG", std.bytes.of_str("<svg/>"), false) is .Image(kind) && kind == .Svg
+}
+
+test "file preview inspect projection maps the supplied too-large result" {
+    assert file_preview_inspect_projection("large.txt", [], true) is .Unsupported(message) && message == "This file is too large to preview."
+    assert file_preview_inspect_projection("large.pdf", [], true) is .Unsupported(message) && message == "This file is too large to preview."
+}
+
+test "file preview thumbnail stamp gate data" {
+    let stamp_success = file_preview_thumbnail_stamp_gate_projection(true, true, true, false, false, true)
+    assert stamp_success.extension_supported && !stamp_success.extension_rejected && stamp_success.metadata_attempted
+    assert stamp_success.metadata_succeeded && !stamp_success.metadata_failed && stamp_success.symlink_checked
+    assert !stamp_success.symlink_rejected && stamp_success.project_link_checked && !stamp_success.project_link_rejected
+    assert !stamp_success.link_rejected && stamp_success.modified_attempted && stamp_success.modified_succeeded
+    assert !stamp_success.modified_failed && stamp_success.stamp_returned && !stamp_success.none_returned
+    let unsupported_extension = file_preview_thumbnail_stamp_gate_projection(true, false, true, false, false, true)
+    assert !unsupported_extension.extension_supported && unsupported_extension.extension_rejected && !unsupported_extension.metadata_attempted
+    assert !unsupported_extension.metadata_succeeded && !unsupported_extension.metadata_failed && !unsupported_extension.symlink_checked
+    assert !unsupported_extension.symlink_rejected && !unsupported_extension.project_link_checked && !unsupported_extension.project_link_rejected
+    assert !unsupported_extension.link_rejected && !unsupported_extension.modified_attempted && !unsupported_extension.modified_succeeded
+    assert !unsupported_extension.modified_failed && !unsupported_extension.stamp_returned && unsupported_extension.none_returned
+    let missing_extension = file_preview_thumbnail_stamp_gate_projection(false, true, true, false, false, true)
+    assert !missing_extension.extension_supported && missing_extension.extension_rejected && !missing_extension.metadata_attempted
+    assert !missing_extension.metadata_succeeded && !missing_extension.metadata_failed && !missing_extension.symlink_checked
+    assert !missing_extension.symlink_rejected && !missing_extension.project_link_checked && !missing_extension.project_link_rejected
+    assert !missing_extension.link_rejected && !missing_extension.modified_attempted && !missing_extension.modified_succeeded
+    assert !missing_extension.modified_failed && !missing_extension.stamp_returned && missing_extension.none_returned
+    let metadata_failure = file_preview_thumbnail_stamp_gate_projection(true, true, false, true, true, true)
+    assert metadata_failure.extension_supported && !metadata_failure.extension_rejected && metadata_failure.metadata_attempted
+    assert !metadata_failure.metadata_succeeded && metadata_failure.metadata_failed && !metadata_failure.symlink_checked
+    assert !metadata_failure.symlink_rejected && !metadata_failure.project_link_checked && !metadata_failure.project_link_rejected
+    assert !metadata_failure.link_rejected && !metadata_failure.modified_attempted && !metadata_failure.modified_succeeded
+    assert !metadata_failure.modified_failed && !metadata_failure.stamp_returned && metadata_failure.none_returned
+    let symlink_rejection = file_preview_thumbnail_stamp_gate_projection(true, true, true, true, true, true)
+    assert symlink_rejection.extension_supported && !symlink_rejection.extension_rejected && symlink_rejection.metadata_succeeded
+    assert symlink_rejection.symlink_checked && symlink_rejection.symlink_rejected && !symlink_rejection.project_link_checked
+    assert !symlink_rejection.project_link_rejected && symlink_rejection.link_rejected && !symlink_rejection.modified_attempted
+    assert !symlink_rejection.modified_succeeded && !symlink_rejection.modified_failed && !symlink_rejection.stamp_returned
+    assert symlink_rejection.none_returned
+    let project_link_rejection = file_preview_thumbnail_stamp_gate_projection(true, true, true, false, true, true)
+    assert project_link_rejection.extension_supported && !project_link_rejection.extension_rejected && project_link_rejection.metadata_succeeded
+    assert project_link_rejection.symlink_checked && !project_link_rejection.symlink_rejected && project_link_rejection.project_link_checked
+    assert project_link_rejection.project_link_rejected && project_link_rejection.link_rejected && !project_link_rejection.modified_attempted
+    assert !project_link_rejection.modified_succeeded && !project_link_rejection.modified_failed && !project_link_rejection.stamp_returned
+    assert project_link_rejection.none_returned
+    let modified_failure = file_preview_thumbnail_stamp_gate_projection(true, true, true, false, false, false)
+    assert modified_failure.extension_supported && !modified_failure.extension_rejected && modified_failure.metadata_succeeded
+    assert modified_failure.symlink_checked && !modified_failure.symlink_rejected && modified_failure.project_link_checked
+    assert !modified_failure.project_link_rejected && !modified_failure.link_rejected && modified_failure.modified_attempted
+    assert !modified_failure.modified_succeeded && modified_failure.modified_failed && !modified_failure.stamp_returned
+    assert modified_failure.none_returned
+}
+
+test "file preview inspect initial error gate data" {
+    let read_success = file_preview_inspect_initial_error_gate_projection(true, true, 0)
+    assert read_success.directory_attempted && read_success.directory_succeeded && !read_success.directory_failed
+    assert read_success.path_attempted && read_success.path_succeeded && !read_success.path_failed
+    assert read_success.read_attempted && read_success.read_succeeded && !read_success.read_failed
+    assert !read_success.invalid_data_error && !read_success.too_large_returned && read_success.bytes_forwarded
+    assert !read_success.error_propagated && read_success.valid
+    let directory_failure = file_preview_inspect_initial_error_gate_projection(false, true, 1)
+    assert directory_failure.directory_attempted && !directory_failure.directory_succeeded && directory_failure.directory_failed
+    assert !directory_failure.path_attempted && !directory_failure.path_succeeded && !directory_failure.path_failed
+    assert !directory_failure.read_attempted && !directory_failure.read_succeeded && !directory_failure.read_failed
+    assert !directory_failure.invalid_data_error && !directory_failure.too_large_returned && !directory_failure.bytes_forwarded
+    assert directory_failure.error_propagated && directory_failure.valid
+    let path_failure = file_preview_inspect_initial_error_gate_projection(true, false, 1)
+    assert path_failure.directory_attempted && path_failure.directory_succeeded && !path_failure.directory_failed
+    assert path_failure.path_attempted && !path_failure.path_succeeded && path_failure.path_failed
+    assert !path_failure.read_attempted && !path_failure.read_succeeded && !path_failure.read_failed
+    assert !path_failure.invalid_data_error && !path_failure.too_large_returned && !path_failure.bytes_forwarded
+    assert path_failure.error_propagated && path_failure.valid
+    let too_large = file_preview_inspect_initial_error_gate_projection(true, true, 1)
+    assert too_large.directory_attempted && too_large.directory_succeeded && !too_large.directory_failed
+    assert too_large.path_attempted && too_large.path_succeeded && !too_large.path_failed
+    assert too_large.read_attempted && !too_large.read_succeeded && !too_large.read_failed
+    assert too_large.invalid_data_error && too_large.too_large_returned && !too_large.bytes_forwarded
+    assert !too_large.error_propagated && too_large.valid
+    let read_error = file_preview_inspect_initial_error_gate_projection(true, true, 2)
+    assert read_error.directory_attempted && read_error.directory_succeeded && !read_error.directory_failed
+    assert read_error.path_attempted && read_error.path_succeeded && !read_error.path_failed
+    assert read_error.read_attempted && !read_error.read_succeeded && read_error.read_failed
+    assert !read_error.invalid_data_error && !read_error.too_large_returned && !read_error.bytes_forwarded
+    assert read_error.error_propagated && read_error.valid
+    let invalid_outcome = file_preview_inspect_initial_error_gate_projection(true, true, 3)
+    assert invalid_outcome.directory_attempted && invalid_outcome.directory_succeeded && !invalid_outcome.directory_failed
+    assert invalid_outcome.path_attempted && invalid_outcome.path_succeeded && !invalid_outcome.path_failed
+    assert invalid_outcome.read_attempted && !invalid_outcome.read_succeeded && !invalid_outcome.read_failed
+    assert !invalid_outcome.invalid_data_error && !invalid_outcome.too_large_returned && !invalid_outcome.bytes_forwarded
+    assert !invalid_outcome.error_propagated && !invalid_outcome.valid
+}
+
+test "file preview thumbnail stamp value data" {
+    let stamp_value = file_preview_thumbnail_stamp_value_projection(true, 4_000_000_000, 1_700_000_000, 123_456_789)
+    assert stamp_value.stamp_present && stamp_value.size == 4_000_000_000
+    assert stamp_value.modified_secs == 1_700_000_000 && stamp_value.modified_nanos == 123_456_789
+    let modified_failure = file_preview_thumbnail_stamp_value_projection(false, 40, 20, 30)
+    assert !modified_failure.stamp_present && modified_failure.size == 0
+    assert modified_failure.modified_secs == 0 && modified_failure.modified_nanos == 0
+    let zero_value = file_preview_thumbnail_stamp_value_projection(true, 0, 0, 0)
+    assert zero_value.stamp_present && zero_value.size == 0
+    assert zero_value.modified_secs == 0 && zero_value.modified_nanos == 0
+    let negative_modified = file_preview_thumbnail_stamp_value_projection(true, 10, -5, 500_000_000)
+    assert negative_modified.stamp_present && negative_modified.size == 10
+    assert negative_modified.modified_secs == -5 && negative_modified.modified_nanos == 500_000_000
+}

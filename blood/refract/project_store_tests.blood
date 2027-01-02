@@ -1,0 +1,737 @@
+namespace refract
+
+test "accepts legacy and imported project ids" {
+    assert is_project_id("b3b9ffb5-13c0-4d22-b427-54520347684a")
+    assert is_project_id("CD220285-8DD2-57D7-B847-AEC2740C249A")
+    assert !is_project_id("")
+    assert !is_project_id("not-a-uuid")
+    assert !is_project_id(std.text.repeat("x", 36))
+}
+
+test "decodes and encodes camelCase project metadata" {
+    let text = r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","created":"2026-12-25T00:00:00Z","rootFile":"paper\\draft.TeX","engine":"xelatex","draftMode":true}"#
+    let project = std.json.decode<Project>(text)?
+    let encoded = std.json.encode<Project>(project)
+    assert encoded == r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","created":"2026-12-25T00:00:00Z","rootFile":"paper\\draft.TeX","engine":"xelatex","draftMode":true,"tabDraft":false}"#
+    assert std.json.decode<Project>(encoded)? == project
+}
+
+test "fills missing optional project metadata fields" {
+    let project = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper"}"#)?
+    assert project.created is .None
+    assert project.root_file is .None
+    assert project.engine is .Null
+    assert project.draft_mode is .Null
+    assert !project.tab_draft
+}
+
+test "rejects malformed project metadata" {
+    let refused: bool = try {
+        let _ = std.json.decode<Project>("{}")?
+        false
+    } catch { std.json.Bad { .. } => true }
+    assert refused
+}
+
+test "lists valid projects and skips invalid entries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("projects/b3b9ffb5-13c0-4d22-b427-54520347684a")?
+        std.sys.write_text("projects/b3b9ffb5-13c0-4d22-b427-54520347684a/.refract.json", r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper"}"#)?
+        std.sys.Fs.make_dir_all("projects/cd220285-8dd2-57d7-b847-aec2740c249a")?
+        std.sys.write_text("projects/cd220285-8dd2-57d7-b847-aec2740c249a/.refract.json", r#"{"id":"cd220285-8dd2-57d7-b847-aec2740c249a","name":"B paper","rootFile":"paper\\draft.TeX","engine":"xelatex"}"#)?
+        std.sys.Fs.make_dir_all("projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")?
+        std.sys.write_text("projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/.refract.json", r#"{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Draft","tabDraft":true}"#)?
+        std.sys.Fs.make_dir_all("projects/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")?
+        std.sys.write_text("projects/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/.refract.json", "not json")?
+        std.sys.Fs.make_dir_all("projects/not-a-uuid")?
+        std.sys.write_text("projects/not-a-uuid/.refract.json", r#"{"id":"not-a-uuid","name":"Invalid"}"#)?
+        std.sys.write_text("projects/not-a-directory", "file")?
+        let projects = list_projects("projects")
+        assert projects.len() == 2
+        for project in projects {
+            assert project.id == "b3b9ffb5-13c0-4d22-b427-54520347684a" || project.id == "cd220285-8dd2-57d7-b847-aec2740c249a"
+            assert project.name == "A paper" || project.name == "B paper"
+        }
+    }
+}
+
+test "returns empty list for absent projects directory" {
+    provide { std.sys.MemFs } {
+        let projects = list_projects("absent")
+        assert projects.len() == 0
+        assert !(std.sys.Fs.exists("absent")?? false)
+    }
+}
+
+test "sorts projects newest first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")?
+        std.sys.write_text("projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/.refract.json", r#"{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Z older","created":"2026-01-01T00:00:00Z"}"#)?
+        std.sys.Fs.make_dir_all("projects/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")?
+        std.sys.write_text("projects/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/.refract.json", r#"{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"A newer","created":"2026-12-25T00:00:00Z"}"#)?
+        std.sys.Fs.make_dir_all("projects/cccccccc-cccc-4ccc-8ccc-cccccccccccc")?
+        std.sys.write_text("projects/cccccccc-cccc-4ccc-8ccc-cccccccccccc/.refract.json", r#"{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"B invalid","created":"not-a-date"}"#)?
+        std.sys.Fs.make_dir_all("projects/dddddddd-dddd-4ddd-8ddd-dddddddddddd")?
+        std.sys.write_text("projects/dddddddd-dddd-4ddd-8ddd-dddddddddddd/.refract.json", r#"{"id":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","name":"C missing"}"#)?
+        let projects = list_projects("projects")
+        assert projects.len() == 4
+        assert projects[0].id == "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        assert projects[1].id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        assert projects[2].id == "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        assert projects[3].id == "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    }
+}
+
+test "uses default and validated root document paths" {
+    let missing = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper"}"#)?
+    assert project_root_file(missing) == "main.tex"
+    assert (project_root_path(missing)?? "") == "main.tex"
+    let empty = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","rootFile":""}"#)?
+    assert project_root_file(empty) == "main.tex"
+    let nested = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","rootFile":"sections\\draft.TeX"}"#)?
+    assert project_root_file(nested) == "sections\\draft.TeX"
+    assert (project_root_path(nested)?? "") == "sections/draft.TeX"
+    let invalid = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","rootFile":"../evil.tex"}"#)?
+    assert project_root_path(invalid).is_none()
+}
+
+test "ports local-file bounded-read size-limit rejection error gate data" {
+    let all_succeeded = local_file_bounded_read_error_gate_projection(true, true, 10, true, 10, 10)
+    assert all_succeeded.open_succeeded && all_succeeded.metadata_attempted && all_succeeded.metadata_succeeded
+    assert all_succeeded.metadata_within_limit && all_succeeded.read_attempted && all_succeeded.read_succeeded
+    assert all_succeeded.read_within_limit && all_succeeded.bytes_returned
+    assert !all_succeeded.too_large_error && !all_succeeded.error_propagated
+    let open_failed = local_file_bounded_read_error_gate_projection(false, true, 0, true, 0, 10)
+    assert !open_failed.open_succeeded && !open_failed.metadata_attempted && !open_failed.metadata_succeeded
+    assert !open_failed.read_attempted && !open_failed.bytes_returned
+    assert !open_failed.too_large_error && open_failed.error_propagated
+    let metadata_failed = local_file_bounded_read_error_gate_projection(true, false, 0, true, 0, 10)
+    assert metadata_failed.open_succeeded && metadata_failed.metadata_attempted && !metadata_failed.metadata_succeeded
+    assert !metadata_failed.metadata_within_limit && !metadata_failed.read_attempted && !metadata_failed.bytes_returned
+    assert !metadata_failed.too_large_error && metadata_failed.error_propagated
+    let metadata_too_large = local_file_bounded_read_error_gate_projection(true, true, 11, true, 0, 10)
+    assert metadata_too_large.metadata_succeeded && !metadata_too_large.metadata_within_limit
+    assert !metadata_too_large.read_attempted && !metadata_too_large.bytes_returned
+    assert metadata_too_large.too_large_error && metadata_too_large.error_propagated
+    let read_failed = local_file_bounded_read_error_gate_projection(true, true, 10, false, 0, 10)
+    assert read_failed.read_attempted && !read_failed.read_succeeded && !read_failed.read_within_limit
+    assert !read_failed.bytes_returned && !read_failed.too_large_error && read_failed.error_propagated
+    let read_too_large = local_file_bounded_read_error_gate_projection(true, true, 10, true, 11, 10)
+    assert read_too_large.read_succeeded && !read_too_large.read_within_limit && !read_too_large.bytes_returned
+    assert read_too_large.too_large_error && read_too_large.error_propagated
+    let zero_limit = local_file_bounded_read_error_gate_projection(true, true, 0, true, 0, 0)
+    assert zero_limit.read_within_limit && zero_limit.bytes_returned
+    assert !zero_limit.too_large_error && !zero_limit.error_propagated
+}
+
+test "ports local-file bounded-read success value data" {
+    let ordinary: Vec<u8> = []
+    ordinary.push(65)
+    ordinary.push(66)
+    ordinary.push(67)
+    let ordinary_value = local_file_bounded_read_value_projection(ordinary)
+    assert ordinary_value.len() == 3 && ordinary_value[0] == 65 && ordinary_value[1] == 66 && ordinary_value[2] == 67
+    let empty: Vec<u8> = []
+    let empty_value = local_file_bounded_read_value_projection(empty)
+    assert empty_value.len() == 0
+    let binary: Vec<u8> = []
+    binary.push(0)
+    binary.push(255)
+    let binary_value = local_file_bounded_read_value_projection(binary)
+    assert binary_value.len() == 2 && binary_value[0] == 0 && binary_value[1] == 255
+}
+
+test "ports local-file open path-validation error gate data" {
+    let all_succeeded = local_file_open_path_validation_error_gate_projection(true, true, true, true, true, true)
+    assert all_succeeded.folder_canonicalized && all_succeeded.path_canonicalize_attempted && all_succeeded.path_canonicalized
+    assert all_succeeded.containment_checked && all_succeeded.contained && all_succeeded.metadata_attempted && all_succeeded.metadata_succeeded
+    assert all_succeeded.regular_file && all_succeeded.open_attempted && all_succeeded.open_succeeded && all_succeeded.file_returned
+    assert !all_succeeded.invalid_input_error && !all_succeeded.error_propagated
+    let folder_failed = local_file_open_path_validation_error_gate_projection(false, true, true, true, true, true)
+    assert !folder_failed.folder_canonicalized && !folder_failed.path_canonicalize_attempted && !folder_failed.path_canonicalized
+    assert !folder_failed.containment_checked && !folder_failed.metadata_attempted && !folder_failed.file_returned
+    assert !folder_failed.invalid_input_error && folder_failed.error_propagated
+    let path_failed = local_file_open_path_validation_error_gate_projection(true, false, true, true, true, true)
+    assert path_failed.folder_canonicalized && path_failed.path_canonicalize_attempted && !path_failed.path_canonicalized
+    assert !path_failed.containment_checked && !path_failed.metadata_attempted && !path_failed.file_returned
+    assert !path_failed.invalid_input_error && path_failed.error_propagated
+    let outside = local_file_open_path_validation_error_gate_projection(true, true, false, true, true, true)
+    assert outside.containment_checked && !outside.contained && !outside.metadata_attempted && !outside.open_attempted
+    assert outside.invalid_input_error && outside.error_propagated && !outside.file_returned
+    let outside_ignored_metadata_failure = local_file_open_path_validation_error_gate_projection(true, true, false, false, true, true)
+    assert outside_ignored_metadata_failure.containment_checked && !outside_ignored_metadata_failure.contained
+    assert !outside_ignored_metadata_failure.metadata_attempted && !outside_ignored_metadata_failure.open_attempted
+    assert outside_ignored_metadata_failure.invalid_input_error && outside_ignored_metadata_failure.error_propagated
+    let metadata_failed = local_file_open_path_validation_error_gate_projection(true, true, true, false, true, true)
+    assert metadata_failed.metadata_attempted && !metadata_failed.metadata_succeeded && !metadata_failed.open_attempted
+    assert !metadata_failed.invalid_input_error && metadata_failed.error_propagated && !metadata_failed.file_returned
+    let not_regular = local_file_open_path_validation_error_gate_projection(true, true, true, true, false, true)
+    assert not_regular.metadata_succeeded && !not_regular.regular_file && !not_regular.open_attempted
+    assert not_regular.invalid_input_error && not_regular.error_propagated && !not_regular.file_returned
+    let open_failed = local_file_open_path_validation_error_gate_projection(true, true, true, true, true, false)
+    assert open_failed.open_attempted && !open_failed.open_succeeded && !open_failed.file_returned
+    assert !open_failed.invalid_input_error && open_failed.error_propagated
+}
+
+test "ports project list metadata decode/acceptance gate data" {
+    let all_succeeded = project_list_metadata_decode_acceptance_projection(true, true, true, false)
+    assert all_succeeded.read_succeeded && all_succeeded.decode_attempted && all_succeeded.decode_succeeded
+    assert all_succeeded.id_check_attempted && all_succeeded.id_matched && all_succeeded.tab_draft_checked
+    assert all_succeeded.accepted && all_succeeded.recorded && !all_succeeded.skipped
+    let read_failed = project_list_metadata_decode_acceptance_projection(false, true, true, false)
+    assert !read_failed.read_succeeded && !read_failed.decode_attempted && !read_failed.decode_succeeded
+    assert !read_failed.id_check_attempted && !read_failed.accepted && !read_failed.recorded && read_failed.skipped
+    let read_failed_ignored_decode_failure = project_list_metadata_decode_acceptance_projection(false, false, true, false)
+    assert !read_failed_ignored_decode_failure.decode_attempted && !read_failed_ignored_decode_failure.accepted
+    assert read_failed_ignored_decode_failure.skipped
+    let decode_failed = project_list_metadata_decode_acceptance_projection(true, false, true, false)
+    assert decode_failed.read_succeeded && decode_failed.decode_attempted && !decode_failed.decode_succeeded
+    assert !decode_failed.id_check_attempted && !decode_failed.accepted && !decode_failed.recorded && decode_failed.skipped
+    let id_mismatch = project_list_metadata_decode_acceptance_projection(true, true, false, false)
+    assert id_mismatch.decode_succeeded && id_mismatch.id_check_attempted && !id_mismatch.id_matched
+    assert !id_mismatch.tab_draft_checked && !id_mismatch.accepted && !id_mismatch.recorded && id_mismatch.skipped
+    let id_mismatch_ignored_tab_draft = project_list_metadata_decode_acceptance_projection(true, true, false, true)
+    assert !id_mismatch_ignored_tab_draft.tab_draft_checked && !id_mismatch_ignored_tab_draft.accepted
+    assert id_mismatch_ignored_tab_draft.skipped
+    let tab_draft = project_list_metadata_decode_acceptance_projection(true, true, true, true)
+    assert tab_draft.id_matched && tab_draft.tab_draft_checked
+    assert !tab_draft.accepted && !tab_draft.recorded && tab_draft.skipped
+}
+
+test "ports project list entry directory gate data" {
+    let all_succeeded = project_list_entry_directory_gate_projection(true, true, true)
+    assert all_succeeded.entry_succeeded && all_succeeded.file_type_attempted && all_succeeded.file_type_succeeded
+    assert all_succeeded.directory_checked && all_succeeded.is_directory && all_succeeded.metadata_read_attempted
+    assert !all_succeeded.skipped && !all_succeeded.error_propagated
+    let entry_failed = project_list_entry_directory_gate_projection(false, true, true)
+    assert !entry_failed.entry_succeeded && !entry_failed.file_type_attempted && !entry_failed.file_type_succeeded
+    assert !entry_failed.directory_checked && !entry_failed.is_directory && !entry_failed.metadata_read_attempted
+    assert !entry_failed.skipped && entry_failed.error_propagated
+    let file_type_failed = project_list_entry_directory_gate_projection(true, false, true)
+    assert file_type_failed.entry_succeeded && file_type_failed.file_type_attempted && !file_type_failed.file_type_succeeded
+    assert !file_type_failed.directory_checked && !file_type_failed.is_directory && !file_type_failed.metadata_read_attempted
+    assert !file_type_failed.skipped && file_type_failed.error_propagated
+    let file_type_failed_ignored_directory = project_list_entry_directory_gate_projection(true, false, false)
+    assert file_type_failed_ignored_directory.file_type_attempted && !file_type_failed_ignored_directory.file_type_succeeded
+    assert !file_type_failed_ignored_directory.directory_checked && !file_type_failed_ignored_directory.skipped
+    assert file_type_failed_ignored_directory.error_propagated
+    let not_directory = project_list_entry_directory_gate_projection(true, true, false)
+    assert not_directory.directory_checked && !not_directory.is_directory && !not_directory.metadata_read_attempted
+    assert not_directory.skipped && !not_directory.error_propagated
+}
+
+test "ports project-tree visit directory depth-limit rejection data" {
+    let below_limit = project_tree_visit_directory_depth_gate_projection(127, 128, true)
+    assert !below_limit.depth_exceeded && below_limit.within_limit && !below_limit.invalid_data_error
+    assert below_limit.read_dir_attempted && below_limit.read_dir_succeeded && !below_limit.error_propagated
+    let at_limit = project_tree_visit_directory_depth_gate_projection(128, 128, true)
+    assert !at_limit.depth_exceeded && at_limit.within_limit && !at_limit.invalid_data_error
+    assert at_limit.read_dir_attempted && at_limit.read_dir_succeeded && !at_limit.error_propagated
+    let over_limit = project_tree_visit_directory_depth_gate_projection(129, 128, true)
+    assert over_limit.depth_exceeded && !over_limit.within_limit && over_limit.invalid_data_error
+    assert !over_limit.read_dir_attempted && !over_limit.read_dir_succeeded && over_limit.error_propagated
+    let over_limit_ignored_read_dir_failure = project_tree_visit_directory_depth_gate_projection(129, 128, false)
+    assert over_limit_ignored_read_dir_failure.depth_exceeded && !over_limit_ignored_read_dir_failure.within_limit
+    assert over_limit_ignored_read_dir_failure.invalid_data_error && !over_limit_ignored_read_dir_failure.read_dir_attempted
+    assert !over_limit_ignored_read_dir_failure.read_dir_succeeded && over_limit_ignored_read_dir_failure.error_propagated
+    let read_dir_failed = project_tree_visit_directory_depth_gate_projection(128, 128, false)
+    assert !read_dir_failed.depth_exceeded && read_dir_failed.within_limit && !read_dir_failed.invalid_data_error
+    assert read_dir_failed.read_dir_attempted && !read_dir_failed.read_dir_succeeded && read_dir_failed.error_propagated
+}
+
+test "ports project-tree visit metadata-not-found skip data" {
+    let directory_success = project_tree_visit_metadata_not_found_gate_projection(0, true, 0)
+    assert directory_success.entry_succeeded && directory_success.directory_recheck_attempted && directory_success.directory_recheck_succeeded
+    assert directory_success.metadata_returned && directory_success.valid
+    assert !directory_success.not_found_skipped && !directory_success.error_propagated
+    let file_success_ignored_recheck_error = project_tree_visit_metadata_not_found_gate_projection(0, false, 2)
+    assert file_success_ignored_recheck_error.entry_succeeded && !file_success_ignored_recheck_error.directory_recheck_attempted
+    assert !file_success_ignored_recheck_error.directory_recheck_succeeded && file_success_ignored_recheck_error.metadata_returned
+    assert file_success_ignored_recheck_error.valid && !file_success_ignored_recheck_error.not_found_skipped
+    assert !file_success_ignored_recheck_error.error_propagated
+    let entry_not_found = project_tree_visit_metadata_not_found_gate_projection(1, true, 0)
+    assert !entry_not_found.entry_succeeded && !entry_not_found.directory_recheck_attempted && !entry_not_found.directory_recheck_succeeded
+    assert !entry_not_found.metadata_returned && entry_not_found.not_found_skipped
+    assert !entry_not_found.error_propagated && entry_not_found.valid
+    let entry_not_found_ignored_recheck_error = project_tree_visit_metadata_not_found_gate_projection(1, true, 2)
+    assert !entry_not_found_ignored_recheck_error.directory_recheck_attempted && !entry_not_found_ignored_recheck_error.metadata_returned
+    assert entry_not_found_ignored_recheck_error.not_found_skipped && !entry_not_found_ignored_recheck_error.error_propagated
+    assert entry_not_found_ignored_recheck_error.valid
+    let recheck_not_found = project_tree_visit_metadata_not_found_gate_projection(0, true, 1)
+    assert recheck_not_found.entry_succeeded && recheck_not_found.directory_recheck_attempted && !recheck_not_found.directory_recheck_succeeded
+    assert !recheck_not_found.metadata_returned && recheck_not_found.not_found_skipped
+    assert !recheck_not_found.error_propagated && recheck_not_found.valid
+    let entry_error = project_tree_visit_metadata_not_found_gate_projection(2, true, 0)
+    assert !entry_error.entry_succeeded && !entry_error.directory_recheck_attempted && !entry_error.metadata_returned
+    assert !entry_error.not_found_skipped && entry_error.error_propagated && entry_error.valid
+    let recheck_error = project_tree_visit_metadata_not_found_gate_projection(0, true, 2)
+    assert recheck_error.entry_succeeded && recheck_error.directory_recheck_attempted && !recheck_error.directory_recheck_succeeded
+    assert !recheck_error.metadata_returned && !recheck_error.not_found_skipped
+    assert recheck_error.error_propagated && recheck_error.valid
+    let invalid_entry_outcome = project_tree_visit_metadata_not_found_gate_projection(3, true, 0)
+    assert !invalid_entry_outcome.valid && !invalid_entry_outcome.entry_succeeded && !invalid_entry_outcome.directory_recheck_attempted
+    assert !invalid_entry_outcome.metadata_returned && !invalid_entry_outcome.not_found_skipped && !invalid_entry_outcome.error_propagated
+    let invalid_recheck_outcome = project_tree_visit_metadata_not_found_gate_projection(0, true, 3)
+    assert !invalid_recheck_outcome.valid && invalid_recheck_outcome.entry_succeeded && invalid_recheck_outcome.directory_recheck_attempted
+    assert !invalid_recheck_outcome.directory_recheck_succeeded && !invalid_recheck_outcome.metadata_returned
+    assert !invalid_recheck_outcome.not_found_skipped && !invalid_recheck_outcome.error_propagated
+}
+
+test "ports project-tree visit link-skip gate data" {
+    let not_linked = project_tree_visit_link_skip_gate_projection(false, false)
+    assert !not_linked.symlink && not_linked.link_checked && !not_linked.linked
+    assert !not_linked.link_skipped && not_linked.link_check_passed
+    let linked = project_tree_visit_link_skip_gate_projection(false, true)
+    assert !linked.symlink && linked.link_checked && linked.linked
+    assert linked.link_skipped && !linked.link_check_passed
+    let symlink = project_tree_visit_link_skip_gate_projection(true, false)
+    assert symlink.symlink && !symlink.link_checked && !symlink.linked
+    assert symlink.link_skipped && !symlink.link_check_passed
+    let symlink_ignored_linked = project_tree_visit_link_skip_gate_projection(true, true)
+    assert symlink_ignored_linked.symlink && !symlink_ignored_linked.link_checked && !symlink_ignored_linked.linked
+    assert symlink_ignored_linked.link_skipped && !symlink_ignored_linked.link_check_passed
+}
+
+test "ports project-tree visit file-directory gate data" {
+    let directory_success = project_tree_visit_file_directory_gate_projection(true, false, true)
+    assert directory_success.visit_directory && !directory_success.file_checked && directory_success.file_type_match
+    assert directory_success.visit_attempted && directory_success.visit_succeeded
+    assert !directory_success.visit_skipped && !directory_success.error_propagated
+    let directory_ignored_file = project_tree_visit_file_directory_gate_projection(true, true, true)
+    assert directory_ignored_file.visit_directory && !directory_ignored_file.file_checked && directory_ignored_file.file_type_match
+    assert directory_ignored_file.visit_attempted && directory_ignored_file.visit_succeeded
+    assert !directory_ignored_file.visit_skipped && !directory_ignored_file.error_propagated
+    let file_success = project_tree_visit_file_directory_gate_projection(false, true, true)
+    assert !file_success.visit_directory && file_success.file_checked && file_success.file_type_match
+    assert file_success.visit_attempted && file_success.visit_succeeded
+    assert !file_success.visit_skipped && !file_success.error_propagated
+    let file_failure = project_tree_visit_file_directory_gate_projection(false, true, false)
+    assert !file_failure.visit_directory && file_failure.file_checked && file_failure.file_type_match
+    assert file_failure.visit_attempted && !file_failure.visit_succeeded
+    assert !file_failure.visit_skipped && file_failure.error_propagated
+    let directory_failure = project_tree_visit_file_directory_gate_projection(true, false, false)
+    assert directory_failure.visit_directory && !directory_failure.file_checked && directory_failure.file_type_match
+    assert directory_failure.visit_attempted && !directory_failure.visit_succeeded
+    assert !directory_failure.visit_skipped && directory_failure.error_propagated
+    let neither = project_tree_visit_file_directory_gate_projection(false, false, true)
+    assert !neither.visit_directory && neither.file_checked && !neither.file_type_match
+    assert !neither.visit_attempted && !neither.visit_succeeded && neither.visit_skipped
+    assert !neither.error_propagated
+    let neither_ignored_visit_failure = project_tree_visit_file_directory_gate_projection(false, false, false)
+    assert !neither_ignored_visit_failure.file_type_match && !neither_ignored_visit_failure.visit_attempted
+    assert !neither_ignored_visit_failure.visit_succeeded && neither_ignored_visit_failure.visit_skipped
+    assert !neither_ignored_visit_failure.error_propagated
+}
+
+test "ports project-directory validation error gate data" {
+    let all_succeeded = project_directory_validation_error_gate_projection(true, true, true, true)
+    assert all_succeeded.id_valid && all_succeeded.canonicalize_attempted && all_succeeded.canonicalized
+    assert all_succeeded.metadata_attempted && all_succeeded.metadata_succeeded && all_succeeded.directory_checked
+    assert all_succeeded.is_directory && all_succeeded.project_dir_returned
+    assert !all_succeeded.invalid_id_error && !all_succeeded.invalid_folder_error && !all_succeeded.error_propagated
+    let invalid_id = project_directory_validation_error_gate_projection(false, true, true, true)
+    assert !invalid_id.id_valid && !invalid_id.canonicalize_attempted && !invalid_id.canonicalized
+    assert !invalid_id.metadata_attempted && !invalid_id.directory_checked && !invalid_id.project_dir_returned
+    assert invalid_id.invalid_id_error && !invalid_id.invalid_folder_error && invalid_id.error_propagated
+    let invalid_id_ignored_canonicalize_failure = project_directory_validation_error_gate_projection(false, false, false, false)
+    assert !invalid_id_ignored_canonicalize_failure.canonicalize_attempted && !invalid_id_ignored_canonicalize_failure.metadata_attempted
+    assert invalid_id_ignored_canonicalize_failure.invalid_id_error && invalid_id_ignored_canonicalize_failure.error_propagated
+    let canonicalize_failed = project_directory_validation_error_gate_projection(true, false, true, true)
+    assert canonicalize_failed.id_valid && canonicalize_failed.canonicalize_attempted && !canonicalize_failed.canonicalized
+    assert !canonicalize_failed.metadata_attempted && !canonicalize_failed.directory_checked && !canonicalize_failed.project_dir_returned
+    assert !canonicalize_failed.invalid_id_error && !canonicalize_failed.invalid_folder_error && canonicalize_failed.error_propagated
+    let canonicalize_failed_ignored_metadata_failure = project_directory_validation_error_gate_projection(true, false, false, false)
+    assert canonicalize_failed_ignored_metadata_failure.canonicalize_attempted && !canonicalize_failed_ignored_metadata_failure.canonicalized
+    assert !canonicalize_failed_ignored_metadata_failure.metadata_attempted && canonicalize_failed_ignored_metadata_failure.error_propagated
+    let metadata_failed = project_directory_validation_error_gate_projection(true, true, false, true)
+    assert metadata_failed.canonicalized && metadata_failed.metadata_attempted && !metadata_failed.metadata_succeeded
+    assert !metadata_failed.directory_checked && !metadata_failed.project_dir_returned
+    assert !metadata_failed.invalid_id_error && !metadata_failed.invalid_folder_error && metadata_failed.error_propagated
+    let metadata_failed_ignored_directory = project_directory_validation_error_gate_projection(true, true, false, false)
+    assert metadata_failed_ignored_directory.metadata_attempted && !metadata_failed_ignored_directory.metadata_succeeded
+    assert !metadata_failed_ignored_directory.directory_checked && !metadata_failed_ignored_directory.invalid_folder_error
+    assert metadata_failed_ignored_directory.error_propagated
+    let not_directory = project_directory_validation_error_gate_projection(true, true, true, false)
+    assert not_directory.metadata_succeeded && not_directory.directory_checked && !not_directory.is_directory
+    assert not_directory.invalid_folder_error && !not_directory.project_dir_returned && not_directory.error_propagated
+    assert !not_directory.invalid_id_error
+}
+
+test "ports project-tree child-read error gate data" {
+    let directory_success = project_tree_child_read_error_gate_projection(true, true)
+    assert directory_success.directory && directory_success.child_read_attempted && directory_success.child_read_succeeded
+    assert directory_success.children_present && !directory_success.children_none && !directory_success.child_read_skipped
+    assert !directory_success.error_propagated
+    let directory_failure = project_tree_child_read_error_gate_projection(true, false)
+    assert directory_failure.directory && directory_failure.child_read_attempted && !directory_failure.child_read_succeeded
+    assert !directory_failure.children_present && !directory_failure.children_none && !directory_failure.child_read_skipped
+    assert directory_failure.error_propagated
+    let file_success = project_tree_child_read_error_gate_projection(false, true)
+    assert !file_success.directory && !file_success.child_read_attempted && !file_success.child_read_succeeded
+    assert !file_success.children_present && file_success.children_none && file_success.child_read_skipped
+    assert !file_success.error_propagated
+    let file_ignored_failure = project_tree_child_read_error_gate_projection(false, false)
+    assert !file_ignored_failure.directory && !file_ignored_failure.child_read_attempted && !file_ignored_failure.child_read_succeeded
+    assert !file_ignored_failure.children_present && file_ignored_failure.children_none && file_ignored_failure.child_read_skipped
+    assert !file_ignored_failure.error_propagated
+}
+
+test "ports project-tree visit component gate data" {
+    let accepted_join_success = project_tree_visit_component_gate_projection(true, true, true)
+    assert accepted_join_success.utf8_present && accepted_join_success.component_checked && accepted_join_success.component_accepted
+    assert !accepted_join_success.component_skipped && accepted_join_success.join_attempted && accepted_join_success.join_succeeded
+    assert accepted_join_success.path_returned && !accepted_join_success.error_propagated
+    let accepted_join_failure = project_tree_visit_component_gate_projection(true, true, false)
+    assert accepted_join_failure.utf8_present && accepted_join_failure.component_checked && accepted_join_failure.component_accepted
+    assert !accepted_join_failure.component_skipped && accepted_join_failure.join_attempted && !accepted_join_failure.join_succeeded
+    assert !accepted_join_failure.path_returned && accepted_join_failure.error_propagated
+    let invalid_component = project_tree_visit_component_gate_projection(true, false, true)
+    assert invalid_component.utf8_present && invalid_component.component_checked && !invalid_component.component_accepted
+    assert invalid_component.component_skipped && !invalid_component.join_attempted && !invalid_component.join_succeeded
+    assert !invalid_component.path_returned && !invalid_component.error_propagated
+    let invalid_component_ignored_join_failure = project_tree_visit_component_gate_projection(true, false, false)
+    assert invalid_component_ignored_join_failure.utf8_present && invalid_component_ignored_join_failure.component_checked
+    assert !invalid_component_ignored_join_failure.component_accepted && invalid_component_ignored_join_failure.component_skipped
+    assert !invalid_component_ignored_join_failure.join_attempted && !invalid_component_ignored_join_failure.error_propagated
+    let non_utf8 = project_tree_visit_component_gate_projection(false, true, true)
+    assert !non_utf8.utf8_present && !non_utf8.component_checked && !non_utf8.component_accepted
+    assert non_utf8.component_skipped && !non_utf8.join_attempted && !non_utf8.join_succeeded
+    assert !non_utf8.path_returned && !non_utf8.error_propagated
+    let non_utf8_ignored_component_and_join = project_tree_visit_component_gate_projection(false, false, false)
+    assert !non_utf8_ignored_component_and_join.utf8_present && !non_utf8_ignored_component_and_join.component_checked
+    assert !non_utf8_ignored_component_and_join.component_accepted && non_utf8_ignored_component_and_join.component_skipped
+    assert !non_utf8_ignored_component_and_join.join_attempted && !non_utf8_ignored_component_and_join.error_propagated
+}
+
+test "ports project-tree visit entry error gate data" {
+    let entry_success = project_tree_visit_entry_error_gate_projection(true, true)
+    assert entry_success.entry_yielded && entry_success.entry_attempted && entry_success.entry_succeeded
+    assert !entry_success.entry_failed && !entry_success.error_propagated
+    let entry_failure = project_tree_visit_entry_error_gate_projection(true, false)
+    assert entry_failure.entry_yielded && entry_failure.entry_attempted && !entry_failure.entry_succeeded
+    assert entry_failure.entry_failed && entry_failure.error_propagated
+    let no_entry = project_tree_visit_entry_error_gate_projection(false, true)
+    assert !no_entry.entry_yielded && !no_entry.entry_attempted && !no_entry.entry_succeeded
+    assert !no_entry.entry_failed && !no_entry.error_propagated
+    let no_entry_ignored_failure = project_tree_visit_entry_error_gate_projection(false, false)
+    assert !no_entry_ignored_failure.entry_yielded && !no_entry_ignored_failure.entry_attempted
+    assert !no_entry_ignored_failure.entry_succeeded && !no_entry_ignored_failure.entry_failed
+    assert !no_entry_ignored_failure.error_propagated
+}
+
+test "ports read_source preview-match gate data" {
+    let text_success = project_read_source_preview_match_gate_projection(true, 0)
+    assert text_success.inspect_succeeded && !text_success.inspect_failed && text_success.text_returned
+    assert !text_success.unsupported_error && !text_success.not_text_error && !text_success.error_propagated
+    let unsupported_error = project_read_source_preview_match_gate_projection(true, 1)
+    assert unsupported_error.inspect_succeeded && !unsupported_error.inspect_failed && !unsupported_error.text_returned
+    assert unsupported_error.unsupported_error && !unsupported_error.not_text_error && unsupported_error.error_propagated
+    let image_other_error = project_read_source_preview_match_gate_projection(true, 2)
+    assert image_other_error.inspect_succeeded && !image_other_error.inspect_failed && !image_other_error.text_returned
+    assert !image_other_error.unsupported_error && image_other_error.not_text_error && image_other_error.error_propagated
+    let unknown_other_error = project_read_source_preview_match_gate_projection(true, 99)
+    assert unknown_other_error.inspect_succeeded && !unknown_other_error.inspect_failed && !unknown_other_error.text_returned
+    assert !unknown_other_error.unsupported_error && unknown_other_error.not_text_error && unknown_other_error.error_propagated
+    let inspect_failure = project_read_source_preview_match_gate_projection(false, 0)
+    assert !inspect_failure.inspect_succeeded && inspect_failure.inspect_failed && !inspect_failure.text_returned
+    assert !inspect_failure.unsupported_error && !inspect_failure.not_text_error && inspect_failure.error_propagated
+    let inspect_failure_ignored_unsupported = project_read_source_preview_match_gate_projection(false, 1)
+    assert !inspect_failure_ignored_unsupported.inspect_succeeded && inspect_failure_ignored_unsupported.inspect_failed
+    assert !inspect_failure_ignored_unsupported.text_returned && !inspect_failure_ignored_unsupported.unsupported_error
+    assert !inspect_failure_ignored_unsupported.not_text_error && inspect_failure_ignored_unsupported.error_propagated
+}
+
+test "ports read_source success value data" {
+    assert project_read_source_value_projection("Plain UTF-8 ✓") == "Plain UTF-8 ✓"
+    assert project_read_source_value_projection("") == ""
+    assert project_read_source_value_projection("second line") == "second line"
+}
+
+test "ports source_path success value data" {
+    assert project_source_path_value_projection("main.tex") == "main.tex"
+    assert project_source_path_value_projection("sections/chapter.tex") == "sections/chapter.tex"
+    assert project_source_path_value_projection("résumé/✓.tex") == "résumé/✓.tex"
+}
+
+test "ports save_lock_for data projection" {
+    let reused = project_save_lock_for_data_projection(true, false, false, true)
+    assert reused.canonical_key && !reused.fallback_key
+    assert !reused.poison_recovered && !reused.dead_entry_removed
+    assert reused.existing_lock_reused && !reused.new_lock_inserted && reused.lock_returned
+    let fallback_poisoned = project_save_lock_for_data_projection(false, true, true, false)
+    assert !fallback_poisoned.canonical_key && fallback_poisoned.fallback_key
+    assert fallback_poisoned.poison_recovered && fallback_poisoned.dead_entry_removed
+    assert !fallback_poisoned.existing_lock_reused && fallback_poisoned.new_lock_inserted && fallback_poisoned.lock_returned
+    let new_lock = project_save_lock_for_data_projection(true, false, false, false)
+    assert new_lock.canonical_key && !new_lock.fallback_key
+    assert !new_lock.poison_recovered && !new_lock.dead_entry_removed
+    assert !new_lock.existing_lock_reused && new_lock.new_lock_inserted && new_lock.lock_returned
+    let fallback_reused = project_save_lock_for_data_projection(false, false, false, true)
+    assert !fallback_reused.canonical_key && fallback_reused.fallback_key
+    assert !fallback_reused.poison_recovered && !fallback_reused.dead_entry_removed
+    assert fallback_reused.existing_lock_reused && !fallback_reused.new_lock_inserted && fallback_reused.lock_returned
+}
+
+test "ports save_source initial gate data" {
+    let noop_success = project_save_source_initial_gate_projection(true, true, true)
+    assert noop_success.read_succeeded && !noop_success.read_failed && noop_success.content_match
+    assert !noop_success.conflict_error && noop_success.noop_returned && !noop_success.validation_attempted
+    assert !noop_success.error_propagated
+    let validation_attempted = project_save_source_initial_gate_projection(true, true, false)
+    assert validation_attempted.read_succeeded && !validation_attempted.read_failed && validation_attempted.content_match
+    assert !validation_attempted.conflict_error && !validation_attempted.noop_returned && validation_attempted.validation_attempted
+    assert !validation_attempted.error_propagated
+    let content_conflict = project_save_source_initial_gate_projection(true, false, true)
+    assert content_conflict.read_succeeded && !content_conflict.read_failed && !content_conflict.content_match
+    assert content_conflict.conflict_error && !content_conflict.noop_returned && !content_conflict.validation_attempted
+    assert content_conflict.error_propagated
+    let content_conflict_ignored_noop = project_save_source_initial_gate_projection(true, false, false)
+    assert content_conflict_ignored_noop.read_succeeded && !content_conflict_ignored_noop.read_failed
+    assert !content_conflict_ignored_noop.content_match && content_conflict_ignored_noop.conflict_error
+    assert !content_conflict_ignored_noop.noop_returned && !content_conflict_ignored_noop.validation_attempted
+    assert content_conflict_ignored_noop.error_propagated
+    let read_failure = project_save_source_initial_gate_projection(false, true, true)
+    assert !read_failure.read_succeeded && read_failure.read_failed && !read_failure.content_match
+    assert !read_failure.conflict_error && !read_failure.noop_returned && !read_failure.validation_attempted
+    assert read_failure.error_propagated
+    let read_failure_ignored_content = project_save_source_initial_gate_projection(false, false, false)
+    assert !read_failure_ignored_content.read_succeeded && read_failure_ignored_content.read_failed
+    assert !read_failure_ignored_content.content_match && !read_failure_ignored_content.conflict_error
+    assert !read_failure_ignored_content.noop_returned && !read_failure_ignored_content.validation_attempted
+    assert read_failure_ignored_content.error_propagated
+}
+
+test "ports save_source draft-validation gate data" {
+    let valid_text = project_save_source_draft_validation_gate_projection(false, true)
+    assert !valid_text.edit_too_large && valid_text.within_limit && valid_text.text_checked && valid_text.text_asset_accepted
+    assert !valid_text.invalid_draft_error && valid_text.validation_passed && valid_text.comments_attempted
+    assert !valid_text.error_propagated
+    let binary_text = project_save_source_draft_validation_gate_projection(false, false)
+    assert !binary_text.edit_too_large && binary_text.within_limit && binary_text.text_checked && !binary_text.text_asset_accepted
+    assert binary_text.invalid_draft_error && !binary_text.validation_passed && !binary_text.comments_attempted
+    assert binary_text.error_propagated
+    let too_large = project_save_source_draft_validation_gate_projection(true, true)
+    assert too_large.edit_too_large && !too_large.within_limit && !too_large.text_checked && !too_large.text_asset_accepted
+    assert too_large.invalid_draft_error && !too_large.validation_passed && !too_large.comments_attempted
+    assert too_large.error_propagated
+    let too_large_ignored_binary = project_save_source_draft_validation_gate_projection(true, false)
+    assert too_large_ignored_binary.edit_too_large && !too_large_ignored_binary.within_limit && !too_large_ignored_binary.text_checked
+    assert !too_large_ignored_binary.text_asset_accepted && too_large_ignored_binary.invalid_draft_error
+    assert !too_large_ignored_binary.validation_passed && !too_large_ignored_binary.comments_attempted
+    assert too_large_ignored_binary.error_propagated
+}
+
+test "ports save_source comments recheck gate data" {
+    let comments_match = project_save_source_comments_recheck_gate_projection(true, true)
+    assert comments_match.recheck_succeeded && !comments_match.recheck_failed && comments_match.comments_match
+    assert !comments_match.comments_conflict_error && !comments_match.error_propagated
+    let comments_conflict = project_save_source_comments_recheck_gate_projection(true, false)
+    assert comments_conflict.recheck_succeeded && !comments_conflict.recheck_failed && !comments_conflict.comments_match
+    assert comments_conflict.comments_conflict_error && comments_conflict.error_propagated
+    let recheck_failure = project_save_source_comments_recheck_gate_projection(false, true)
+    assert !recheck_failure.recheck_succeeded && recheck_failure.recheck_failed && !recheck_failure.comments_match
+    assert !recheck_failure.comments_conflict_error && recheck_failure.error_propagated
+    let recheck_failure_ignored_mismatch = project_save_source_comments_recheck_gate_projection(false, false)
+    assert !recheck_failure_ignored_mismatch.recheck_succeeded && recheck_failure_ignored_mismatch.recheck_failed
+    assert !recheck_failure_ignored_mismatch.comments_match && !recheck_failure_ignored_mismatch.comments_conflict_error
+    assert recheck_failure_ignored_mismatch.error_propagated
+}
+
+test "ports save_source source recheck gate data" {
+    let source_match = project_save_source_source_recheck_gate_projection(true, true)
+    assert source_match.recheck_succeeded && !source_match.recheck_failed && source_match.source_content_match
+    assert !source_match.source_conflict_error && !source_match.error_propagated
+    let source_conflict = project_save_source_source_recheck_gate_projection(true, false)
+    assert source_conflict.recheck_succeeded && !source_conflict.recheck_failed && !source_conflict.source_content_match
+    assert source_conflict.source_conflict_error && source_conflict.error_propagated
+    let recheck_failure = project_save_source_source_recheck_gate_projection(false, true)
+    assert !recheck_failure.recheck_succeeded && recheck_failure.recheck_failed && !recheck_failure.source_content_match
+    assert !recheck_failure.source_conflict_error && recheck_failure.error_propagated
+    let recheck_failure_ignored_mismatch = project_save_source_source_recheck_gate_projection(false, false)
+    assert !recheck_failure_ignored_mismatch.recheck_succeeded && recheck_failure_ignored_mismatch.recheck_failed
+    assert !recheck_failure_ignored_mismatch.source_content_match && !recheck_failure_ignored_mismatch.source_conflict_error
+    assert recheck_failure_ignored_mismatch.error_propagated
+}
+
+test "ports save_source comments commit rollback gate data" {
+    let commit_success = project_save_source_comments_commit_rollback_gate_projection(true, true, true, true)
+    assert commit_success.commit_succeeded && !commit_success.commit_failed && !commit_success.source_recheck_attempted
+    assert !commit_success.source_recheck_succeeded && !commit_success.source_recheck_failed && !commit_success.source_verified
+    assert !commit_success.rollback_attempted && !commit_success.rollback_succeeded && !commit_success.original_error_returned
+    assert !commit_success.rollback_failure_error && !commit_success.error_propagated
+    let original_error = project_save_source_comments_commit_rollback_gate_projection(false, true, true, true)
+    assert !original_error.commit_succeeded && original_error.commit_failed && original_error.source_recheck_attempted
+    assert original_error.source_recheck_succeeded && !original_error.source_recheck_failed && original_error.source_verified
+    assert original_error.rollback_attempted && original_error.rollback_succeeded && original_error.original_error_returned
+    assert !original_error.rollback_failure_error && original_error.error_propagated
+    let source_recheck_failure = project_save_source_comments_commit_rollback_gate_projection(false, false, true, true)
+    assert !source_recheck_failure.commit_succeeded && source_recheck_failure.commit_failed && source_recheck_failure.source_recheck_attempted
+    assert !source_recheck_failure.source_recheck_succeeded && source_recheck_failure.source_recheck_failed && !source_recheck_failure.source_verified
+    assert !source_recheck_failure.rollback_attempted && !source_recheck_failure.rollback_succeeded && !source_recheck_failure.original_error_returned
+    assert source_recheck_failure.rollback_failure_error && source_recheck_failure.error_propagated
+    let content_mismatch = project_save_source_comments_commit_rollback_gate_projection(false, true, false, true)
+    assert !content_mismatch.commit_succeeded && content_mismatch.commit_failed && content_mismatch.source_recheck_attempted
+    assert content_mismatch.source_recheck_succeeded && !content_mismatch.source_recheck_failed && !content_mismatch.source_verified
+    assert !content_mismatch.rollback_attempted && !content_mismatch.rollback_succeeded && !content_mismatch.original_error_returned
+    assert content_mismatch.rollback_failure_error && content_mismatch.error_propagated
+    let rollback_failure = project_save_source_comments_commit_rollback_gate_projection(false, true, true, false)
+    assert !rollback_failure.commit_succeeded && rollback_failure.commit_failed && rollback_failure.source_recheck_attempted
+    assert rollback_failure.source_recheck_succeeded && !rollback_failure.source_recheck_failed && rollback_failure.source_verified
+    assert rollback_failure.rollback_attempted && !rollback_failure.rollback_succeeded && !rollback_failure.original_error_returned
+    assert rollback_failure.rollback_failure_error && rollback_failure.error_propagated
+    let commit_success_ignored_failures = project_save_source_comments_commit_rollback_gate_projection(true, false, false, false)
+    assert commit_success_ignored_failures.commit_succeeded && !commit_success_ignored_failures.commit_failed
+    assert !commit_success_ignored_failures.source_recheck_attempted && !commit_success_ignored_failures.source_recheck_succeeded
+    assert !commit_success_ignored_failures.source_recheck_failed && !commit_success_ignored_failures.source_verified
+    assert !commit_success_ignored_failures.rollback_attempted && !commit_success_ignored_failures.rollback_succeeded
+    assert !commit_success_ignored_failures.original_error_returned && !commit_success_ignored_failures.rollback_failure_error
+    assert !commit_success_ignored_failures.error_propagated
+}
+
+test "ports save_source stage_file read-only gate data" {
+    let writable = project_save_source_stage_file_read_only_gate_projection(true, true, false)
+    assert !writable.parent_missing && !writable.invalid_parent_error && writable.metadata_attempted
+    assert writable.metadata_succeeded && !writable.metadata_failed && writable.readonly_attempted
+    assert !writable.readonly_error && writable.writable && !writable.error_propagated
+    let readonly = project_save_source_stage_file_read_only_gate_projection(true, true, true)
+    assert !readonly.parent_missing && !readonly.invalid_parent_error && readonly.metadata_attempted
+    assert readonly.metadata_succeeded && !readonly.metadata_failed && readonly.readonly_attempted
+    assert readonly.readonly_error && !readonly.writable && readonly.error_propagated
+    let metadata_failure = project_save_source_stage_file_read_only_gate_projection(true, false, false)
+    assert !metadata_failure.parent_missing && !metadata_failure.invalid_parent_error && metadata_failure.metadata_attempted
+    assert !metadata_failure.metadata_succeeded && metadata_failure.metadata_failed && !metadata_failure.readonly_attempted
+    assert !metadata_failure.readonly_error && !metadata_failure.writable && metadata_failure.error_propagated
+    let metadata_failure_ignored_readonly = project_save_source_stage_file_read_only_gate_projection(true, false, true)
+    assert !metadata_failure_ignored_readonly.parent_missing && !metadata_failure_ignored_readonly.invalid_parent_error
+    assert metadata_failure_ignored_readonly.metadata_attempted && !metadata_failure_ignored_readonly.metadata_succeeded
+    assert metadata_failure_ignored_readonly.metadata_failed && !metadata_failure_ignored_readonly.readonly_attempted
+    assert !metadata_failure_ignored_readonly.readonly_error && !metadata_failure_ignored_readonly.writable
+    assert metadata_failure_ignored_readonly.error_propagated
+    let missing_parent = project_save_source_stage_file_read_only_gate_projection(false, true, false)
+    assert missing_parent.parent_missing && missing_parent.invalid_parent_error && !missing_parent.metadata_attempted
+    assert !missing_parent.metadata_succeeded && !missing_parent.metadata_failed && !missing_parent.readonly_attempted
+    assert !missing_parent.readonly_error && !missing_parent.writable && missing_parent.error_propagated
+    let missing_parent_ignored_metadata_and_readonly = project_save_source_stage_file_read_only_gate_projection(false, false, true)
+    assert missing_parent_ignored_metadata_and_readonly.parent_missing && missing_parent_ignored_metadata_and_readonly.invalid_parent_error
+    assert !missing_parent_ignored_metadata_and_readonly.metadata_attempted && !missing_parent_ignored_metadata_and_readonly.metadata_succeeded
+    assert !missing_parent_ignored_metadata_and_readonly.metadata_failed && !missing_parent_ignored_metadata_and_readonly.readonly_attempted
+    assert !missing_parent_ignored_metadata_and_readonly.readonly_error && !missing_parent_ignored_metadata_and_readonly.writable
+    assert missing_parent_ignored_metadata_and_readonly.error_propagated
+}
+
+test "ports stage_file success value data" {
+    let ordinary: Vec<u8> = []
+    ordinary.push(65)
+    ordinary.push(66)
+    let ordinary_value = project_stage_file_value_projection("main.tex", ordinary, false, true)
+    assert ordinary_value.target == "main.tex"
+    assert ordinary_value.content.len() == 2 && ordinary_value.content[0] == 65 && ordinary_value.content[1] == 66
+    assert !ordinary_value.permissions_readonly && ordinary_value.returned
+    let empty: Vec<u8> = []
+    let empty_value = project_stage_file_value_projection("sections/chapter.tex", empty, false, true)
+    assert empty_value.target == "sections/chapter.tex" && empty_value.content.len() == 0
+    assert !empty_value.permissions_readonly && empty_value.returned
+    let readonly: Vec<u8> = []
+    readonly.push(0)
+    readonly.push(255)
+    let readonly_value = project_stage_file_value_projection("readonly.dat", readonly, true, true)
+    assert readonly_value.target == "readonly.dat"
+    assert readonly_value.content.len() == 2 && readonly_value.content[0] == 0 && readonly_value.content[1] == 255
+    assert readonly_value.permissions_readonly && !readonly_value.returned
+    let unstaged: Vec<u8> = []
+    let unstaged_value = project_stage_file_value_projection("unstaged.dat", unstaged, false, false)
+    assert unstaged_value.target == "unstaged.dat" && unstaged_value.content.len() == 0
+    assert !unstaged_value.permissions_readonly && !unstaged_value.returned
+}
+
+test "ports save_source comments plan gate data" {
+    let no_comments = project_save_source_comments_plan_gate_projection(false, true, true, true)
+    assert !no_comments.original_comments_present && !no_comments.path_attempted && !no_comments.path_valid
+    assert !no_comments.invalid_path_error && !no_comments.plan_attempted && !no_comments.plan_succeeded
+    assert !no_comments.plan_failed && !no_comments.next_comments_present && !no_comments.error_propagated
+    let invalid_path = project_save_source_comments_plan_gate_projection(true, false, true, true)
+    assert invalid_path.original_comments_present && invalid_path.path_attempted && !invalid_path.path_valid
+    assert invalid_path.invalid_path_error && !invalid_path.plan_attempted && !invalid_path.plan_succeeded
+    assert !invalid_path.plan_failed && !invalid_path.next_comments_present && invalid_path.error_propagated
+    let invalid_path_ignored_plan = project_save_source_comments_plan_gate_projection(true, false, false, false)
+    assert invalid_path_ignored_plan.original_comments_present && invalid_path_ignored_plan.path_attempted
+    assert !invalid_path_ignored_plan.path_valid && invalid_path_ignored_plan.invalid_path_error
+    assert !invalid_path_ignored_plan.plan_attempted && !invalid_path_ignored_plan.plan_succeeded
+    assert !invalid_path_ignored_plan.plan_failed && !invalid_path_ignored_plan.next_comments_present
+    assert invalid_path_ignored_plan.error_propagated
+    let plan_failure = project_save_source_comments_plan_gate_projection(true, true, false, true)
+    assert plan_failure.original_comments_present && plan_failure.path_attempted && plan_failure.path_valid
+    assert !plan_failure.invalid_path_error && plan_failure.plan_attempted && !plan_failure.plan_succeeded
+    assert plan_failure.plan_failed && !plan_failure.next_comments_present && plan_failure.error_propagated
+    let plan_none = project_save_source_comments_plan_gate_projection(true, true, true, false)
+    assert plan_none.original_comments_present && plan_none.path_attempted && plan_none.path_valid
+    assert !plan_none.invalid_path_error && plan_none.plan_attempted && plan_none.plan_succeeded
+    assert !plan_none.plan_failed && !plan_none.next_comments_present && !plan_none.error_propagated
+    let plan_some = project_save_source_comments_plan_gate_projection(true, true, true, true)
+    assert plan_some.original_comments_present && plan_some.path_attempted && plan_some.path_valid
+    assert !plan_some.invalid_path_error && plan_some.plan_attempted && plan_some.plan_succeeded
+    assert !plan_some.plan_failed && plan_some.next_comments_present && !plan_some.error_propagated
+}
+
+test "ports save_source source persist error projection data" {
+    let persisted = project_save_source_source_persist_error_projection(true)
+    assert persisted.persist_succeeded && !persisted.persist_failed && !persisted.error_propagated
+    let persist_failure = project_save_source_source_persist_error_projection(false)
+    assert !persist_failure.persist_succeeded && persist_failure.persist_failed && persist_failure.error_propagated
+}
+
+test "ports save_source initial comments read gate data" {
+    let read_failure = project_save_source_initial_comments_read_gate_projection(false, true)
+    assert !read_failure.read_succeeded && read_failure.read_failed && !read_failure.comments_present
+    assert read_failure.error_propagated
+    let read_failure_ignored_none = project_save_source_initial_comments_read_gate_projection(false, false)
+    assert !read_failure_ignored_none.read_succeeded && read_failure_ignored_none.read_failed
+    assert !read_failure_ignored_none.comments_present && read_failure_ignored_none.error_propagated
+    let read_none = project_save_source_initial_comments_read_gate_projection(true, false)
+    assert read_none.read_succeeded && !read_none.read_failed && !read_none.comments_present
+    assert !read_none.error_propagated
+    let read_some = project_save_source_initial_comments_read_gate_projection(true, true)
+    assert read_some.read_succeeded && !read_some.read_failed && read_some.comments_present
+    assert !read_some.error_propagated
+}
+
+test "ports read_comments_file success value data" {
+    let ordinary: Vec<u8> = []
+    ordinary.push(123)
+    ordinary.push(125)
+    let ordinary_value = project_read_comments_file_value_projection(ordinary, true)
+    assert ordinary_value is .Some
+    if ordinary_value is .Some(bytes) {
+        assert bytes.len() == 2 && bytes[0] == 123 && bytes[1] == 125
+    }
+    let empty: Vec<u8> = []
+    let empty_value = project_read_comments_file_value_projection(empty, true)
+    assert empty_value is .Some
+    if empty_value is .Some(bytes) {
+        assert bytes.len() == 0
+    }
+    let none_value = project_read_comments_file_value_projection(empty, false)
+    assert none_value is .None
+}
+
+test "ports save_source comments read metadata gate data" {
+    let metadata_success = project_save_source_comments_read_metadata_gate_projection(0, true)
+    assert metadata_success.metadata_succeeded && !metadata_success.not_found_none && !metadata_success.metadata_error
+    assert !metadata_success.invalid_comments_error && !metadata_success.error_propagated && metadata_success.valid
+    let invalid_comments = project_save_source_comments_read_metadata_gate_projection(0, false)
+    assert invalid_comments.metadata_succeeded && !invalid_comments.not_found_none && !invalid_comments.metadata_error
+    assert invalid_comments.invalid_comments_error && invalid_comments.error_propagated && invalid_comments.valid
+    let not_found = project_save_source_comments_read_metadata_gate_projection(1, true)
+    assert !not_found.metadata_succeeded && not_found.not_found_none && !not_found.metadata_error
+    assert !not_found.invalid_comments_error && !not_found.error_propagated && not_found.valid
+    let not_found_ignored_not_regular = project_save_source_comments_read_metadata_gate_projection(1, false)
+    assert !not_found_ignored_not_regular.metadata_succeeded && not_found_ignored_not_regular.not_found_none
+    assert !not_found_ignored_not_regular.metadata_error && !not_found_ignored_not_regular.invalid_comments_error
+    assert !not_found_ignored_not_regular.error_propagated && not_found_ignored_not_regular.valid
+    let metadata_error = project_save_source_comments_read_metadata_gate_projection(2, true)
+    assert !metadata_error.metadata_succeeded && !metadata_error.not_found_none && metadata_error.metadata_error
+    assert !metadata_error.invalid_comments_error && metadata_error.error_propagated && metadata_error.valid
+    let invalid_outcome = project_save_source_comments_read_metadata_gate_projection(3, true)
+    assert !invalid_outcome.metadata_succeeded && !invalid_outcome.not_found_none && !invalid_outcome.metadata_error
+    assert !invalid_outcome.invalid_comments_error && !invalid_outcome.error_propagated && !invalid_outcome.valid
+}

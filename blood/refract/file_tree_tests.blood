@@ -1,0 +1,50 @@
+namespace refract
+
+priv fn file_tree_test_entry(name: str, path: str, folder: bool, thumbnail: bool) -> ProjectTreeEntryProjection {
+    ProjectTreeEntryProjection {
+        name: name.clone(),
+        path: path.clone(),
+        is_folder: folder,
+        has_thumbnail: thumbnail,
+    }
+}
+
+test "file tree sorting puts folders first then folded and exact names" {
+    let entries: Vec<ProjectTreeEntryProjection> = [
+        file_tree_test_entry("zebra", "zebra", false, false),
+        file_tree_test_entry("atlas", "atlas", false, false),
+        file_tree_test_entry("Beta", "beta", true, false),
+        file_tree_test_entry("Atlas", "atlas-folder", true, false),
+    ]
+    entries.sort_by({ (left: ProjectTreeEntryProjection, right: ProjectTreeEntryProjection) -> std.Ordering => compare_project_tree_entries(left, right) })
+    assert entries.len() == 4 && entries[0].is_folder && entries[0].name == "Atlas"
+    assert entries[1].is_folder && entries[1].name == "Beta"
+    assert !entries[2].is_folder && entries[2].name == "atlas"
+    assert !entries[3].is_folder && entries[3].name == "zebra"
+    assert compare_project_tree_entries(
+        file_tree_test_entry("Atlas", "a", false, false),
+        file_tree_test_entry("atlas", "b", false, false),
+    ) is .Less
+}
+
+test "file tree row heights and extension fallback match native" {
+    assert file_tree_row_height(true, false) == 31.5
+    assert file_tree_row_height(false, true) == 48.0
+    assert file_tree_row_height(false, false) == 35.5
+    assert file_tree_extension("paper.tex") == "TEX"
+    assert file_tree_extension("archive.tar.gz") == "GZ"
+    assert file_tree_extension("noextension") == "NOEX"
+    assert file_tree_extension("a.b.c") == "C"
+}
+
+test "file tree row projection preserves selectors depth and fallback visibility" {
+    let file = file_tree_row_projection(file_tree_test_entry("paper.tex", "sections/paper.tex", false, false), 1, true, true)
+    assert file.path == "sections/paper.tex" && file.name == "paper.tex" && file.depth == 1
+    assert !file.is_folder && file.expanded && file.live
+    assert file.id == "tree/sections/paper.tex" && file.node_id == "entry/sections/paper.tex"
+    assert file.height == 35.5 && file.extension == "TEX"
+    let folder = file_tree_row_projection(file_tree_test_entry("sections", "sections", true, false), 0, false, false)
+    assert folder.is_folder && folder.height == 31.5 && folder.extension.is_empty()
+    let thumbnail = file_tree_row_projection(file_tree_test_entry("figure.png", "figure.png", false, true), 0, false, true)
+    assert thumbnail.height == 48.0 && thumbnail.extension.is_empty()
+}

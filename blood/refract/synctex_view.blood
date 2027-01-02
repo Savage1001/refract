@@ -1,0 +1,164 @@
+namespace refract
+
+// Pure in-memory projections of native/src/synctex_view.rs.
+// SyncTeX tasks, editor mutation, focus, deferred actions, and file I/O are not implied.
+@derive(Copy, std.Eq)
+priv enum SynctexKeyProjection {
+    Ignore,
+    Forward,
+}
+
+@derive(Copy)
+priv struct SynctexSourceSelection {
+    start: u64,
+    end: u64,
+}
+
+@derive(Copy)
+priv struct SynctexSourceCaret {
+    line: u32,
+}
+
+@derive(Copy)
+priv enum SynctexSourceProjection {
+    Invalid,
+    Caret(SynctexSourceCaret),
+    Selection(SynctexSourceSelection),
+}
+
+@derive(Copy)
+priv struct SynctexPdfProjection {
+    pending_reveal: bool,
+    reveal_preview: bool,
+}
+
+@derive(Copy, std.Eq)
+priv enum SynctexSourceJumpProjection {
+    Pending,
+    Select,
+    NoSelection,
+}
+
+priv fn synctex_start_gate(
+    sync_running: bool,
+    build_running: bool,
+    selection_present: bool,
+    pdf_present: bool
+) -> bool {
+    !sync_running && !build_running && selection_present && pdf_present
+}
+
+priv fn synctex_show_in_pdf_enabled(
+    platform_supported: bool,
+    active_editor_present: bool,
+    pdf_present: bool,
+    sync_running: bool
+) -> bool {
+    platform_supported && active_editor_present && pdf_present && !sync_running
+}
+
+priv fn synctex_button_key_action(enabled: bool, key: str) -> SynctexKeyProjection {
+    if enabled && (key == "enter" || key == "space") { .Forward } else { .Ignore }
+}
+
+priv fn synctex_forward_line(cursor_line: u32) -> u32 {
+    if cursor_line == 4294967295 { return cursor_line }
+    cursor_line + 1
+}
+
+priv fn synctex_source_line(line: u32) -> Option<u32> {
+    if line == 0 { return .None }
+    .Some(line - 1)
+}
+
+priv fn synctex_source_offset(text: str, line: u32) -> Option<(u64, str)> {
+    let located = synctex_source_line(line)
+    if located is .None { return .None }
+    let lines = text.split("\n")
+    if located is .Some(zero_based) {
+        let line_index: u64 = zero_based.to_u64()
+        if line_index >= lines.len() { return .None }
+        let offset: u64 = 0
+        let previous: u64 = 0
+        while previous < line_index {
+            offset += lines[previous].len() + 1
+            previous += 1
+        }
+        .Some((offset, lines[line_index].clone()))
+    } else {
+        .None
+    }
+}
+
+priv fn synctex_source_projection(
+    text: str,
+    line: u32,
+    word: Option<PdfTextHit>,
+    words: Vec<PdfWord>
+) -> SynctexSourceProjection {
+    if line == 0 { return .Invalid }
+    let zero_based: u32 = line - 1
+    let located = synctex_source_offset(text, line)
+    if located is .Some(bound) {
+        let offset: u64 = bound.0
+        let source: str = bound.1
+        if word is .Some(hit) {
+            let range = pdf_text_hit_source_range(hit, source, words)
+            if range is .Some(range) {
+                return .Selection(SynctexSourceSelection {
+                    start: offset + range.start,
+                    end: offset + range.end,
+                })
+            }
+        }
+        return .Caret(SynctexSourceCaret { line: zero_based })
+    }
+    .Invalid
+}
+
+priv fn synctex_result_gate(
+    selection_present: bool,
+    sequence_matches: bool,
+    pdf_present: bool,
+    navigation_pending: bool,
+    expected_source_present: bool,
+    selected_file_matches: bool
+) -> bool {
+    selection_present && sequence_matches && pdf_present && !navigation_pending &&
+        (!expected_source_present || selected_file_matches)
+}
+
+priv fn synctex_error_message(expected_source: bool, error: str) -> str {
+    let message: str = "Couldn’t "
+    if expected_source { message.push("find source in PDF. ") } else { message.push("find PDF source. ") }
+    message.push(error)
+    message
+}
+
+priv fn synctex_error_projection(
+    interrupted: bool,
+    expected_source: bool,
+    error: str
+) -> Option<str> {
+    if interrupted { return .None }
+    .Some(synctex_error_message(expected_source, error))
+}
+
+priv fn synctex_pdf_projection(apply: bool, active: bool) -> Option<SynctexPdfProjection> {
+    if !apply { return .None }
+    .Some(SynctexPdfProjection { pending_reveal: !active, reveal_preview: active })
+}
+
+priv fn synctex_source_jump_projection(
+    path_valid: bool,
+    selection_present: bool,
+    active: bool,
+    editor_present: bool
+) -> SynctexSourceJumpProjection {
+    if !path_valid {
+        if selection_present { return .Pending }
+        return .NoSelection
+    }
+    if !selection_present { return .NoSelection }
+    if active && editor_present { .Select } else { .Pending }
+}

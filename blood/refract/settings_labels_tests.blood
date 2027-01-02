@@ -1,0 +1,11 @@
+namespace refract
+
+test "formats model and effort labels" {
+    assert settings_title_case("xhigh") == "Extra high"
+    assert settings_title_case("extra_deep") == "Extra deep"
+    assert settings_title_case("hello-world") == "Hello world"
+    assert settings_title_case("") == ""
+    assert settings_pending_model_label("gemini-4-hydrogen") == "Gemini 4 Hydrogen"
+    assert settings_pending_model_label("extra_deep") == "Extra Deep"
+    assert settings_pending_model_label("--a__b-") == "A B"
+}
