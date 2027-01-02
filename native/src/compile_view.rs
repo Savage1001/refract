@@ -396,11 +396,9 @@ impl Library {
         if self.preview_build_tasks.is_empty()
             && let Some(selection) = &self.selection
             && let Some(single) = Self::single_dirty_overlay_entry(selection, cx)
-            && let Ok(toolchain) = TexToolchain::for_engine(LatexEngine::BloodTex)
             && let Some((pdf, maybe_hint)) = refract_native::tex::try_compile_sync_delta(
                 &self.projects_dir,
                 &selection.project,
-                &toolchain,
                 &single.0,
                 &single.1,
             )

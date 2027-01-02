@@ -140,6 +140,15 @@ fn start_dir_watcher(dir: &Path) -> (Option<notify::RecommendedWatcher>, Arc<Ato
 
 type DirId = (u64, u64);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    volume: u64,
+    file_id: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
 #[cfg(windows)]
 fn dir_identity(path: &Path) -> Option<DirId> {
     use std::{
@@ -196,7 +205,7 @@ struct Worker {
     root: String,
     exe: PathBuf,
     files: Vec<(PathBuf, PathBuf)>,
-    stamps: Vec<(u64, Option<std::time::SystemTime>)>,
+    stamps: Vec<Option<FileStamp>>,
     hashes: Vec<blake3::Hash>,
     dirs: Vec<PathBuf>,
     dir_ids: Vec<DirId>,
@@ -301,7 +310,7 @@ pub(super) fn compile(
         && !was_watcher_dirty
         && worker
             .as_ref()
-            .is_some_and(|w| w.stamps == stamps && stamps.iter().all(|(_, m)| m.is_some()));
+            .is_some_and(|w| w.stamps == stamps && stamps.iter().all(Option::is_some));
     // Keep persistent copies private. Long-lived hardlinks would make
     // assistant reads reject the original files as multiply linked.
     let verify = || -> io::Result<_> {
@@ -474,28 +483,104 @@ pub(super) fn compile(
     Ok((!cancel.load(Ordering::Relaxed)).then_some(pdf))
 }
 
+#[cfg(feature = "desktop")]
+struct FastDeltaRequest {
+    projects_dir: PathBuf,
+    project: Project,
+    relative: String,
+    text: String,
+    deadline: Instant,
+    reply_tx: mpsc::SyncSender<Option<(RetainedPdf, Option<PdfDeltaHint>)>>,
+}
+
+#[cfg(feature = "desktop")]
+struct FastBusyGuard;
+
+#[cfg(feature = "desktop")]
+impl Drop for FastBusyGuard {
+    fn drop(&mut self) {
+        FAST_BUSY.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "desktop")]
+static FAST_BUSY: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "desktop")]
+static FAST_TX: std::sync::OnceLock<mpsc::SyncSender<FastDeltaRequest>> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "desktop")]
+fn fast_delta_sender() -> &'static mpsc::SyncSender<FastDeltaRequest> {
+    FAST_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<FastDeltaRequest>(1);
+        let _ = thread::Builder::new()
+            .name("bloodtex-fast".into())
+            .spawn(move || {
+                while let Ok(req) = rx.recv() {
+                    let _busy = FastBusyGuard;
+                    let result = run_fast_delta_bg(&req);
+                    let _ = req.reply_tx.try_send(result);
+                }
+            });
+        tx
+    })
+}
+
 /// Non-blocking ultra-fast path for warm single-line BloodTex delta frames.
-/// Returns `Some((pdf, hint))` only when a warm worker is immediately free,
-/// directory identities (volume+file-index / dev+ino, non-link) and every
-/// tracked file's `(path, len, mtime)` authoritatively match the snapshot,
-/// the OS watcher reports no same-size/same-mtime overwrite event, and
-/// BloodTex replies within the shared 4 ms budget. Never blocks the UI thread
-/// waiting for a full compile, never spawns a process, and never kills a
-/// worker on a 4 ms timeout (leaves `in_flight = true` to drain safely next).
+/// Performs ZERO filesystem syscalls and acquires ZERO `POOL` locks on the UI
+/// thread: all toolchain lookup, directory-identity, per-file stamp/ID, and
+/// BloodTex IPC work runs on the dedicated `bloodtex-fast` thread while the UI
+/// waits on a hard 4 ms `recv_timeout`. Never blocks the UI on slow storage
+/// or filesystem filters, never spawns a BloodTex process, and never kills a
+/// worker on timeout (leaves `in_flight = true` to drain safely next).
 #[cfg(feature = "desktop")]
 pub(crate) fn try_compile_delta_sync(
-    dir: &Path,
-    tools: &TexToolchain,
-    root: &str,
+    projects_dir: &Path,
+    project: &Project,
+    relative: &str,
     text: &str,
 ) -> Option<(RetainedPdf, Option<PdfDeltaHint>)> {
     if STOP.load(Ordering::Acquire) || text.is_empty() || text.len() > 32 * 1024 * 1024 {
         return None;
     }
+    if FAST_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
     let deadline = Instant::now() + Duration::from_millis(4);
-    let root_dir_id = dir_identity(dir)?;
-    let canonical_dir = dir.canonicalize().ok()?;
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let req = FastDeltaRequest {
+        projects_dir: projects_dir.to_owned(),
+        project: project.clone(),
+        relative: relative.to_owned(),
+        text: text.to_owned(),
+        deadline,
+        reply_tx,
+    };
+    if fast_delta_sender().try_send(req).is_err() {
+        FAST_BUSY.store(false, Ordering::Release);
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    reply_rx.recv_timeout(remaining).ok().flatten()
+}
+
+#[cfg(feature = "desktop")]
+fn run_fast_delta_bg(req: &FastDeltaRequest) -> Option<(RetainedPdf, Option<PdfDeltaHint>)> {
+    if STOP.load(Ordering::Acquire) || Instant::now() >= req.deadline {
+        return None;
+    }
+    let dir = checked_project_directory(&req.projects_dir, &req.project).ok()?;
+    let settings = read_build_settings(&dir, &req.project).ok()?;
+    if settings.engine != LatexEngine::BloodTex || req.relative != settings.root_file {
+        return None;
+    }
+    let tools = TexToolchain::for_engine(LatexEngine::BloodTex).ok()?;
     let exe = tools.bloodtex().ok()?;
+    let root_dir_id = dir_identity(&dir)?;
+    let canonical_dir = dir.canonicalize().ok()?;
     let mut guard = POOL.iter().find_map(|s| {
         s.try_lock().ok().filter(|g| {
             g.as_ref().is_some_and(|w| {
@@ -503,7 +588,7 @@ pub(crate) fn try_compile_delta_sync(
                     && w.dir == dir
                     && w.canonical_dir == canonical_dir
                     && w.root_dir_id == root_dir_id
-                    && w.root == root
+                    && w.root == req.relative
                     && w.exe == exe.path
                     && w._watcher.is_some()
                     && !w.watcher_dirty.load(Ordering::Acquire)
@@ -512,9 +597,9 @@ pub(crate) fn try_compile_delta_sync(
     })?;
     let w = guard.as_mut()?;
     let key = if cfg!(any(windows, target_os = "macos")) {
-        root.to_lowercase()
+        req.relative.to_lowercase()
     } else {
-        root.to_owned()
+        req.relative.clone()
     };
     let prefix = key.rsplit_once('/').map_or("", |(p, _)| p);
     let mut files = Vec::with_capacity(w.files.len());
@@ -523,7 +608,7 @@ pub(crate) fn try_compile_delta_sync(
     let mut dir_ids = Vec::with_capacity(w.dir_ids.len());
     let cancel = AtomicBool::new(false);
     collect_live_tree(
-        dir,
+        &dir,
         Path::new(""),
         Some(""),
         0,
@@ -533,7 +618,7 @@ pub(crate) fn try_compile_delta_sync(
         &mut stamps,
         &mut dirs,
         &mut dir_ids,
-        Some((deadline, 512, 32)),
+        Some((req.deadline, 512, 32)),
         &cancel,
     )
     .ok()?;
@@ -541,19 +626,19 @@ pub(crate) fn try_compile_delta_sync(
         || w.dirs != dirs
         || w.dir_ids != dir_ids
         || w.stamps != stamps
-        || !stamps.iter().all(|(_, m)| m.is_some())
+        || !stamps.iter().all(Option::is_some)
         || w.watcher_dirty.load(Ordering::Acquire)
     {
         return None;
     }
-    let remaining = deadline.checked_duration_since(Instant::now())?;
+    let remaining = req.deadline.checked_duration_since(Instant::now())?;
     if remaining.is_zero() {
         return None;
     }
     if w.io
         .req_tx
         .try_send(WorkerIoRequest {
-            text: text.to_owned(),
+            text: req.text.clone(),
             prev_pdf: w.prev_pdf.clone(),
         })
         .is_err()
@@ -562,7 +647,7 @@ pub(crate) fn try_compile_delta_sync(
         return None;
     }
     w.in_flight = true;
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    let remaining = req.deadline.saturating_duration_since(Instant::now());
     match w.io.res_rx.recv_timeout(remaining) {
         Ok(WorkerIoReply::Delta(bytes, hint)) => {
             w.in_flight = false;
@@ -862,6 +947,126 @@ fn apply_pdf_delta(prev: &[u8], d: &PdfDelta, replacement: &[u8]) -> io::Result<
     Ok(out)
 }
 
+#[cfg(windows)]
+type DirEntryList = Vec<(std::ffi::OsString, bool, Option<FileStamp>)>;
+
+#[cfg(windows)]
+fn read_dir_entries_with_ids(dir_path: &Path) -> io::Result<Option<DirEntryList>> {
+    use std::{
+        ffi::OsString,
+        mem::{MaybeUninit, align_of, offset_of, size_of},
+        os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_FILES},
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
+            FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FileIdBothDirectoryInfo,
+            GetFileInformationByHandle, GetFileInformationByHandleEx,
+        },
+    };
+    let dir = match std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir_path)
+    {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut handle_info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    if unsafe { GetFileInformationByHandle(dir.as_raw_handle(), handle_info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let handle_info = unsafe { handle_info.assume_init() };
+    if handle_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || handle_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+    {
+        return Ok(None);
+    }
+    let volume = u64::from(handle_info.dwVolumeSerialNumber);
+    let mut buf = vec![0u64; 8192];
+    let mut out = Vec::new();
+    let name_offset = offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+    loop {
+        let buf_bytes = buf.len() * size_of::<u64>();
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                dir.as_raw_handle(),
+                FileIdBothDirectoryInfo,
+                buf.as_mut_ptr().cast(),
+                u32::try_from(buf_bytes).map_err(|_| invalid("Directory buffer overflow"))?,
+            )
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(code) if code == ERROR_NO_MORE_FILES as i32 => break,
+                Some(code) if code == ERROR_MORE_DATA as i32 && buf.len() < 32_768 => {
+                    buf.resize(buf.len() * 2, 0);
+                    continue;
+                }
+                _ => return Err(err),
+            }
+        }
+        let raw = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf_bytes) };
+        let mut offset = 0usize;
+        loop {
+            if !offset.is_multiple_of(align_of::<FILE_ID_BOTH_DIR_INFO>())
+                || offset
+                    .checked_add(size_of::<FILE_ID_BOTH_DIR_INFO>())
+                    .is_none_or(|end| end > buf_bytes)
+            {
+                return Err(invalid("Malformed directory entry buffer"));
+            }
+            let info = unsafe { &*(raw.as_ptr().add(offset).cast::<FILE_ID_BOTH_DIR_INFO>()) };
+            let name_len = info.FileNameLength as usize;
+            let name_start = offset
+                .checked_add(name_offset)
+                .ok_or_else(|| invalid("Directory entry name offset overflow"))?;
+            let name_end = name_start
+                .checked_add(name_len)
+                .filter(|&end| end <= buf_bytes && name_len.is_multiple_of(2))
+                .ok_or_else(|| invalid("Malformed directory entry name"))?;
+            let name_u16 = unsafe {
+                std::slice::from_raw_parts(raw.as_ptr().add(name_start).cast::<u16>(), name_len / 2)
+            };
+            if name_u16 != [b'.' as u16] && name_u16 != [b'.' as u16, b'.' as u16] {
+                let attrs = info.FileAttributes;
+                if attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                    let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+                    let stamp = if !is_dir
+                        && info.EndOfFile >= 0
+                        && info.LastWriteTime != 0
+                        && info.ChangeTime != 0
+                    {
+                        Some(FileStamp {
+                            volume,
+                            file_id: info.FileId as u64,
+                            len: info.EndOfFile as u64,
+                            mtime: (info.LastWriteTime, 0),
+                            ctime: (info.ChangeTime, 0),
+                        })
+                    } else {
+                        None
+                    };
+                    let _ = name_end;
+                    out.push((OsString::from_wide(name_u16), is_dir, stamp));
+                }
+            }
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            offset = offset
+                .checked_add(info.NextEntryOffset as usize)
+                .filter(|&next| next < buf_bytes)
+                .ok_or_else(|| invalid("Malformed directory entry offset"))?;
+        }
+    }
+    Ok(Some(out))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_live_tree(
     source_root: &Path,
@@ -871,7 +1076,7 @@ fn collect_live_tree(
     overlaid: &std::collections::HashSet<String>,
     overlaid_dirs: &std::collections::HashSet<&str>,
     files: &mut Vec<(PathBuf, PathBuf)>,
-    stamps: &mut Vec<(u64, Option<std::time::SystemTime>)>,
+    stamps: &mut Vec<Option<FileStamp>>,
     directories: &mut Vec<PathBuf>,
     dir_ids: &mut Vec<DirId>,
     limits: Option<(Instant, usize, usize)>,
@@ -885,11 +1090,6 @@ fn collect_live_tree(
     {
         return Err(invalid("Preview fast check timed out"));
     }
-    let entries = match fs::read_dir(source_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
     let fold_case = cfg!(any(windows, target_os = "macos"));
     let dir_has_overlay = prefix.is_some_and(|p| {
         let prefix_key = if fold_case {
@@ -899,7 +1099,55 @@ fn collect_live_tree(
         };
         overlaid_dirs.contains(prefix_key.as_str())
     });
-    for entry in entries {
+    #[cfg(windows)]
+    let entries = match read_dir_entries_with_ids(source_root)? {
+        Some(entries) => entries,
+        None => return Ok(()),
+    };
+    #[cfg(not(windows))]
+    let entries = {
+        use std::os::unix::fs::MetadataExt;
+        let iter = match fs::read_dir(source_root) {
+            Ok(iter) => iter,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut out = Vec::new();
+        for entry in iter {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let name = entry.file_name();
+            let src_path = entry.path();
+            let meta = match fs::symlink_metadata(&src_path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if is_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                out.push((name, true, None));
+            } else if meta.is_file() {
+                out.push((
+                    name,
+                    false,
+                    Some(FileStamp {
+                        volume: meta.dev(),
+                        file_id: meta.ino(),
+                        len: meta.len(),
+                        mtime: (meta.mtime(), meta.mtime_nsec()),
+                        ctime: (meta.ctime(), meta.ctime_nsec()),
+                    }),
+                ));
+            }
+        }
+        out
+    };
+    for (name, is_dir, stamp) in entries {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -908,31 +1156,13 @@ fn collect_live_tree(
         {
             return Err(invalid("Preview fast check timed out"));
         }
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        let name = entry.file_name();
         let name_str = name.to_str();
         if name_str.is_some_and(crate::ProjectFilePath::is_refract_reserved) {
             continue;
         }
-        let src_path = entry.path();
-        #[cfg(windows)]
-        let meta_result = entry.metadata();
-        #[cfg(not(windows))]
-        let meta_result = fs::symlink_metadata(&src_path);
-        let meta = match meta_result {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if is_link(&meta) {
-            continue;
-        }
+        let src_path = source_root.join(&name);
         let dst_path = stage_root.join(&name);
-        if meta.is_dir() {
+        if is_dir {
             if let Some((_, _, max_dirs)) = limits
                 && directories.len() >= max_dirs
             {
@@ -965,7 +1195,7 @@ fn collect_live_tree(
                 limits,
                 cancel,
             )?;
-        } else if meta.is_file() {
+        } else {
             let is_overlaid = dir_has_overlay
                 && match (prefix, name_str) {
                     (Some(p), Some(s)) => {
@@ -986,7 +1216,7 @@ fn collect_live_tree(
                     return Err(invalid("Preview fast check file limit"));
                 }
                 files.push((src_path, dst_path));
-                stamps.push((meta.len(), meta.modified().ok()));
+                stamps.push(stamp);
             }
         }
     }
@@ -1124,5 +1354,57 @@ mod tests {
         let mut corrupt = before.clone();
         corrupt[len_pos] = b'X';
         assert!(apply_pdf_delta(&corrupt, &delta, b"abcde").is_err());
+    }
+
+    #[test]
+    fn collect_live_tree_detects_same_length_mtime_preserving_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let dep = temp.path().join("dep.tex");
+        fs::write(&dep, b"hello").unwrap();
+        let orig_mtime = fs::metadata(&dep).unwrap().modified().unwrap();
+        let snapshot = |dir: &Path| {
+            let mut files = Vec::new();
+            let mut stamps = Vec::new();
+            let mut dirs = Vec::new();
+            let mut dir_ids = Vec::new();
+            let cancel = AtomicBool::new(false);
+            collect_live_tree(
+                dir,
+                Path::new(""),
+                Some(""),
+                0,
+                &Default::default(),
+                &Default::default(),
+                &mut files,
+                &mut stamps,
+                &mut dirs,
+                &mut dir_ids,
+                None,
+                &cancel,
+            )
+            .unwrap();
+            (files, stamps)
+        };
+        let (files_a, stamps_a) = snapshot(temp.path());
+        assert_eq!(files_a.len(), 1);
+        assert!(stamps_a[0].is_some());
+
+        // Replace with a same-length file whose mtime matches `orig_mtime`.
+        let replacement = temp.path().join("dep.new");
+        let f = File::create(&replacement).unwrap();
+        f.set_modified(orig_mtime).unwrap();
+        drop(f);
+        fs::write(&replacement, b"world").unwrap();
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        fs::rename(&replacement, &dep).unwrap();
+        let (files_b, stamps_b) = snapshot(temp.path());
+        assert_eq!(files_a, files_b);
+        assert!(stamps_b[0].is_some());
+        assert_ne!(stamps_a[0], stamps_b[0]);
     }
 }

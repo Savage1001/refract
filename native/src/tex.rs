@@ -173,19 +173,10 @@ fn preview_directory(dir: &Path) -> io::Result<PathBuf> {
 pub fn try_compile_sync_delta(
     projects_dir: &Path,
     project: &Project,
-    toolchain: &TexToolchain,
     relative: &str,
     text: &str,
 ) -> Option<(RetainedPdf, Option<PdfDeltaHint>)> {
-    if live_preview::stopping() || text.is_empty() || text.len() > 32 * 1024 * 1024 {
-        return None;
-    }
-    let dir = checked_project_directory(projects_dir, project).ok()?;
-    let settings = read_build_settings(&dir, project).ok()?;
-    if settings.engine != LatexEngine::BloodTex || relative != settings.root_file {
-        return None;
-    }
-    live_preview::try_compile_delta_sync(&dir, toolchain, relative, text)
+    live_preview::try_compile_delta_sync(projects_dir, project, relative, text)
 }
 
 /// Best-effort warmup. Never publish its PDF or fall back to a saved build.
