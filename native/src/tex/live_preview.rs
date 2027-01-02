@@ -138,6 +138,48 @@ fn start_dir_watcher(dir: &Path) -> (Option<notify::RecommendedWatcher>, Arc<Ato
     (watcher, dirty)
 }
 
+type DirId = (u64, u64);
+
+#[cfg(windows)]
+fn dir_identity(path: &Path) -> Option<DirId> {
+    use std::{
+        mem::MaybeUninit,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        GetFileInformationByHandle,
+    };
+    let dir = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    if unsafe { GetFileInformationByHandle(dir.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+    {
+        return None;
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+#[cfg(unix)]
+fn dir_identity(path: &Path) -> Option<DirId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    Some((meta.dev(), meta.ino()))
+}
+
 struct Worker {
     child: Child,
     io: WorkerIo,
@@ -148,15 +190,16 @@ struct Worker {
     _watcher: Option<notify::RecommendedWatcher>,
     #[cfg(feature = "desktop")]
     watcher_dirty: Arc<AtomicBool>,
-    last_verified: Instant,
     dir: PathBuf,
     canonical_dir: PathBuf,
+    root_dir_id: DirId,
     root: String,
     exe: PathBuf,
     files: Vec<(PathBuf, PathBuf)>,
     stamps: Vec<(u64, Option<std::time::SystemTime>)>,
     hashes: Vec<blake3::Hash>,
     dirs: Vec<PathBuf>,
+    dir_ids: Vec<DirId>,
     prev_pdf: Option<Arc<Vec<u8>>>,
     last: Instant,
 }
@@ -198,53 +241,38 @@ pub(super) fn compile(
         .take()
         .filter(|w| w.dir == dir && w.root == root && w.exe == exe.path);
     let canonical_dir = dir.canonicalize()?;
-    // Arm the watcher before checking or collecting the snapshot so events
-    // arriving during verification are never missed. Consume (swap) the dirty
-    // flag *before* verification — never clear it afterward.
+    let root_dir_id =
+        dir_identity(dir).ok_or_else(|| invalid("Preview directory unavailable or is a link"))?;
+    // Arm the watcher before collecting the snapshot so events arriving during
+    // verification are never missed. Consume (swap) the dirty flag *before*
+    // verification — never clear it afterward. Always run authoritative
+    // dir-identity + directory-tree validation; the watcher is an extra signal
+    // for same-size/same-mtime overwrites, never a trust shortcut.
     #[cfg(feature = "desktop")]
-    let (watcher_clean, pending_watcher) = if let Some(w) = worker.as_ref()
+    let (was_watcher_dirty, pending_watcher) = if let Some(w) = worker.as_ref()
         && w._watcher.is_some()
         && w.canonical_dir == canonical_dir
-        && w.last_verified.elapsed() < Duration::from_secs(2)
-        && fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_link(&m))
+        && w.root_dir_id == root_dir_id
     {
-        (!w.watcher_dirty.load(Ordering::Acquire), None)
+        (w.watcher_dirty.swap(false, Ordering::AcqRel), None)
     } else {
-        let pending = if worker
-            .as_ref()
-            .is_some_and(|w| w._watcher.is_some() && w.canonical_dir == canonical_dir)
-        {
-            if let Some(w) = worker.as_ref() {
-                w.watcher_dirty.swap(false, Ordering::AcqRel);
-            }
-            None
-        } else {
-            Some(start_dir_watcher(&canonical_dir))
-        };
-        (false, pending)
+        (true, Some(start_dir_watcher(&canonical_dir)))
     };
     #[cfg(not(feature = "desktop"))]
-    let watcher_clean = false;
-    if watcher_clean {
-        let mut w = worker.unwrap();
-        let pdf = exchange(&mut w, text, cancel)?;
-        w.last = Instant::now();
-        if !STOP.load(Ordering::Acquire) && w.child.try_wait()?.is_none() {
-            *guard = Some(w);
-        }
-        return Ok((!cancel.load(Ordering::Relaxed)).then_some(pdf));
-    }
+    let was_watcher_dirty = false;
     let mut files = Vec::new();
     let mut stamps = Vec::new();
     let mut dirs = Vec::new();
+    let mut dir_ids = Vec::new();
     let key = if cfg!(any(windows, target_os = "macos")) {
         root.to_lowercase()
     } else {
         root.to_owned()
     };
     let prefix = key.rsplit_once('/').map_or("", |(p, _)| p);
-    // Collect relative paths and WIN32_FIND_DATA stamps in one directory walk
-    // so unchanged private-snapshot inputs skip canonicalize/open/read/hash.
+    // Collect relative paths, directory identities, and WIN32_FIND_DATA stamps
+    // in one directory walk so unchanged private-snapshot inputs skip
+    // canonicalize/open/read/hash without trusting async watcher delivery.
     collect_live_tree(
         dir,
         Path::new(""),
@@ -255,15 +283,22 @@ pub(super) fn compile(
         &mut files,
         &mut stamps,
         &mut dirs,
+        &mut dir_ids,
+        None,
         cancel,
     )?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let warm_same_tree = worker
-        .as_ref()
-        .is_some_and(|w| w.canonical_dir == canonical_dir && w.files == files && w.dirs == dirs);
+    let warm_same_tree = worker.as_ref().is_some_and(|w| {
+        w.canonical_dir == canonical_dir
+            && w.root_dir_id == root_dir_id
+            && w.files == files
+            && w.dirs == dirs
+            && w.dir_ids == dir_ids
+    });
     let warm_all_stamps_match = warm_same_tree
+        && !was_watcher_dirty
         && worker
             .as_ref()
             .is_some_and(|w| w.stamps == stamps && stamps.iter().all(|(_, m)| m.is_some()));
@@ -323,7 +358,6 @@ pub(super) fn compile(
         worker = None;
     }
     let started = worker.is_none();
-    let verified_at = Instant::now();
     // Transfer any already-armed watcher before replacing `worker` so a
     // replacement process inherits an unbroken observation interval.
     #[cfg(feature = "desktop")]
@@ -342,15 +376,11 @@ pub(super) fn compile(
             w._watcher = carried_watcher.0;
             w.watcher_dirty = carried_watcher.1;
         }
-        w.last_verified = verified_at;
         if let Some((_, hashes)) = fresh_snapshot {
-            let mut w = w;
             w.stamps = stamps;
             w.hashes = hashes;
-            w
-        } else {
-            w
         }
+        w
     } else {
         let (contents, hashes) = fresh_snapshot.expect("cold preview must verify files");
         let stage = tempfile::Builder::new()
@@ -401,15 +431,16 @@ pub(super) fn compile(
             _watcher,
             #[cfg(feature = "desktop")]
             watcher_dirty,
-            last_verified: verified_at,
             hashes,
             dir: dir.into(),
             canonical_dir,
+            root_dir_id,
             root: root.into(),
             exe: exe.path.clone(),
             files,
             stamps,
             dirs,
+            dir_ids,
             prev_pdf: None,
             last: Instant::now(),
         }
@@ -445,9 +476,10 @@ pub(super) fn compile(
 
 /// Non-blocking ultra-fast path for warm single-line BloodTex delta frames.
 /// Returns `Some((pdf, hint))` only when a warm worker is immediately free,
-/// its directory identity still matches (canonical path, non-link dir), the
-/// OS watcher reports zero events since the last authoritative verification
-/// (< 2 s ago), and BloodTex replies within 4 ms. Never blocks the UI thread
+/// directory identities (volume+file-index / dev+ino, non-link) and every
+/// tracked file's `(path, len, mtime)` authoritatively match the snapshot,
+/// the OS watcher reports no same-size/same-mtime overwrite event, and
+/// BloodTex replies within the shared 4 ms budget. Never blocks the UI thread
 /// waiting for a full compile, never spawns a process, and never kills a
 /// worker on a 4 ms timeout (leaves `in_flight = true` to drain safely next).
 #[cfg(feature = "desktop")]
@@ -460,10 +492,8 @@ pub(crate) fn try_compile_delta_sync(
     if STOP.load(Ordering::Acquire) || text.is_empty() || text.len() > 32 * 1024 * 1024 {
         return None;
     }
-    let meta = fs::symlink_metadata(dir).ok()?;
-    if !meta.is_dir() || is_link(&meta) {
-        return None;
-    }
+    let deadline = Instant::now() + Duration::from_millis(4);
+    let root_dir_id = dir_identity(dir)?;
     let canonical_dir = dir.canonicalize().ok()?;
     let exe = tools.bloodtex().ok()?;
     let mut guard = POOL.iter().find_map(|s| {
@@ -472,16 +502,54 @@ pub(crate) fn try_compile_delta_sync(
                 !w.in_flight
                     && w.dir == dir
                     && w.canonical_dir == canonical_dir
+                    && w.root_dir_id == root_dir_id
                     && w.root == root
                     && w.exe == exe.path
                     && w._watcher.is_some()
                     && !w.watcher_dirty.load(Ordering::Acquire)
-                    && w.last_verified.elapsed() < Duration::from_secs(2)
             })
         })
     })?;
     let w = guard.as_mut()?;
-    let deadline = Instant::now() + Duration::from_millis(4);
+    let key = if cfg!(any(windows, target_os = "macos")) {
+        root.to_lowercase()
+    } else {
+        root.to_owned()
+    };
+    let prefix = key.rsplit_once('/').map_or("", |(p, _)| p);
+    let mut files = Vec::with_capacity(w.files.len());
+    let mut stamps = Vec::with_capacity(w.stamps.len());
+    let mut dirs = Vec::with_capacity(w.dirs.len());
+    let mut dir_ids = Vec::with_capacity(w.dir_ids.len());
+    let cancel = AtomicBool::new(false);
+    collect_live_tree(
+        dir,
+        Path::new(""),
+        Some(""),
+        0,
+        &[key.clone()].into(),
+        &[prefix].into(),
+        &mut files,
+        &mut stamps,
+        &mut dirs,
+        &mut dir_ids,
+        Some((deadline, 512, 32)),
+        &cancel,
+    )
+    .ok()?;
+    if w.files != files
+        || w.dirs != dirs
+        || w.dir_ids != dir_ids
+        || w.stamps != stamps
+        || !stamps.iter().all(|(_, m)| m.is_some())
+        || w.watcher_dirty.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    if remaining.is_zero() {
+        return None;
+    }
     if w.io
         .req_tx
         .try_send(WorkerIoRequest {
@@ -501,6 +569,9 @@ pub(crate) fn try_compile_delta_sync(
             w.prev_pdf = Some(Arc::clone(&bytes));
             w.hint = Some(hint.clone());
             w.last = Instant::now();
+            if w.watcher_dirty.load(Ordering::Acquire) {
+                return None;
+            }
             Some((RetainedPdf::Bytes(bytes), Some(hint)))
         }
         Ok(WorkerIoReply::Full(bytes)) => {
@@ -508,6 +579,9 @@ pub(crate) fn try_compile_delta_sync(
             w.prev_pdf = Some(Arc::clone(&bytes));
             w.hint = None;
             w.last = Instant::now();
+            if w.watcher_dirty.load(Ordering::Acquire) {
+                return None;
+            }
             Some((RetainedPdf::Bytes(bytes), None))
         }
         Ok(WorkerIoReply::Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -799,10 +873,17 @@ fn collect_live_tree(
     files: &mut Vec<(PathBuf, PathBuf)>,
     stamps: &mut Vec<(u64, Option<std::time::SystemTime>)>,
     directories: &mut Vec<PathBuf>,
+    dir_ids: &mut Vec<DirId>,
+    limits: Option<(Instant, usize, usize)>,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
     if depth >= crate::MAX_PROJECT_FILE_DEPTH {
         return Ok(());
+    }
+    if let Some((deadline, _, _)) = limits
+        && Instant::now() >= deadline
+    {
+        return Err(invalid("Preview fast check timed out"));
     }
     let entries = match fs::read_dir(source_root) {
         Ok(entries) => entries,
@@ -821,6 +902,11 @@ fn collect_live_tree(
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        if let Some((deadline, _, _)) = limits
+            && Instant::now() >= deadline
+        {
+            return Err(invalid("Preview fast check timed out"));
         }
         let entry = match entry {
             Ok(entry) => entry,
@@ -847,12 +933,24 @@ fn collect_live_tree(
         }
         let dst_path = stage_root.join(&name);
         if meta.is_dir() {
+            if let Some((_, _, max_dirs)) = limits
+                && directories.len() >= max_dirs
+            {
+                return Err(invalid("Preview fast check directory limit"));
+            }
+            let Some(id) = dir_identity(&src_path) else {
+                if limits.is_some() {
+                    return Err(invalid("Preview directory changed during check"));
+                }
+                continue;
+            };
             let next_prefix = match (prefix, name_str) {
                 (Some(""), Some(s)) => Some(s.to_owned()),
                 (Some(p), Some(s)) => Some(format!("{p}/{s}")),
                 _ => None,
             };
             directories.push(dst_path.clone());
+            dir_ids.push(id);
             collect_live_tree(
                 &src_path,
                 &dst_path,
@@ -863,6 +961,8 @@ fn collect_live_tree(
                 files,
                 stamps,
                 directories,
+                dir_ids,
+                limits,
                 cancel,
             )?;
         } else if meta.is_file() {
@@ -880,6 +980,11 @@ fn collect_live_tree(
                     _ => false,
                 };
             if !is_overlaid {
+                if let Some((_, max_files, _)) = limits
+                    && files.len() >= max_files
+                {
+                    return Err(invalid("Preview fast check file limit"));
+                }
                 files.push((src_path, dst_path));
                 stamps.push((meta.len(), meta.modified().ok()));
             }

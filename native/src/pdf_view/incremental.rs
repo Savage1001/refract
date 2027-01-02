@@ -2791,6 +2791,13 @@ mod tests {
                 .try_cached_delta(pdf_c.clone(), &wrong_line)
                 .is_none()
         );
+        let mut missing_tpl = second.page.clone();
+        missing_tpl.mini_template = None;
+        assert!(
+            missing_tpl
+                .try_cached_delta(pdf_c.clone(), &hint_c)
+                .is_none()
+        );
         let third = second
             .page
             .try_cached_delta(pdf_c.clone(), &hint_c)

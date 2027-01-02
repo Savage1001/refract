@@ -512,8 +512,11 @@ impl Library {
             }
             let prev_doc_gen = view.document_generation;
             let next_gen = prev_doc_gen.wrapping_add(1);
+            // Foreground UI path only accepts cached mini-template hits; misses
+            // return immediately so full PDF parsing and bg-band rendering stay
+            // on the background worker.
             let Some(update) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                incremental::apply_delta_sync(prev_page, &view.sizes, new_bytes, hint, next_gen)
+                prev_page.try_cached_delta(new_bytes, hint)
             }))
             .ok()
             .flatten() else {
