@@ -159,6 +159,9 @@ pub(super) struct PdfViewport {
     /// render, which only borrows the viewport.
     highlight_cache: RefCell<selection::HighlightCache>,
     layout: PageStack,
+    live_compiles: std::collections::VecDeque<std::time::Duration>,
+    document_latency: Option<std::time::Duration>,
+    page_latency: Option<(u32, std::time::Duration)>,
     frames: BTreeMap<u32, CachedPage>,
     early_page: Option<CachedPage>,
     failed_pages: BTreeMap<u32, String>,
@@ -718,6 +721,7 @@ impl PdfViewport {
         let page_cancel = matches!(slot, PdfTaskSlot::Page(_) | PdfTaskSlot::Document)
             .then(|| Arc::new(AtomicBool::new(false)));
         let live = self.live_document;
+        let scheduled = std::time::Instant::now();
         let run_cancel = page_cancel.clone();
         let background = cx.background_executor().spawn(async move {
             match work {
@@ -811,6 +815,7 @@ impl PdfViewport {
                                     && (raster.height - slot.height).abs() <= 1.
                             })
                     {
+                        preview.page_latency = Some((raster.current, scheduled.elapsed()));
                         preview.early_page = Some(CachedPage { generation, raster });
                         cx.notify();
                     }
@@ -873,7 +878,12 @@ impl PdfViewport {
                         PdfUpdate::Document(document, sizes, links, reusable)
                             if preview.document_generation == document_generation =>
                         {
+                            let had_early_page = preview.early_page.is_some();
                             if preview.commit_document(sizes, generation, &reusable, window) {
+                                preview.document_latency = Some(scheduled.elapsed());
+                                if !had_early_page {
+                                    preview.page_latency = None;
+                                }
                                 preview.committed_document_generation = document_generation;
                                 preview.links = links;
                                 #[cfg(windows)]
@@ -920,6 +930,9 @@ impl PdfViewport {
                             }
                         }
                         PdfUpdate::Page(request, frame) if page_current => {
+                            if frame.is_ok() {
+                                preview.page_latency = Some((request.index, scheduled.elapsed()));
+                            }
                             preview.accept_page(request, frame, window);
                         }
                         PdfUpdate::TextPage(index, text)
@@ -1817,6 +1830,205 @@ impl PdfViewport {
         );
     }
 
+    // Only accepted in-memory builds count. Saved builds and cancelled
+    // revisions never enter this per-project history.
+    pub(super) fn record_live_compile(&mut self, latency: std::time::Duration) {
+        if self.live_compiles.len() == 32 {
+            self.live_compiles.pop_front();
+        }
+        self.live_compiles.push_back(latency);
+    }
+
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn live_sample_count(&self) -> usize {
+        self.live_compiles.len()
+    }
+
+    fn live_graph(&self, palette: Palette) -> impl IntoElement {
+        let samples = &self.live_compiles;
+        let millis = |d: &std::time::Duration| d.as_secs_f64() * 1000.;
+        let peak = samples.iter().map(millis).fold(0., f64::max);
+        let header = div()
+            .mt_2()
+            .border_t_1()
+            .border_color(rgb(palette.sheet_rim))
+            .pt_2()
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("BloodTex realtime"),
+            );
+        let Some(last) = samples.back() else {
+            return header.child(
+                div()
+                    .text_color(rgb(palette.sidebar_muted))
+                    .child("Edit the source to sample latency"),
+            );
+        };
+        let mean = samples.iter().map(millis).sum::<f64>() / samples.len() as f64;
+        header
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_color(rgb(palette.text))
+                    .child(
+                        div()
+                            .text_color(rgb(palette.sidebar_muted))
+                            .child("Live compile"),
+                    )
+                    .child(format!("{:.1} ms", millis(last))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_end()
+                    .h(px(38.))
+                    .gap(px(2.))
+                    .children(samples.iter().map(|sample| {
+                        let height = (36. * millis(sample) / peak.max(0.001)).max(2.);
+                        div()
+                            .w(px(5.))
+                            .h(px(height as f32))
+                            .rounded_t(px(1.))
+                            .bg(rgb(palette.accent))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_color(rgb(palette.sidebar_muted))
+                    .child(format!(
+                        "{} {}",
+                        samples.len(),
+                        if samples.len() == 1 { "run" } else { "runs" }
+                    ))
+                    .child(format!("avg {mean:.1}   max {peak:.1} ms")),
+            )
+    }
+
+    fn stats(&self, palette: Palette, cx: &Context<Self>) -> Option<impl IntoElement> {
+        if self.frames.is_empty() && self.early_page.is_none() {
+            return None;
+        }
+        let bloodtex = self
+            .owner
+            .as_ref()?
+            .read_with(cx, |library, app| {
+                library.pdf_stats(app).then(|| {
+                    library.selection.as_ref().is_some_and(|selection| {
+                        selection.project.latex_engine().ok()
+                            == Some(refract_native::tex::LatexEngine::BloodTex)
+                    })
+                })
+            })
+            .ok()??;
+        let bytes = |page: &CachedPage| page.raster.image.as_bytes(0).map_or(0, <[u8]>::len);
+        let bitmap_bytes: usize = self
+            .frames
+            .values()
+            .chain(self.early_page.iter())
+            .map(bytes)
+            .sum();
+        let source = match self.document.as_deref() {
+            Some(RetainedPdf::Bytes(data)) => format!("{:.2} MiB", data.len() as f64 / 1048576.),
+            Some(RetainedPdf::File(_)) => "File-backed".into(),
+            None => "Loading".into(),
+        };
+        let ms =
+            |duration: std::time::Duration| format!("{:.1} ms", duration.as_secs_f64() * 1000.);
+        let resolution = self
+            .early_page
+            .as_ref()
+            .filter(|p| p.raster.current == self.page)
+            .or_else(|| self.frames.get(&self.page))
+            .map(|frame| {
+                let size = frame.raster.image.size(0);
+                format!("{} \u{d7} {} px", size.width.0, size.height.0)
+            })
+            .unwrap_or_else(|| "Pending".into());
+        let rows = [
+            (
+                "Page",
+                format!(
+                    "{} / {}   \u{b7}   {}%",
+                    self.page + 1,
+                    self.sizes.len(),
+                    self.zoom.percentage()
+                ),
+            ),
+            ("Raster", resolution),
+            (
+                "Document job",
+                self.document_latency
+                    .map(ms)
+                    .unwrap_or_else(|| "\u{2014}".into()),
+            ),
+            (
+                "Last page job",
+                self.page_latency
+                    .map(|(page, time)| format!("p. {}   {}", page + 1, ms(time)))
+                    .unwrap_or_else(|| "\u{2014}".into()),
+            ),
+            (
+                "Bitmap RAM",
+                format!("{:.2} MiB", bitmap_bytes as f64 / 1048576.),
+            ),
+            ("PDF buffer", source),
+            (
+                "Cached pages",
+                format!(
+                    "{} image   \u{b7}   {} text",
+                    self.frames.len(),
+                    self.text_pages.len()
+                ),
+            ),
+            (
+                "Page jobs",
+                format!(
+                    "{} active   \u{b7}   {} failed",
+                    self.page_tasks.len(),
+                    self.failed_pages.len()
+                ),
+            ),
+        ];
+        Some(
+            div()
+                .debug_selector(|| "pdf-stats-panel".into())
+                .absolute()
+                .top(px(12.))
+                .right(px(18.))
+                .w(px(252.))
+                .max_w_full()
+                .rounded(px(10.))
+                .bg(rgba((palette.sheet_bg << 8) | 0xe8))
+                .border_1()
+                .border_color(rgb(palette.sheet_rim))
+                .px_3()
+                .py_3()
+                .text_size(px(12.))
+                .line_height(px(20.))
+                .text_color(rgb(palette.text))
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .mb_1()
+                        .text_size(px(13.))
+                        .child("Stats for nerds"),
+                )
+                .children(rows.map(|(label, value)| {
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(div().text_color(rgb(palette.sidebar_muted)).child(label))
+                        .child(value)
+                }))
+                .when(bloodtex, |panel| panel.child(self.live_graph(palette))),
+        )
+    }
+
     fn body(
         &self,
         palette: Palette,
@@ -1939,7 +2151,8 @@ impl PdfViewport {
                         styles
                             .track(|track| track.bg(gutter))
                             .track_active(|track| track.bg(gutter))
-                    })),
+                    }))
+                    .children(self.stats(palette, cx)),
             )
     }
 }
@@ -2349,6 +2562,17 @@ mod tests {
         tex::{BuildResult, disk_pdf_fixture},
     };
     use std::{fs, path::Path, sync::atomic::AtomicBool};
+
+    #[test]
+    fn live_compile_history_rolls_over_in_order() {
+        let mut view = PdfViewport::default();
+        for ms in 1..=40 {
+            view.record_live_compile(std::time::Duration::from_millis(ms));
+        }
+        assert_eq!(view.live_sample_count(), 32);
+        assert_eq!(view.live_compiles.front().unwrap().as_millis(), 9);
+        assert_eq!(view.live_compiles.back().unwrap().as_millis(), 40);
+    }
 
     fn two_page_pdf() -> Vec<u8> {
         let text = "BT /F1 12 Tf 30 390 Td (Retained text) Tj ET\n";

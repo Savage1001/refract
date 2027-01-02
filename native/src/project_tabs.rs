@@ -1546,6 +1546,24 @@ impl Library {
             .map_or(gpui::px(0.), |tabs| tabs.read(cx).strip_height())
     }
 
+    pub(super) fn pdf_stats(&self, cx: &App) -> bool {
+        self.tab
+            .as_ref()
+            .and_then(|tab| tab.tabs.upgrade())
+            .is_some_and(|tabs| tabs.read(cx).startup_tabs.pdf_stats)
+    }
+
+    pub(super) fn set_pdf_stats(&self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = &self.tab {
+            tab.defer(window, cx, move |tabs, window, cx| {
+                tabs.startup_tabs.pdf_stats = enabled;
+                window.refresh();
+                tabs.persist_startup_tabs(cx);
+                cx.notify();
+            });
+        }
+    }
+
     pub(super) fn auto_hide_top_bar(&self, cx: &App) -> bool {
         self.tab
             .as_ref()

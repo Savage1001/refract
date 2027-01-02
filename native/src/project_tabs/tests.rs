@@ -617,6 +617,20 @@ fn home_cannot_open_another_project_until_a_background_tab_finishes_closing(
 }
 
 #[gpui::test]
+fn pdf_stats_toggle_persists_without_a_document(cx: &mut TestAppContext) {
+    let (_profile, projects_dir) = projects_fixture();
+    let (_tabs, cx) = mount(cx, projects_dir.clone());
+    for enabled in [true, false] {
+        click(cx, "settings");
+        click(cx, "settings-pdf-stats");
+        cx.simulate_keystrokes("escape");
+        cx.refresh().unwrap();
+        assert_eq!(read_startup_tabs(&projects_dir).pdf_stats, enabled);
+        assert!(cx.debug_bounds("pdf-stats-panel").is_none());
+    }
+}
+
+#[gpui::test]
 fn auto_hide_top_bar_follows_the_pointer(cx: &mut TestAppContext) {
     let (_profile, projects_dir) = projects_fixture();
     let (_tabs, cx) = mount(cx, projects_dir.clone());
@@ -1949,6 +1963,7 @@ fn startup_reopens_remembered_tabs_in_order_with_the_saved_selection(cx: &mut Te
         &projects_dir,
         StartupTabs {
             auto_hide_top_bar: false,
+            pdf_stats: false,
             restore_tabs_on_startup: true,
             open_tab_ids: vec![SECOND.to_owned(), FIRST.to_owned()],
             active_tab_id: Some(FIRST.to_owned()),
@@ -1985,6 +2000,7 @@ fn startup_restore_skips_missing_projects_and_falls_back_to_home(cx: &mut TestAp
         &projects_dir,
         StartupTabs {
             auto_hide_top_bar: false,
+            pdf_stats: false,
             restore_tabs_on_startup: true,
             open_tab_ids: vec![FIRST.to_owned(), MISSING.to_owned(), SECOND.to_owned()],
             active_tab_id: Some(MISSING.to_owned()),

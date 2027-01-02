@@ -45,6 +45,7 @@ pub(super) struct RunningBuild {
 }
 
 pub(super) struct RunningPreview {
+    started: Instant,
     revision: u64,
     cancel: Arc<AtomicBool>,
     finished: async_channel::Receiver<()>,
@@ -297,6 +298,7 @@ impl Library {
                     });
                 });
                 self.preview_build_tasks.push(RunningPreview {
+                    started: Instant::now(),
                     revision,
                     cancel,
                     finished,
@@ -433,6 +435,7 @@ impl Library {
         let cancel = Arc::new(AtomicBool::new(false));
         let run_cancel = cancel.clone();
         let (finished_sender, finished) = async_channel::bounded(1);
+        let started = Instant::now();
         let compile = cx.background_executor().spawn(async move {
             #[cfg(all(test, feature = "ui-tests"))]
             let result = compiler(&projects, &project, &overlay, &run_cancel);
@@ -459,6 +462,7 @@ impl Library {
             });
         });
         self.preview_build_tasks.push(RunningPreview {
+            started,
             revision,
             cancel,
             finished,
@@ -476,6 +480,11 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let latency = self
+            .preview_build_tasks
+            .iter()
+            .find(|task| task.revision == revision)
+            .map(|task| task.started.elapsed());
         self.preview_build_tasks
             .retain(|preview| preview.revision != revision);
         let newer_than_saved = is_newer_revision(revision, self.saved_build_revision);
@@ -504,6 +513,12 @@ impl Library {
             && self.project_open_sequence == sequence
             && let Ok(Some(pdf)) = result
         {
+            if let (Some(selection), Some(latency)) = (&mut self.selection, latency) {
+                selection.build.preview.update(cx, |view, cx| {
+                    view.record_live_compile(latency);
+                    cx.notify();
+                });
+            }
             self.displayed_preview_revision = revision;
             // Any older still-running preview can never be displayed now:
             // cancel it in place while keeping its handle so exit/move waits
@@ -1427,6 +1442,7 @@ mod tests {
                         Arc::new(AtomicBool::new(false))
                     };
                     view.preview_build_tasks.push(RunningPreview {
+                        started: Instant::now(),
                         revision: slot as u64,
                         cancel: slot_cancel,
                         finished,
@@ -1549,6 +1565,7 @@ mod tests {
                 });
                 view.preview_revision = 2;
                 view.preview_build_tasks.push(RunningPreview {
+                    started: Instant::now(),
                     revision: 1,
                     cancel: cancel1.clone(),
                     finished: finished1,
@@ -1556,6 +1573,7 @@ mod tests {
                     _task: cx.background_executor().spawn(async {}),
                 });
                 view.preview_build_tasks.push(RunningPreview {
+                    started: Instant::now(),
                     revision: 2,
                     cancel: cancel2.clone(),
                     finished: finished2,
@@ -1577,6 +1595,16 @@ mod tests {
             library.update(app, |view, cx| {
                 view.finish_realtime_preview(&id, sequence, 2, Ok(Some(pdf2)), window, cx);
                 assert_eq!(view.displayed_preview_revision, 2);
+                assert_eq!(
+                    view.selection
+                        .as_ref()
+                        .unwrap()
+                        .build
+                        .preview
+                        .read(cx)
+                        .live_sample_count(),
+                    1
+                );
                 assert!(cancel1.load(Ordering::Relaxed));
             });
         });
@@ -1599,6 +1627,16 @@ mod tests {
             library.update(app, |view, cx| {
                 view.finish_realtime_preview(&id, sequence, 1, Ok(Some(pdf1)), window, cx);
                 assert_eq!(view.displayed_preview_revision, 2);
+                assert_eq!(
+                    view.selection
+                        .as_ref()
+                        .unwrap()
+                        .build
+                        .preview
+                        .read(cx)
+                        .live_sample_count(),
+                    1
+                );
             });
         });
         let gen_after_rev1 = cx.update(|_, app| {
