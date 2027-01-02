@@ -18,11 +18,14 @@ struct Worker {
     reader: BufReader<ChildStdout>,
     _stage: tempfile::TempDir,
     dir: PathBuf,
+    canonical_dir: PathBuf,
     root: String,
     exe: PathBuf,
     files: Vec<(PathBuf, PathBuf)>,
+    stamps: Vec<(u64, Option<std::time::SystemTime>)>,
     hashes: Vec<blake3::Hash>,
     dirs: Vec<PathBuf>,
+    prev_pdf: Option<Arc<Vec<u8>>>,
     last: Instant,
 }
 
@@ -63,6 +66,7 @@ pub(super) fn compile(
         .take()
         .filter(|w| w.dir == dir && w.root == root && w.exe == exe.path);
     let mut files = Vec::new();
+    let mut stamps = Vec::new();
     let mut dirs = Vec::new();
     let key = if cfg!(any(windows, target_os = "macos")) {
         root.to_lowercase()
@@ -70,9 +74,10 @@ pub(super) fn compile(
         root.to_owned()
     };
     let prefix = key.rsplit_once('/').map_or("", |(p, _)| p);
-    // Collect relative paths first so removed and atomically replaced inputs
-    // invalidate the whole private tree before another frame can use it.
-    stage_project_tree(
+    let canonical_dir = dir.canonicalize()?;
+    // Collect relative paths and WIN32_FIND_DATA stamps in one directory walk
+    // so unchanged private-snapshot inputs skip canonicalize/open/read/hash.
+    collect_live_tree(
         dir,
         Path::new(""),
         Some(""),
@@ -80,12 +85,20 @@ pub(super) fn compile(
         &[key.clone()].into(),
         &[prefix].into(),
         &mut files,
-        Some(&mut dirs),
+        &mut stamps,
+        &mut dirs,
         cancel,
     )?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
+    let warm_same_tree = worker
+        .as_ref()
+        .is_some_and(|w| w.canonical_dir == canonical_dir && w.files == files && w.dirs == dirs);
+    let warm_all_stamps_match = warm_same_tree
+        && worker
+            .as_ref()
+            .is_some_and(|w| w.stamps == stamps && stamps.iter().all(|(_, m)| m.is_some()));
     // Keep persistent copies private. Long-lived hardlinks would make
     // assistant reads reject the original files as multiply linked.
     let verify = || -> io::Result<_> {
@@ -112,31 +125,47 @@ pub(super) fn compile(
     };
     // A warm process reads only its private snapshot. Overlap compilation
     // with verification, but never publish a frame from stale dependencies.
-    let ((contents, hashes), speculative) = if let Some(w) = worker.as_mut()
-        && w.files == files
-        && w.dirs == dirs
-    {
-        thread::scope(|scope| {
+    let (fresh_snapshot, speculative) = if warm_all_stamps_match {
+        let w = worker.as_mut().unwrap();
+        let pdf = exchange(w, text, cancel);
+        (None, Some(pdf))
+    } else if warm_same_tree {
+        let w = worker.as_mut().unwrap();
+        let (snap, pdf) = thread::scope(|scope| {
             let check = scope.spawn(verify);
             let pdf = exchange(w, text, cancel);
             check
                 .join()
                 .expect("dependency verification panicked")
-                .map(|snapshot| (snapshot, Some(pdf)))
-        })?
+                .map(|snapshot| (snapshot, pdf))
+        })?;
+        (Some(snap), Some(pdf))
     } else {
-        (verify()?, None)
+        (Some(verify()?), None)
     };
     if stopping() || cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    if speculative.is_none() || worker.as_ref().is_some_and(|w| w.hashes != hashes) {
+    if let Some((_, ref hashes)) = fresh_snapshot
+        && worker.as_ref().is_some_and(|w| w.hashes != *hashes)
+    {
+        worker = None;
+    }
+    if speculative.is_none() {
         worker = None;
     }
     let started = worker.is_none();
     let mut w = if let Some(w) = worker {
-        w
+        if let Some((_, hashes)) = fresh_snapshot {
+            let mut w = w;
+            w.stamps = stamps;
+            w.hashes = hashes;
+            w
+        } else {
+            w
+        }
     } else {
+        let (contents, hashes) = fresh_snapshot.expect("cold preview must verify files");
         let stage = tempfile::Builder::new()
             .prefix("live-")
             .tempdir_in(parent)?;
@@ -156,6 +185,7 @@ pub(super) fn compile(
             .arg(tool_path(&output.join("main.pdf")))
             .env("REFRACT_PDF_STDOUT", "1")
             .env("REFRACT_PREVIEW_WORKER", "1")
+            .env("REFRACT_PDF_DELTA", "1")
             // The private tree is immutable until the worker is replaced.
             .env("REFRACT_IMMUTABLE_INPUTS", "1")
             .stdin(Stdio::piped())
@@ -174,10 +204,13 @@ pub(super) fn compile(
             _stage: stage,
             hashes,
             dir: dir.into(),
+            canonical_dir,
             root: root.into(),
             exe: exe.path.clone(),
             files,
+            stamps,
             dirs,
+            prev_pdf: None,
             last: Instant::now(),
         }
     };
@@ -214,6 +247,7 @@ fn exchange(w: &mut Worker, text: &str, cancel: &AtomicBool) -> io::Result<Retai
     let mut pipe = w.child.stdin.take().unwrap();
     let input = &mut pipe;
     let reader = &mut w.reader;
+    let prev_pdf = w.prev_pdf.clone();
     let start = Instant::now();
     let pdf = thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
@@ -222,18 +256,32 @@ fn exchange(w: &mut Worker, text: &str, cancel: &AtomicBool) -> io::Result<Retai
                 write!(input, "{:08}", text.len())?;
                 input.write_all(text.as_bytes())?;
                 let mut header = String::new();
-                reader.by_ref().take(16).read_line(&mut header)?;
-                let size = header
+                reader.by_ref().take(128).read_line(&mut header)?;
+                let line = header
                     .strip_suffix('\n')
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|n| (5..=64 * 1024 * 1024).contains(n))
                     .ok_or_else(|| invalid("Invalid preview frame"))?;
-                let mut bytes = vec![0; size];
-                reader.read_exact(&mut bytes)?;
-                if !bytes.starts_with(b"%PDF-") {
-                    return Err(invalid("Invalid preview PDF"));
-                }
-                Ok(RetainedPdf::Bytes(Arc::new(bytes)))
+                let arc = if let Some(rest) = line.strip_prefix('D') {
+                    let prev = prev_pdf
+                        .as_deref()
+                        .ok_or_else(|| invalid("Unexpected preview delta"))?;
+                    let delta = parse_pdf_delta_header(rest)?;
+                    let mut patch = vec![0u8; delta.new_len];
+                    reader.read_exact(&mut patch)?;
+                    Arc::new(apply_pdf_delta(prev, &delta, &patch)?)
+                } else {
+                    let size = line
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| (5..=64 * 1024 * 1024).contains(n))
+                        .ok_or_else(|| invalid("Invalid preview frame"))?;
+                    let mut bytes = vec![0; size];
+                    reader.read_exact(&mut bytes)?;
+                    if !bytes.starts_with(b"%PDF-") {
+                        return Err(invalid("Invalid preview PDF"));
+                    }
+                    Arc::new(bytes)
+                };
+                Ok(arc)
             })();
             let _ = tx.send(result);
         });
@@ -254,8 +302,255 @@ fn exchange(w: &mut Worker, text: &str, cancel: &AtomicBool) -> io::Result<Retai
             }
         }
     })?;
+    w.prev_pdf = Some(Arc::clone(&pdf));
     w.child.stdin = Some(pipe);
-    Ok(pdf)
+    Ok(RetainedPdf::Bytes(pdf))
+}
+
+struct PdfDelta {
+    new_total: usize,
+    str_start: usize,
+    old_len: usize,
+    new_len: usize,
+    len_pos: usize,
+    new_stream_len: u64,
+    content_obj_id: usize,
+    delta: i64,
+}
+
+fn parse_pdf_delta_header(s: &str) -> io::Result<PdfDelta> {
+    fn next_token<'a>(parts: &mut std::str::Split<'a, char>) -> io::Result<&'a str> {
+        parts
+            .next()
+            .ok_or_else(|| invalid("Invalid preview delta header"))
+    }
+    fn next_usize(parts: &mut std::str::Split<'_, char>) -> io::Result<usize> {
+        next_token(parts)?
+            .parse::<usize>()
+            .map_err(|_| invalid("Invalid preview delta header"))
+    }
+    let mut parts = s.split(' ');
+    let new_total = next_usize(&mut parts)?;
+    let str_start = next_usize(&mut parts)?;
+    let old_len = next_usize(&mut parts)?;
+    let new_len = next_usize(&mut parts)?;
+    let len_pos = next_usize(&mut parts)?;
+    let new_stream_len = next_token(&mut parts)?
+        .parse::<u64>()
+        .map_err(|_| invalid("Invalid preview delta header"))?;
+    let content_obj_id = next_usize(&mut parts)?;
+    let delta = next_token(&mut parts)?
+        .parse::<i64>()
+        .map_err(|_| invalid("Invalid preview delta header"))?;
+    if parts.next().is_some()
+        || !(5..=64 * 1024 * 1024).contains(&new_total)
+        || new_len > 1024
+        || new_len as i64 - old_len as i64 != delta
+    {
+        return Err(invalid("Invalid preview delta bounds"));
+    }
+    Ok(PdfDelta {
+        new_total,
+        str_start,
+        old_len,
+        new_len,
+        len_pos,
+        new_stream_len,
+        content_obj_id,
+        delta,
+    })
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from + needle.len() > hay.len() {
+        return None;
+    }
+    hay[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|off| from + off)
+}
+
+fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn apply_pdf_delta(prev: &[u8], d: &PdfDelta, replacement: &[u8]) -> io::Result<Vec<u8>> {
+    let str_end = d
+        .str_start
+        .checked_add(d.old_len)
+        .filter(|&end| end <= prev.len())
+        .ok_or_else(|| invalid("Invalid preview delta range"))?;
+    let len_end = d
+        .len_pos
+        .checked_add(10)
+        .filter(|&end| end <= d.str_start)
+        .ok_or_else(|| invalid("Invalid preview delta length slot"))?;
+    if replacement.len() != d.new_len || !prev.starts_with(b"%PDF-") {
+        return Err(invalid("Invalid preview delta payload"));
+    }
+    let out_len = (prev.len() as i64 + d.delta)
+        .try_into()
+        .ok()
+        .filter(|&n: &usize| (5..=64 * 1024 * 1024).contains(&n) && n == d.new_total)
+        .ok_or_else(|| invalid("Invalid preview delta size"))?;
+    let mut out = Vec::with_capacity(out_len);
+    out.extend_from_slice(&prev[..d.str_start]);
+    out.extend_from_slice(replacement);
+    out.extend_from_slice(&prev[str_end..]);
+    // Rewrite the fixed 10-char right-aligned /Length slot.
+    let len_str = d.new_stream_len.to_string();
+    if len_str.len() > 10 {
+        return Err(invalid("Invalid preview stream length"));
+    }
+    out[d.len_pos..len_end].fill(b' ');
+    let start_digits = len_end - len_str.len();
+    out[start_digits..len_end].copy_from_slice(len_str.as_bytes());
+    // Shift xref entries > content_obj_id and update startxref.
+    let sx_search = out.len().saturating_sub(128);
+    let sx_pos = find_bytes(&out, b"startxref\n", sx_search)
+        .map(|p| p + 10)
+        .ok_or_else(|| invalid("Missing startxref in preview delta"))?;
+    let sx_end = find_bytes(&out, b"\n%%EOF", sx_pos)
+        .ok_or_else(|| invalid("Missing EOF in preview delta"))?;
+    let old_xref = parse_ascii_u64(&out[sx_pos..sx_end])
+        .ok_or_else(|| invalid("Invalid startxref in preview delta"))?;
+    let new_xref: u64 = (old_xref as i64 + d.delta)
+        .try_into()
+        .map_err(|_| invalid("Negative xref offset in preview delta"))?;
+    let new_xref_usize = new_xref as usize;
+    if find_bytes(&out, b"xref\n0 ", new_xref_usize) != Some(new_xref_usize) {
+        return Err(invalid("Missing xref table in preview delta"));
+    }
+    let count_start = new_xref_usize + 7;
+    let count_end = find_bytes(&out, b"\n", count_start)
+        .ok_or_else(|| invalid("Invalid xref count in preview delta"))?;
+    let obj_count = parse_ascii_u64(&out[count_start..count_end])
+        .ok_or_else(|| invalid("Invalid xref count in preview delta"))?
+        as usize;
+    let entries_start = count_end + 1;
+    for obj in (d.content_obj_id + 1)..obj_count {
+        let off_pos = entries_start
+            .checked_add(obj * 20)
+            .filter(|&p| p + 10 <= out.len())
+            .ok_or_else(|| invalid("Xref entry out of bounds"))?;
+        let old_off = parse_ascii_u64(&out[off_pos..off_pos + 10])
+            .ok_or_else(|| invalid("Invalid xref entry offset"))?;
+        let new_off: u64 = (old_off as i64 + d.delta)
+            .try_into()
+            .map_err(|_| invalid("Negative xref entry offset"))?;
+        let mut v = new_off;
+        for p in (off_pos..off_pos + 10).rev() {
+            out[p] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    let new_sx_str = new_xref.to_string();
+    if new_sx_str.len() == sx_end - sx_pos {
+        out[sx_pos..sx_end].copy_from_slice(new_sx_str.as_bytes());
+    } else {
+        out.splice(sx_pos..sx_end, new_sx_str.bytes());
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_live_tree(
+    source_root: &Path,
+    stage_root: &Path,
+    prefix: Option<&str>,
+    depth: usize,
+    overlaid: &std::collections::HashSet<String>,
+    overlaid_dirs: &std::collections::HashSet<&str>,
+    files: &mut Vec<(PathBuf, PathBuf)>,
+    stamps: &mut Vec<(u64, Option<std::time::SystemTime>)>,
+    directories: &mut Vec<PathBuf>,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    if depth >= crate::MAX_PROJECT_FILE_DEPTH {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(source_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let fold_case = cfg!(any(windows, target_os = "macos"));
+    let dir_has_overlay = prefix.is_some_and(|p| {
+        let prefix_key = if fold_case {
+            p.to_lowercase()
+        } else {
+            p.to_owned()
+        };
+        overlaid_dirs.contains(prefix_key.as_str())
+    });
+    for entry in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let name = entry.file_name();
+        let name_str = name.to_str();
+        if name_str.is_some_and(crate::ProjectFilePath::is_refract_reserved) {
+            continue;
+        }
+        let src_path = entry.path();
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if is_link(&meta) {
+            continue;
+        }
+        let dst_path = stage_root.join(&name);
+        if meta.is_dir() {
+            let next_prefix = match (prefix, name_str) {
+                (Some(""), Some(s)) => Some(s.to_owned()),
+                (Some(p), Some(s)) => Some(format!("{p}/{s}")),
+                _ => None,
+            };
+            directories.push(dst_path.clone());
+            collect_live_tree(
+                &src_path,
+                &dst_path,
+                next_prefix.as_deref(),
+                depth + 1,
+                overlaid,
+                overlaid_dirs,
+                files,
+                stamps,
+                directories,
+                cancel,
+            )?;
+        } else if meta.is_file() {
+            let is_overlaid = dir_has_overlay
+                && match (prefix, name_str) {
+                    (Some(p), Some(s)) => {
+                        let rel = if p.is_empty() {
+                            s.to_owned()
+                        } else {
+                            format!("{p}/{s}")
+                        };
+                        let key = if fold_case { rel.to_lowercase() } else { rel };
+                        overlaid.contains(&key)
+                    }
+                    _ => false,
+                };
+            if !is_overlaid {
+                files.push((src_path, dst_path));
+                stamps.push((meta.len(), meta.modified().ok()));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn stopping() -> bool {
@@ -280,4 +575,56 @@ pub(super) fn pid(dir: &Path) -> Option<u32> {
             .filter(|w| w.dir == dir)
             .map(|w| w.child.id())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_pdf(line: &str) -> Vec<u8> {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let off5 = pdf.len();
+        let stream = format!("BT\n/F1 10 Tf\n1 0 0 1 149 515 Tm\n({line}) Tj\nET");
+        let hdr = format!("5 0 obj\n<< /Length {:>10} >>\nstream\n", stream.len());
+        pdf.extend_from_slice(hdr.as_bytes());
+        pdf.extend_from_slice(stream.as_bytes());
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let off6 = pdf.len();
+        pdf.extend_from_slice(b"6 0 obj\n<< /Type /Catalog >>\nendobj\n");
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 7\n");
+        for off in [0usize, 0, 0, 0, 0, off5, off6] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 7 >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn delta_patch_reconstructs_exact_pdf_and_updates_xref() {
+        let before = sample_pdf("Typing here.");
+        let expected = sample_pdf("Typing here.xyz");
+        let str_start = find_bytes(&before, b"Typing here.", 0).unwrap();
+        let len_pos = find_bytes(&before, b"<< /Length ", 0).unwrap() + 11;
+        let hdr = format!(
+            "{} {str_start} 12 15 {len_pos} {} 5 3",
+            expected.len(),
+            b"BT\n/F1 10 Tf\n1 0 0 1 149 515 Tm\n(Typing here.xyz) Tj\nET".len()
+        );
+        let delta = parse_pdf_delta_header(&hdr).unwrap();
+        let got = apply_pdf_delta(&before, &delta, b"Typing here.xyz").unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn delta_patch_rejects_mismatched_delta_and_bounds() {
+        assert!(parse_pdf_delta_header("100 10 5 6 2 50 5 9").is_err());
+        let before = sample_pdf("hi");
+        let delta =
+            parse_pdf_delta_header(&format!("{} 9999 2 3 0 50 5 1", before.len() + 1)).unwrap();
+        assert!(apply_pdf_delta(&before, &delta, b"hi!").is_err());
+    }
 }

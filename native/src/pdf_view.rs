@@ -29,6 +29,8 @@ use std::{
 };
 
 mod controls;
+#[cfg(all(windows, feature = "portable-pdf"))]
+mod incremental;
 mod reuse;
 mod selection;
 pub(super) use controls::init;
@@ -163,6 +165,8 @@ pub(super) struct PdfViewport {
     document_latency: Option<std::time::Duration>,
     page_latency: Option<(u32, std::time::Duration)>,
     frames: BTreeMap<u32, CachedPage>,
+    #[cfg(all(windows, feature = "portable-pdf"))]
+    live_strips: BTreeMap<u32, incremental::IncrementalPage>,
     early_page: Option<CachedPage>,
     failed_pages: BTreeMap<u32, String>,
     visible: Range<usize>,
@@ -230,6 +234,8 @@ struct CachedPage {
 
 enum PdfWork {
     ReadDocument(Arc<RetainedPdf>, Option<PageRequest>),
+    #[cfg(all(windows, feature = "portable-pdf"))]
+    ReadLiveIncremental(Arc<RetainedPdf>, incremental::LiveSnapshot),
     RenderPage(Arc<RetainedPdf>, PageRequest),
     ExtractText(Arc<RetainedPdf>, u32),
 }
@@ -241,6 +247,8 @@ enum PdfUpdate {
         Vec<Vec<PdfLink>>,
         BTreeSet<u32>,
     ),
+    #[cfg(all(windows, feature = "portable-pdf"))]
+    IncrementalDocument(incremental::IncrementalUpdate),
     Page(PageRequest, io::Result<RasterizedPage>),
     TextPage(u32, TextPage),
 }
@@ -391,7 +399,11 @@ impl Library {
                             // The new revision supersedes the cached portable
                             // document and its render cache; the background
                             // reader reopens it under the new generation below.
-                            if active_tab {
+                            // On the Windows incremental live path, workers
+                            // replace old Arc<Vec<u8>> entries automatically
+                            // without stalling on a global forget.
+                            if active_tab && !(live && cfg!(all(windows, feature = "portable-pdf")))
+                            {
                                 forget_cached_documents();
                             }
                             preview.document_generation =
@@ -565,13 +577,40 @@ impl PdfViewport {
         let mut jobs: Vec<PdfWork> = Vec::new();
         if let Some(document) = self.pending_document.take() {
             self.drop_early_page(window);
-            let first = (cfg!(windows)
-                && visible
-                && !sidebar_moving
-                && self.fit_zoom_motion.is_none()
-                && self.visible.contains(&(self.page as usize)))
-            .then(|| self.request(self.page, window.scale_factor()));
-            jobs.push(PdfWork::ReadDocument(document, first));
+            #[cfg(all(windows, feature = "portable-pdf"))]
+            if self.live_document && visible && !sidebar_moving && self.fit_zoom_motion.is_none() {
+                let mut req = self.request(self.page, window.scale_factor());
+                if self.viewport.width <= px(0.) {
+                    req.width = Some(
+                        (PDF_PANE_WIDTH - 2. * INSET).max(1.) * f32::from(self.zoom.percentage())
+                            / 100.,
+                    );
+                }
+                let snapshot = incremental::LiveSnapshot {
+                    page_index: self.page,
+                    request: req,
+                    previous: self.live_strips.get(&self.page).cloned(),
+                };
+                jobs.push(PdfWork::ReadLiveIncremental(document, snapshot));
+            } else {
+                let first = (cfg!(windows)
+                    && visible
+                    && !sidebar_moving
+                    && self.fit_zoom_motion.is_none()
+                    && self.visible.contains(&(self.page as usize)))
+                .then(|| self.request(self.page, window.scale_factor()));
+                jobs.push(PdfWork::ReadDocument(document, first));
+            }
+            #[cfg(not(all(windows, feature = "portable-pdf")))]
+            {
+                let first = (cfg!(windows)
+                    && visible
+                    && !sidebar_moving
+                    && self.fit_zoom_motion.is_none()
+                    && self.visible.contains(&(self.page as usize)))
+                .then(|| self.request(self.page, window.scale_factor()));
+                jobs.push(PdfWork::ReadDocument(document, first));
+            }
         } else if visible
             && !sidebar_moving
             && self.fit_zoom_motion.is_none()
@@ -695,6 +734,8 @@ impl PdfViewport {
         let cache_generation = cache_generation();
         let slot = match &work {
             PdfWork::ReadDocument(..) => PdfTaskSlot::Document,
+            #[cfg(all(windows, feature = "portable-pdf"))]
+            PdfWork::ReadLiveIncremental(..) => PdfTaskSlot::Document,
             PdfWork::RenderPage(_, request) => PdfTaskSlot::Page(request.index),
             PdfWork::ExtractText(_, index) => PdfTaskSlot::Text(*index),
         };
@@ -718,6 +759,7 @@ impl PdfViewport {
         } else {
             None
         };
+        let next_generation = self.generation.wrapping_add(1);
         let page_cancel = matches!(slot, PdfTaskSlot::Page(_) | PdfTaskSlot::Document)
             .then(|| Arc::new(AtomicBool::new(false)));
         let live = self.live_document;
@@ -725,6 +767,38 @@ impl PdfViewport {
         let run_cancel = page_cancel.clone();
         let background = cx.background_executor().spawn(async move {
             match work {
+                #[cfg(all(windows, feature = "portable-pdf"))]
+                PdfWork::ReadLiveIncremental(document, snapshot) => {
+                    let cancel = run_cancel.expect("document loads have a cancellation flag");
+                    let interrupted = || {
+                        PdfUpdate::Document(
+                            document.clone(),
+                            Err(io::ErrorKind::Interrupted.into()),
+                            Vec::new(),
+                            Default::default(),
+                        )
+                    };
+                    if cancel.load(Ordering::Relaxed) {
+                        return interrupted();
+                    }
+                    let fallback_req = snapshot.request;
+                    if let Ok(Some(update)) = incremental::update_live_document(
+                        document.clone(),
+                        snapshot,
+                        next_generation,
+                    ) {
+                        if cancel.load(Ordering::Relaxed) {
+                            return interrupted();
+                        }
+                        return PdfUpdate::IncrementalDocument(update);
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        return interrupted();
+                    }
+                    let _ = fallback_req;
+                    let sizes = read_page_sizes_at_generation(&document, cache_generation);
+                    PdfUpdate::Document(document, sizes, Vec::new(), Default::default())
+                }
                 PdfWork::ReadDocument(document, first) => {
                     let cancel = run_cancel.expect("document loads have a cancellation flag");
                     let interrupted = || {
@@ -846,6 +920,27 @@ impl PdfViewport {
                             preview.loading_document = false;
                         }
                     }
+                    #[cfg(all(windows, feature = "portable-pdf"))]
+                    PdfUpdate::IncrementalDocument(..) => {
+                        if preview
+                            .document_task
+                            .as_ref()
+                            .is_some_and(|task| task.document_generation == document_generation)
+                        {
+                            preview.document_task = None;
+                            if let Some((queued_sequence, pdf)) = preview.queued_live.take()
+                                && queued_sequence == sequence
+                                && preview.owner_project_sequence(cx) == sequence
+                            {
+                                preview.pending_document = Some(Arc::new(pdf));
+                            }
+                        }
+                        if preview.owner_project_sequence(cx) != sequence
+                            && preview.document_generation == document_generation
+                        {
+                            preview.loading_document = false;
+                        }
+                    }
                     PdfUpdate::Page(request, _) => {
                         let current = preview.page_tasks.get(&request.index);
                         if current.is_some_and(|task| {
@@ -875,6 +970,47 @@ impl PdfViewport {
                 let mut inserted_text: Option<u32> = None;
                 if preview.owner_project_sequence(cx) == sequence {
                     match update {
+                        #[cfg(all(windows, feature = "portable-pdf"))]
+                        PdfUpdate::IncrementalDocument(inc)
+                            if preview.document_generation == document_generation =>
+                        {
+                            let toolbar_before = (preview.sizes.len(), preview.page);
+                            let document = inc.document.clone();
+                            if preview.commit_incremental_document(inc, window) {
+                                preview.committed_document_generation = document_generation;
+                                if preview.pending_document.is_none() {
+                                    let timer = cx
+                                        .background_executor()
+                                        .timer(std::time::Duration::from_millis(100));
+                                    let pdf = document.clone();
+                                    preview.live_settle =
+                                        Some(cx.spawn_in(window, async move |view, cx| {
+                                            timer.await;
+                                            let _ = view.update_in(cx, |view, window, cx| {
+                                                view.live_settle = None;
+                                                if view.document_generation == document_generation
+                                                    && view.owner_project_sequence(cx) == sequence
+                                                {
+                                                    view.load_links(window, cx, pdf, sequence);
+                                                    view.start_frame(
+                                                        window,
+                                                        cx,
+                                                        view.owner_visible(window, cx),
+                                                        view.owner_sidebar_moving(cx),
+                                                        sequence,
+                                                    );
+                                                }
+                                            });
+                                        }));
+                                }
+                                preview.document = Some(document);
+                                if (preview.sizes.len(), preview.page) != toolbar_before
+                                    && let Some(owner) = &preview.owner
+                                {
+                                    let _ = owner.update(cx, |_library, cx| cx.notify());
+                                }
+                            }
+                        }
                         PdfUpdate::Document(document, sizes, links, reusable)
                             if preview.document_generation == document_generation =>
                         {
@@ -976,7 +1112,7 @@ impl PdfViewport {
                     && preview.document_task.is_none()
                     && preview.live_document
                 {
-                    if visible {
+                    if visible && !cfg!(all(windows, feature = "portable-pdf")) {
                         forget_cached_documents();
                     }
                     preview.document_generation = preview.document_generation.wrapping_add(1);
@@ -1185,6 +1321,16 @@ impl PdfViewport {
             }
             keep
         });
+        #[cfg(all(windows, feature = "portable-pdf"))]
+        self.live_strips.retain(|&index, page| {
+            let keep = visible.contains(&(index as usize));
+            if !keep {
+                for strip in &page.strips {
+                    let _ = window.drop_image(strip.image.clone());
+                }
+            }
+            keep
+        });
     }
 
     fn drop_early_page(&mut self, window: &mut Window) {
@@ -1197,6 +1343,12 @@ impl PdfViewport {
         self.drop_early_page(window);
         for frame in std::mem::take(&mut self.frames).into_values() {
             let _ = window.drop_image(frame.raster.image);
+        }
+        #[cfg(all(windows, feature = "portable-pdf"))]
+        for page in std::mem::take(&mut self.live_strips).into_values() {
+            for strip in page.strips {
+                let _ = window.drop_image(strip.image);
+            }
         }
     }
 
@@ -1266,6 +1418,12 @@ impl PdfViewport {
                     generation: self.generation,
                     raster: frame,
                 };
+                #[cfg(all(windows, feature = "portable-pdf"))]
+                if let Some(old) = self.live_strips.remove(&request.index) {
+                    for strip in old.strips {
+                        let _ = window.drop_image(strip.image);
+                    }
+                }
                 if let Some(previous) = self.frames.insert(request.index, cached) {
                     let _ = window.drop_image(previous.raster.image);
                 }
@@ -1284,13 +1442,32 @@ impl PdfViewport {
         if let Some(old) = self.frames.remove(&request.index) {
             let _ = window.drop_image(old.raster.image);
         }
+        #[cfg(all(windows, feature = "portable-pdf"))]
+        if let Some(old) = self.live_strips.remove(&request.index) {
+            for strip in old.strips {
+                let _ = window.drop_image(strip.image);
+            }
+        }
         self.failed_pages.insert(request.index, error);
     }
 
     fn has_current_frame(&self, index: u32) -> bool {
-        self.frames
+        if self
+            .frames
             .get(&index)
             .is_some_and(|frame| frame.generation == self.generation)
+        {
+            return true;
+        }
+        #[cfg(all(windows, feature = "portable-pdf"))]
+        if self
+            .live_strips
+            .get(&index)
+            .is_some_and(|page| page.generation == self.generation)
+        {
+            return true;
+        }
+        false
     }
 
     fn page_needs_render(&self, index: u32) -> bool {
@@ -1440,6 +1617,75 @@ impl PdfViewport {
         self.commit_document(result, self.generation, &BTreeSet::new(), window)
     }
 
+    #[cfg(all(windows, feature = "portable-pdf"))]
+    fn commit_incremental_document(
+        &mut self,
+        update: incremental::IncrementalUpdate,
+        window: &mut Window,
+    ) -> bool {
+        self.loading_document = false;
+        if self.viewport.height <= px(0.) || self.viewport.width <= px(0.) {
+            self.viewport = size(
+                px(PDF_PANE_WIDTH),
+                (window.viewport_size().height - px(136.)).max(px(1.)),
+            );
+        }
+        let layout = match self.make_layout(&update.sizes, window.scale_factor()) {
+            Ok(layout) => layout,
+            Err(error) => {
+                self.drop_early_page(window);
+                self.clear_sync();
+                self.error = Some(error.to_string());
+                return false;
+            }
+        };
+        for image in update.replaced_images {
+            let _ = window.drop_image(image);
+        }
+        self.fit_zoom_motion = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.text_pages.clear();
+        self.text_requests.clear();
+        self.pending_drag = None;
+        self.pending_sync = None;
+        self.text_selection = None;
+        self.invalidate_highlight_cache();
+        self.failed_pages.clear();
+        self.error = None;
+        let old_offset = self.scroll.offset();
+        self.sizes = update.sizes;
+        self.layout = layout;
+        let mut page = update.page;
+        page.generation = self.generation;
+        let page_index = page.current;
+        if let Some(old) = self.frames.remove(&page_index) {
+            let _ = window.drop_image(old.raster.image);
+        }
+        self.live_strips.insert(page_index, page);
+        self.scroll_to(-f32::from(old_offset.x), -f32::from(old_offset.y));
+        self.apply_sync_jump(window);
+        self.update_visible(window);
+        let visible = self.visible.clone();
+        self.frames.retain(|&index, frame| {
+            let keep = frame.generation == self.generation || visible.contains(&(index as usize));
+            if !keep {
+                let _ = window.drop_image(frame.raster.image.clone());
+            }
+            keep
+        });
+        self.live_strips.retain(|&index, strip_page| {
+            let keep =
+                strip_page.generation == self.generation || visible.contains(&(index as usize));
+            if !keep {
+                for strip in &strip_page.strips {
+                    let _ = window.drop_image(strip.image.clone());
+                }
+            }
+            keep
+        });
+        true
+    }
+
     fn commit_document(
         &mut self,
         result: io::Result<Vec<PageSize>>,
@@ -1527,6 +1773,17 @@ impl PdfViewport {
                         || self.visible.contains(&(index as usize));
                     if !keep {
                         let _ = window.drop_image(frame.raster.image.clone());
+                    }
+                    keep
+                });
+                #[cfg(all(windows, feature = "portable-pdf"))]
+                self.live_strips.retain(|&index, page| {
+                    let keep = page.generation == self.generation
+                        || self.visible.contains(&(index as usize));
+                    if !keep {
+                        for strip in &page.strips {
+                            let _ = window.drop_image(strip.image.clone());
+                        }
                     }
                     keep
                 });
@@ -1729,6 +1986,17 @@ impl PdfViewport {
                     .is_some_and(|bytes| bytes.len() / 4 <= budget);
             if !keep {
                 let _ = window.drop_image(page.raster.image.clone());
+            }
+            keep
+        });
+        #[cfg(all(windows, feature = "portable-pdf"))]
+        self.live_strips.retain(|&index, page| {
+            let pixels = (page.pixel_width as usize).saturating_mul(page.pixel_height as usize);
+            let keep = cached_range.contains(&(index as usize)) && pixels <= budget;
+            if !keep {
+                for strip in &page.strips {
+                    let _ = window.drop_image(strip.image.clone());
+                }
             }
             keep
         });
@@ -2122,6 +2390,23 @@ impl PdfViewport {
                                                         page.raster.current as usize == index
                                                     })
                                                     .or_else(|| self.frames.get(&(index as u32))),
+                                                #[cfg(all(windows, feature = "portable-pdf"))]
+                                                self.live_strips.get(&(index as u32)).filter(
+                                                    |live_page| {
+                                                        !self.early_page.as_ref().is_some_and(
+                                                            |early| {
+                                                                early.raster.current as usize
+                                                                    == index
+                                                            },
+                                                        ) && self
+                                                            .frames
+                                                            .get(&(index as u32))
+                                                            .is_none_or(|frame| {
+                                                                live_page.generation
+                                                                    >= frame.generation
+                                                            })
+                                                    },
+                                                ),
                                                 self.links
                                                     .get(index)
                                                     .map(Vec::as_slice)
@@ -2222,6 +2507,7 @@ fn render_page_slot(
     slot: &PageSlot,
     left: f32,
     frame: Option<&CachedPage>,
+    #[cfg(all(windows, feature = "portable-pdf"))] live_page: Option<&incremental::IncrementalPage>,
     links: &[PdfLink],
     preview: &PdfViewport,
     last_sync: Option<PdfPosition>,
@@ -2229,12 +2515,22 @@ fn render_page_slot(
     palette: Palette,
     cx: &Context<PdfViewport>,
 ) -> impl IntoElement + ParentElement {
+    #[cfg(all(windows, feature = "portable-pdf"))]
+    let has_visual = frame.is_some() || live_page.is_some();
+    #[cfg(not(all(windows, feature = "portable-pdf")))]
+    let has_visual = frame.is_some();
+    #[cfg(all(windows, feature = "portable-pdf"))]
+    let is_current_visual = live_page.is_some_and(|p| p.generation == preview.generation)
+        || frame.is_some_and(|p| p.generation == preview.generation)
+        || !has_visual;
+    #[cfg(not(all(windows, feature = "portable-pdf")))]
+    let is_current_visual = frame.is_none_or(|page| page.generation == preview.generation);
     let interactive = preview.document.is_some()
         && preview
             .early_page
             .as_ref()
             .is_none_or(|early| early.raster.current != index)
-        && frame.is_none_or(|page| page.generation == preview.generation);
+        && is_current_visual;
     let page = index + 1;
     let point_width = slot.size.width;
     let point_height = slot.size.height;
@@ -2255,7 +2551,7 @@ fn render_page_slot(
             spread_radius: px(0.),
         }])
         .when(
-            frame.is_none() && !preview.failed_pages.contains_key(&index),
+            !has_visual && !preview.failed_pages.contains_key(&index),
             |page| {
                 page.child(
                     div()
@@ -2269,14 +2565,47 @@ fn render_page_slot(
                 )
             },
         )
-        .children(frame.map(|frame| {
-            let (width, height) = if frame.generation == preview.generation {
-                (frame.raster.width, frame.raster.height)
-            } else {
-                (slot.width, slot.height)
-            };
-            img(frame.raster.image.clone()).w(px(width)).h(px(height))
-        }))
+        .children({
+            #[cfg(all(windows, feature = "portable-pdf"))]
+            let live_strips_el = live_page.map(|live_page| {
+                let (w, scale_y) = if live_page.generation == preview.generation {
+                    (live_page.width, 1.0_f32)
+                } else {
+                    (slot.width, slot.height / live_page.height.max(1.))
+                };
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .w(px(w))
+                    .h(px(live_page.height * scale_y))
+                    .children(live_page.strips.iter().map(|strip| {
+                        img(strip.image.clone())
+                            .absolute()
+                            .top(px(strip.y_logical * scale_y))
+                            .left(px(0.))
+                            .w(px(w))
+                            .h(px(strip.height_logical * scale_y))
+                    }))
+            });
+            #[cfg(not(all(windows, feature = "portable-pdf")))]
+            let live_strips_el: Option<gpui::Div> = None;
+            live_strips_el
+        })
+        .children({
+            #[cfg(all(windows, feature = "portable-pdf"))]
+            let show_frame = live_page.is_none();
+            #[cfg(not(all(windows, feature = "portable-pdf")))]
+            let show_frame = true;
+            frame.filter(|_| show_frame).map(|frame| {
+                let (width, height) = if frame.generation == preview.generation {
+                    (frame.raster.width, frame.raster.height)
+                } else {
+                    (slot.width, slot.height)
+                };
+                img(frame.raster.image.clone()).w(px(width)).h(px(height))
+            })
+        })
         .children(selection::highlights(preview, index, slot))
         .when(interactive, |image| {
             let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));

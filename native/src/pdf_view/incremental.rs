@@ -1,0 +1,1907 @@
+//! Incremental horizontal-strip PDF preview renderer built on `hayro`.
+//!
+//! Full PDF rasterization through WinRT has a ~12–16 ms fixed cost per
+//! `RenderPage` call even for a 1×1 region. Parsing with `hayro` (~0.1 ms) and
+//! re-rendering only the horizontal strips whose content-stream operations
+//! changed (~0.5–1.2 ms for a single typed line) keeps live BloodTex previews
+//! fully compiled while avoiding redundant CPU rasterization and GPU uploads.
+
+#[cfg(test)]
+use super::RasterizedPage;
+use super::{PageRequest, PageSize, RetainedPdf};
+use crate::asset_image;
+use gpui::RenderImage;
+use hayro::{
+    RenderCache, RenderSettings,
+    hayro_interpret::{InterpreterSettings, util::TransformExt},
+    kurbo::Affine,
+    render_into,
+    vello_cpu::{
+        Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit,
+        color::palette::css::WHITE, peniko::ImageAlphaType,
+    },
+};
+use hayro_syntax::{
+    Pdf,
+    object::{Array, Dict, MaybeRef, ObjRef, Object, Stream},
+    page::Page,
+};
+use image::RgbaImage;
+use std::{cell::RefCell, collections::HashSet, io, sync::Arc};
+
+/// Height of each horizontal strip in device pixels. 64 px covers a typical
+/// typeset line with margin in one strip (~0.6–1.1 ms to rasterize, ~230 KB
+/// GPU upload at 900 px wide) while keeping a full-page reflow parallelizable.
+pub(super) const STRIP_HEIGHT_PX: u32 = 64;
+
+const MAX_LIVE_PDF_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CONTENT_STREAM_BYTES: usize = 1024 * 1024;
+const MAX_RESOURCE_NODES: usize = 512;
+const MAX_RESOURCE_DEPTH: usize = 24;
+
+thread_local! {
+    static WORKER_RESOURCES: RefCell<Option<Resources>> = const { RefCell::new(None) };
+}
+
+fn with_worker_resources<R>(f: impl FnOnce(&mut Resources) -> R) -> R {
+    WORKER_RESOURCES.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let res = borrow.get_or_insert_with(Resources::new);
+        f(res)
+    })
+}
+
+/// One horizontal bitmap tile covering pixel rows `[y_px, y_px + height_px)`.
+#[derive(Clone)]
+pub(super) struct PageStrip {
+    pub(super) y_logical: f32,
+    pub(super) height_logical: f32,
+    pub(super) image: Arc<RenderImage>,
+}
+
+/// Cached tiled representation of a single live-preview PDF page.
+#[derive(Clone)]
+pub(super) struct IncrementalPage {
+    pub(super) generation: u64,
+    pub(super) current: u32,
+    pub(super) width: f32,
+    pub(super) height: f32,
+    pub(super) pixel_width: u32,
+    pub(super) pixel_height: u32,
+    pub(super) strips: Vec<PageStrip>,
+    /// Retained PDF bytes this page was last rendered from, used to verify
+    /// resource equality and diff content streams on the next edit.
+    pub(super) source: Arc<Vec<u8>>,
+}
+
+/// Snapshot captured on the UI thread before dispatching an incremental live
+/// update to a background thread.
+pub(super) struct LiveSnapshot {
+    pub(super) page_index: u32,
+    pub(super) request: PageRequest,
+    pub(super) previous: Option<IncrementalPage>,
+}
+
+/// Result returned to the UI thread after a single incremental live update.
+pub(super) struct IncrementalUpdate {
+    pub(super) document: Arc<RetainedPdf>,
+    pub(super) sizes: Vec<PageSize>,
+    pub(super) page: IncrementalPage,
+    pub(super) replaced_images: Vec<Arc<RenderImage>>,
+    #[cfg(test)]
+    pub(super) dirty_strips: usize,
+    #[cfg(test)]
+    pub(super) reused_strips: usize,
+}
+
+/// Render a single page incrementally from `document`, reusing unchanged
+/// horizontal strips from `snapshot.previous` whenever safe.
+///
+/// Returns `Ok(None)` if the document should fall back to the platform
+/// renderer (e.g., file-backed, encrypted, oversized, or unsupported PDF).
+pub(super) fn update_live_document(
+    document: Arc<RetainedPdf>,
+    snapshot: LiveSnapshot,
+    next_generation: u64,
+) -> io::Result<Option<IncrementalUpdate>> {
+    let new_bytes = match document.as_ref() {
+        RetainedPdf::Bytes(bytes) => bytes.clone(),
+        _ => return Ok(None),
+    };
+    if new_bytes.len() > MAX_LIVE_PDF_BYTES {
+        return Ok(None);
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let new_pdf = Pdf::new(new_bytes.clone()).ok()?;
+        let pages = new_pdf.pages();
+        if pages.is_empty() {
+            return None;
+        }
+        let sizes: Vec<PageSize> = pages
+            .iter()
+            .map(|p| {
+                let (w, h) = p.render_dimensions();
+                PageSize {
+                    width: f64::from(w),
+                    height: f64::from(h),
+                }
+            })
+            .collect();
+        let count = u32::try_from(pages.len()).ok()?;
+        let current = snapshot.page_index.min(count - 1);
+        let new_page = &pages[current as usize];
+        let (pw, ph) = new_page.render_dimensions();
+        let layout =
+            refract_native::pdf_raster::page_layout(f64::from(pw), f64::from(ph), snapshot.request)
+                .ok()?;
+        if layout.pixel_width > u16::MAX as u32 || layout.pixel_height > u16::MAX as u32 {
+            return None;
+        }
+        let strip_ranges = compute_strip_ranges(layout.pixel_height);
+        let mut replaced_images = Vec::new();
+        let mut dirty_mask = vec![true; strip_ranges.len()];
+        let mut prev_strips: Option<&[PageStrip]> = None;
+
+        let mut patch_span: Option<(u32, u32)> = None;
+        let mut mini_patch: Option<MiniPatch> = None;
+        if let Some(prev) = snapshot.previous.as_ref()
+            && prev.current == current
+            && prev.pixel_width == layout.pixel_width
+            && prev.pixel_height == layout.pixel_height
+            && (prev.width - layout.width).abs() < 0.01
+            && (prev.height - layout.height).abs() < 0.01
+            && prev.strips.len() == strip_ranges.len()
+        {
+            if Arc::ptr_eq(&prev.source, &new_bytes) {
+                dirty_mask.fill(false);
+                prev_strips = Some(&prev.strips);
+            } else if let Ok(old_pdf) = Pdf::new(prev.source.clone())
+                && let Some(old_page) = old_pdf.pages().get(current as usize)
+                && can_diff_pages(&old_pdf, old_page, &new_pdf, new_page)
+            {
+                let transform = Affine::scale(f64::from(layout.pixel_width) / f64::from(pw))
+                    * new_page.initial_transform(true).to_kurbo();
+                match compute_dirty_strips(
+                    old_page,
+                    new_page,
+                    transform,
+                    &strip_ranges,
+                    layout.pixel_height,
+                ) {
+                    DirtyStrips::Mask(mask, span, patch) => {
+                        dirty_mask = mask;
+                        patch_span = span;
+                        mini_patch = patch;
+                        prev_strips = Some(&prev.strips);
+                    }
+                    DirtyStrips::All => {}
+                }
+            }
+        }
+        let dirty_indices: Vec<usize> = dirty_mask
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &dirty)| dirty.then_some(idx))
+            .collect();
+
+        let rendered: Vec<(usize, Arc<RenderImage>, bool)> = if let (Some(prev), Some((py0, py1))) =
+            (prev_strips, patch_span)
+            && !dirty_indices.is_empty()
+            && py1 > py0
+            && py1 - py0 <= 256
+        {
+            // Fast path for localized text edits: interpret and rasterize only
+            // the tight dirty pixel band ONCE (using a single-line mini-PDF
+            // when no images/paths overlap the band), then patch strips.
+            let interp = InterpreterSettings::default();
+            let settings = RenderSettings::default();
+            let base_transform = Affine::scale(f64::from(layout.pixel_width) / f64::from(pw))
+                * new_page.initial_transform(true).to_kurbo();
+            let patch_h = py1 - py0;
+            let mini_bgra = mini_patch.as_ref().and_then(|patch| {
+                let mini_bytes = build_mini_pdf(&new_pdf, new_page, patch)?;
+                let mini_pdf = Pdf::new(mini_bytes).ok()?;
+                let mini_page = mini_pdf.pages().first()?;
+                let mini_cache = RenderCache::new();
+                Some(with_worker_resources(|resources| {
+                    render_strip_bgra(
+                        mini_page,
+                        &mini_cache,
+                        &interp,
+                        &settings,
+                        resources,
+                        base_transform,
+                        layout.pixel_width as u16,
+                        py0,
+                        patch_h as u16,
+                    )
+                }))
+            });
+            let patch_bgra = mini_bgra.unwrap_or_else(|| {
+                let cache = RenderCache::new();
+                with_worker_resources(|resources| {
+                    render_strip_bgra(
+                        new_page,
+                        &cache,
+                        &interp,
+                        &settings,
+                        resources,
+                        base_transform,
+                        layout.pixel_width as u16,
+                        py0,
+                        patch_h as u16,
+                    )
+                })
+            });
+            let row_bytes = layout.pixel_width as usize * 4;
+            let mut out = Vec::with_capacity(dirty_indices.len());
+            for &idx in &dirty_indices {
+                let (sy, sh) = strip_ranges[idx];
+                let ov0 = sy.max(py0);
+                let ov1 = (sy + sh).min(py1);
+                if ov1 <= ov0 {
+                    out.push((idx, prev[idx].image.clone(), false));
+                    continue;
+                }
+                let old_bytes = prev[idx].image.as_bytes(0)?;
+                let dst_off = (ov0 - sy) as usize * row_bytes;
+                let src_off = (ov0 - py0) as usize * row_bytes;
+                let copy_len = (ov1 - ov0) as usize * row_bytes;
+                if old_bytes[dst_off..dst_off + copy_len] == patch_bgra[src_off..src_off + copy_len]
+                {
+                    out.push((idx, prev[idx].image.clone(), false));
+                    continue;
+                }
+                let mut updated = old_bytes.to_vec();
+                updated[dst_off..dst_off + copy_len]
+                    .copy_from_slice(&patch_bgra[src_off..src_off + copy_len]);
+                let buffer = RgbaImage::from_raw(layout.pixel_width, sh, updated)?;
+                out.push((idx, asset_image::frame_image_bgra(buffer), true));
+            }
+            out
+        } else if dirty_indices.len() >= 3
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2)
+        {
+            render_strips_parallel(
+                &new_bytes,
+                current as usize,
+                &dirty_indices,
+                &strip_ranges,
+                layout.pixel_width,
+                layout.pixel_height,
+                pw,
+                ph,
+            )?
+            .into_iter()
+            .map(|(idx, img)| (idx, img, true))
+            .collect()
+        } else {
+            let cache = RenderCache::new();
+            let interp = InterpreterSettings::default();
+            let settings = RenderSettings::default();
+            let base_transform = Affine::scale(f64::from(layout.pixel_width) / f64::from(pw))
+                * new_page.initial_transform(true).to_kurbo();
+            let mut out = Vec::with_capacity(dirty_indices.len());
+            with_worker_resources(|resources| {
+                for &idx in &dirty_indices {
+                    let (y_px, h_px) = strip_ranges[idx];
+                    let bgra = render_strip_bgra(
+                        new_page,
+                        &cache,
+                        &interp,
+                        &settings,
+                        resources,
+                        base_transform,
+                        layout.pixel_width as u16,
+                        y_px,
+                        h_px as u16,
+                    );
+                    if let Some(prev) = prev_strips.and_then(|s| s.get(idx))
+                        && prev.image.as_bytes(0) == Some(bgra.as_slice())
+                    {
+                        out.push((idx, prev.image.clone(), false));
+                        continue;
+                    }
+                    let buffer = RgbaImage::from_raw(layout.pixel_width, h_px, bgra)?;
+                    out.push((idx, asset_image::frame_image_bgra(buffer), true));
+                }
+                Some(out)
+            })?
+        };
+
+        let mut rendered_iter = rendered.into_iter().peekable();
+        let mut strips = Vec::with_capacity(strip_ranges.len());
+        let mut dirty_count = 0usize;
+        let mut reused_count = 0usize;
+        for (idx, &(y_px, h_px)) in strip_ranges.iter().enumerate() {
+            let top_logical = y_px as f32 / layout.pixel_height as f32 * layout.height;
+            let bottom_logical = (y_px + h_px) as f32 / layout.pixel_height as f32 * layout.height;
+            let height_logical = bottom_logical - top_logical;
+            if let Some((_, image, changed)) = rendered_iter.next_if(|(r_idx, _, _)| *r_idx == idx)
+            {
+                if !changed && let Some(prev) = prev_strips.and_then(|s| s.get(idx)) {
+                    strips.push(prev.clone());
+                    reused_count += 1;
+                } else {
+                    if let Some(prev) = prev_strips.and_then(|s| s.get(idx)) {
+                        replaced_images.push(prev.image.clone());
+                    }
+                    strips.push(PageStrip {
+                        y_logical: top_logical,
+                        height_logical,
+                        image,
+                    });
+                    dirty_count += 1;
+                }
+            } else {
+                let prev = prev_strips.and_then(|s| s.get(idx))?;
+                strips.push(prev.clone());
+                reused_count += 1;
+            }
+        }
+        let _ = (dirty_count, reused_count);
+
+        Some(IncrementalUpdate {
+            document,
+            sizes,
+            page: IncrementalPage {
+                generation: next_generation,
+                current,
+                width: layout.width,
+                height: layout.height,
+                pixel_width: layout.pixel_width,
+                pixel_height: layout.pixel_height,
+                strips,
+                source: new_bytes.clone(),
+            },
+            replaced_images,
+            #[cfg(test)]
+            dirty_strips: dirty_count,
+            #[cfg(test)]
+            reused_strips: reused_count,
+        })
+    }));
+    Ok(result.ok().flatten())
+}
+
+/// Render a full single page via `hayro` (used for cold live renders or
+/// non-incremental fallback when exact pixels are requested).
+#[cfg(test)]
+pub(super) fn render_full_page_for_test(
+    bytes: Arc<Vec<u8>>,
+    request: PageRequest,
+) -> Option<RasterizedPage> {
+    let pdf = Pdf::new(bytes).ok()?;
+    let pages = pdf.pages();
+    let count = u32::try_from(pages.len()).ok()?;
+    let current = request.index.min(count - 1);
+    let page = &pages[current as usize];
+    let (pw, ph) = page.render_dimensions();
+    let layout =
+        refract_native::pdf_raster::page_layout(f64::from(pw), f64::from(ph), request).ok()?;
+    let base_transform = Affine::scale(f64::from(layout.pixel_width) / f64::from(pw))
+        * page.initial_transform(true).to_kurbo();
+    let cache = RenderCache::new();
+    let interp = InterpreterSettings::default();
+    let settings = RenderSettings::default();
+    let bgra = with_worker_resources(|resources| {
+        render_strip_bgra(
+            page,
+            &cache,
+            &interp,
+            &settings,
+            resources,
+            base_transform,
+            layout.pixel_width as u16,
+            0,
+            layout.pixel_height as u16,
+        )
+    });
+    let buffer = RgbaImage::from_raw(layout.pixel_width, layout.pixel_height, bgra)?;
+    Some(RasterizedPage {
+        current,
+        count,
+        width: layout.width,
+        height: layout.height,
+        image: asset_image::frame_image_bgra(buffer),
+    })
+}
+
+fn compute_strip_ranges(pixel_height: u32) -> Vec<(u32, u32)> {
+    let mut ranges = Vec::with_capacity((pixel_height as usize).div_ceil(STRIP_HEIGHT_PX as usize));
+    let mut y = 0u32;
+    while y < pixel_height {
+        let h = STRIP_HEIGHT_PX.min(pixel_height - y);
+        ranges.push((y, h));
+        y += h;
+    }
+    ranges
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_strip_bgra<'a>(
+    page: &'a Page<'a>,
+    cache: &RenderCache<'a>,
+    interp: &InterpreterSettings,
+    settings: &RenderSettings,
+    resources: &mut Resources,
+    base_transform: Affine,
+    width: u16,
+    y_px: u32,
+    height: u16,
+) -> Vec<u8> {
+    let transform = Affine::translate((0.0, -f64::from(y_px))) * base_transform;
+    let mut context = RenderContext::new(width, height);
+    render_into(page, cache, interp, settings, &mut context, transform);
+    context.flush();
+    let mut pixmap = Pixmap::new(width, height);
+    context.render_with(
+        &mut pixmap,
+        resources,
+        RasterizerSettings {
+            target_init: TargetInit::Clear(WHITE),
+            ..Default::default()
+        },
+    );
+    let mut bytes = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
+    rgba_to_bgra_inplace(&mut bytes);
+    bytes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_strips_parallel(
+    pdf_bytes: &Arc<Vec<u8>>,
+    page_index: usize,
+    dirty_indices: &[usize],
+    strip_ranges: &[(u32, u32)],
+    pixel_width: u32,
+    _pixel_height: u32,
+    pw: f32,
+    _ph: f32,
+) -> Option<Vec<(usize, Arc<RenderImage>)>> {
+    let workers = dirty_indices.len().min(
+        std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(2, 4),
+    );
+    let chunk_size = dirty_indices.len().div_ceil(workers);
+    let chunks: Vec<&[usize]> = dirty_indices.chunks(chunk_size).collect();
+    let scale = f64::from(pixel_width) / f64::from(pw);
+    let interp = InterpreterSettings::default();
+    let settings = RenderSettings::default();
+    let mut parts: Vec<Vec<(usize, Arc<RenderImage>)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                let bytes = pdf_bytes.clone();
+                let interp = &interp;
+                let settings = &settings;
+                scope.spawn(move || -> Option<Vec<(usize, Arc<RenderImage>)>> {
+                    let pdf = Pdf::new(bytes).ok()?;
+                    let page = pdf.pages().get(page_index)?;
+                    let cache = RenderCache::new();
+                    let base_transform =
+                        Affine::scale(scale) * page.initial_transform(true).to_kurbo();
+                    with_worker_resources(|resources| {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for &idx in chunk {
+                            let (y_px, h_px) = strip_ranges[idx];
+                            let bgra = render_strip_bgra(
+                                page,
+                                &cache,
+                                interp,
+                                settings,
+                                resources,
+                                base_transform,
+                                pixel_width as u16,
+                                y_px,
+                                h_px as u16,
+                            );
+                            let buffer = RgbaImage::from_raw(pixel_width, h_px, bgra)?;
+                            out.push((idx, asset_image::frame_image_bgra(buffer)));
+                        }
+                        Some(out)
+                    })
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect::<Option<Vec<_>>>()
+    })?;
+    let mut merged = Vec::with_capacity(dirty_indices.len());
+    for mut part in parts.drain(..) {
+        merged.append(&mut part);
+    }
+    merged.sort_by_key(|(idx, _)| *idx);
+    Some(merged)
+}
+
+#[inline]
+fn rgba_to_bgra_inplace(bytes: &mut [u8]) {
+    for px in bytes.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+}
+
+/// Returns `true` only when every page attribute outside `/Contents` and every
+/// resource referenced by either page is provably identical across revisions.
+fn can_diff_pages(old_pdf: &Pdf, old_page: &Page<'_>, new_pdf: &Pdf, new_page: &Page<'_>) -> bool {
+    if old_page.render_dimensions() != new_page.render_dimensions() {
+        return false;
+    }
+    if old_page.initial_transform(true) != new_page.initial_transform(true) {
+        return false;
+    }
+    // Reject catalogs with global appearance modifiers (forms, OCG, intents).
+    for pdf in [old_pdf, new_pdf] {
+        if pdf.xref().has_optional_content_groups() {
+            return false;
+        }
+        let Some(root) = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()) else {
+            return false;
+        };
+        if !root.keys().all(|k| {
+            matches!(
+                k.as_ref(),
+                b"Type"
+                    | b"Pages"
+                    | b"Names"
+                    | b"Outlines"
+                    | b"PageMode"
+                    | b"Metadata"
+                    | b"OpenAction"
+                    | b"PageLabels"
+            )
+        }) {
+            return false;
+        }
+    }
+    let mut checker = ObjectChecker {
+        old: old_pdf,
+        new: new_pdf,
+        verified: HashSet::new(),
+        remaining: MAX_RESOURCE_NODES,
+    };
+    const CHECKED_KEYS: &[&[u8]] = &[
+        b"Resources",
+        b"MediaBox",
+        b"CropBox",
+        b"BleedBox",
+        b"TrimBox",
+        b"ArtBox",
+        b"Rotate",
+        b"UserUnit",
+        b"Annots",
+        b"Group",
+        b"Tabs",
+    ];
+    // Reject if either page introduces an unexpected key outside standard
+    // non-visual page/navigation entries.
+    let allowed_page_key = |k: &[u8]| {
+        CHECKED_KEYS.contains(&k)
+            || matches!(
+                k,
+                b"Type" | b"Parent" | b"Contents" | b"StructParents" | b"ID"
+            )
+    };
+    if !old_page.raw().keys().all(|k| allowed_page_key(k.as_ref()))
+        || !new_page.raw().keys().all(|k| allowed_page_key(k.as_ref()))
+    {
+        return false;
+    }
+    for &key in CHECKED_KEYS {
+        match (
+            old_page.raw().get_raw::<Object<'_>>(key),
+            new_page.raw().get_raw::<Object<'_>>(key),
+        ) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                if !checker.eq_maybe_ref(a, b, 0) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    // Check inherited /Resources and box keys along /Parent chain.
+    let mut old_cur = old_page.raw().get_raw::<Object<'_>>(b"Parent");
+    let mut new_cur = new_page.raw().get_raw::<Object<'_>>(b"Parent");
+    let mut hops = 0usize;
+    loop {
+        match (old_cur, new_cur) {
+            (None, None) => break,
+            (Some(MaybeRef::Ref(oa)), Some(MaybeRef::Ref(na))) if oa == na && hops < 16 => {
+                hops += 1;
+                let Some(od) = old_pdf.xref().get::<Dict<'_>>(oa.into()) else {
+                    return false;
+                };
+                let Some(nd) = new_pdf.xref().get::<Dict<'_>>(na.into()) else {
+                    return false;
+                };
+                for &key in CHECKED_KEYS {
+                    match (od.get_raw::<Object<'_>>(key), nd.get_raw::<Object<'_>>(key)) {
+                        (None, None) => {}
+                        (Some(a), Some(b)) => {
+                            if !checker.eq_maybe_ref(a, b, 0) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                old_cur = od.get_raw::<Object<'_>>(b"Parent");
+                new_cur = nd.get_raw::<Object<'_>>(b"Parent");
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+struct ObjectChecker<'a> {
+    old: &'a Pdf,
+    new: &'a Pdf,
+    verified: HashSet<ObjRef>,
+    remaining: usize,
+}
+
+impl ObjectChecker<'_> {
+    fn eq_maybe_ref(
+        &mut self,
+        a: MaybeRef<Object<'_>>,
+        b: MaybeRef<Object<'_>>,
+        depth: usize,
+    ) -> bool {
+        if depth > MAX_RESOURCE_DEPTH || self.remaining == 0 {
+            return false;
+        }
+        self.remaining -= 1;
+        match (a, b) {
+            (MaybeRef::Ref(ra), MaybeRef::Ref(rb)) => {
+                if ra != rb {
+                    return false;
+                }
+                if self.verified.contains(&ra) {
+                    return true;
+                }
+                let (Some(oa), Some(ob)) = (
+                    self.old.xref().get::<Object<'_>>(ra.into()),
+                    self.new.xref().get::<Object<'_>>(rb.into()),
+                ) else {
+                    return false;
+                };
+                let same = self.eq_object(&oa, &ob, depth + 1);
+                if same {
+                    self.verified.insert(ra);
+                }
+                same
+            }
+            (MaybeRef::NotRef(oa), MaybeRef::NotRef(ob)) => self.eq_object(&oa, &ob, depth + 1),
+            _ => false,
+        }
+    }
+
+    fn eq_object(&mut self, a: &Object<'_>, b: &Object<'_>, depth: usize) -> bool {
+        match (a, b) {
+            (Object::Dict(da), Object::Dict(db)) => self.eq_dict(da, db, depth),
+            (Object::Stream(sa), Object::Stream(sb)) => self.eq_stream(sa, sb, depth),
+            (Object::Array(aa), Object::Array(ab)) => self.eq_array(aa, ab, depth),
+            _ => a == b,
+        }
+    }
+
+    fn eq_dict(&mut self, a: &Dict<'_>, b: &Dict<'_>, depth: usize) -> bool {
+        if depth > MAX_RESOURCE_DEPTH || a.data() != b.data() || a.len() != b.len() {
+            return false;
+        }
+        let mut seen = 0usize;
+        for (k, va) in a.entries() {
+            seen += 1;
+            let Some(vb) = b.get_raw::<Object<'_>>(k.as_ref()) else {
+                return false;
+            };
+            if !self.eq_maybe_ref(va, vb, depth) {
+                return false;
+            }
+        }
+        seen == a.len()
+    }
+
+    fn eq_array(&mut self, a: &Array<'_>, b: &Array<'_>, depth: usize) -> bool {
+        if depth > MAX_RESOURCE_DEPTH || a.data() != b.data() {
+            return false;
+        }
+        let mut ia = a.raw_iter();
+        let mut ib = b.raw_iter();
+        loop {
+            match (ia.next(), ib.next()) {
+                (Some(va), Some(vb)) => {
+                    if !self.eq_maybe_ref(va, vb, depth) {
+                        return false;
+                    }
+                }
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    }
+
+    fn eq_stream(&mut self, a: &Stream<'_>, b: &Stream<'_>, depth: usize) -> bool {
+        a.raw_data() == b.raw_data() && self.eq_dict(a.dict(), b.dict(), depth)
+    }
+}
+
+struct MiniPatch {
+    stream: Vec<u8>,
+    fonts: Vec<Vec<u8>>,
+}
+
+enum DirtyStrips {
+    Mask(Vec<bool>, Option<(u32, u32)>, Option<MiniPatch>),
+    All,
+}
+
+/// Compute which horizontal strips are affected by content-stream edits
+/// between `old_page` and `new_page`. Conservative by construction: any
+/// unsupported operator, state mismatch after the edited span, or stream
+/// exceeding `MAX_CONTENT_STREAM_BYTES` returns `DirtyStrips::All`.
+fn compute_dirty_strips(
+    old_page: &Page<'_>,
+    new_page: &Page<'_>,
+    base_transform: Affine,
+    strip_ranges: &[(u32, u32)],
+    pixel_height: u32,
+) -> DirtyStrips {
+    let (Some(old_bytes), Some(new_bytes)) = (old_page.page_stream(), new_page.page_stream())
+    else {
+        return DirtyStrips::All;
+    };
+    if old_bytes.len() > MAX_CONTENT_STREAM_BYTES || new_bytes.len() > MAX_CONTENT_STREAM_BYTES {
+        return DirtyStrips::All;
+    }
+    if old_bytes == new_bytes {
+        return DirtyStrips::Mask(vec![false; strip_ranges.len()], None, None);
+    }
+    let (Some(old_stmts), Some(new_stmts)) = (
+        split_content_statements(old_bytes),
+        split_content_statements(new_bytes),
+    ) else {
+        return DirtyStrips::All;
+    };
+    let mut prefix = 0usize;
+    let max_prefix = old_stmts.len().min(new_stmts.len());
+    while prefix < max_prefix && old_stmts[prefix].raw == new_stmts[prefix].raw {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    let max_suffix = max_prefix - prefix;
+    while suffix < max_suffix
+        && old_stmts[old_stmts.len() - 1 - suffix].raw
+            == new_stmts[new_stmts.len() - 1 - suffix].raw
+    {
+        suffix += 1;
+    }
+    let old_mid_end = old_stmts.len() - suffix;
+    let new_mid_end = new_stmts.len() - suffix;
+
+    let mut dirty_ranges: Vec<(f64, f64)> = Vec::new();
+    let Some((old_end_state, old_stack)) = trace_dirty_range(
+        &old_stmts,
+        prefix,
+        old_mid_end,
+        base_transform,
+        &mut dirty_ranges,
+    ) else {
+        return DirtyStrips::All;
+    };
+    let Some((new_end_state, new_stack)) = trace_dirty_range(
+        &new_stmts,
+        prefix,
+        new_mid_end,
+        base_transform,
+        &mut dirty_ranges,
+    ) else {
+        return DirtyStrips::All;
+    };
+    if old_end_state != new_end_state || old_stack != new_stack {
+        // Graphics/text state diverged after the edit (e.g., line wrap shifted
+        // downstream text). Fall back to a full parallel re-render.
+        return DirtyStrips::All;
+    }
+
+    let mut mask = vec![false; strip_ranges.len()];
+    let max_y = pixel_height as f64;
+    let mut span_min = pixel_height;
+    let mut span_max = 0u32;
+    for (y0, y1) in dirty_ranges {
+        let min_px = y0.min(y1).floor().max(0.0);
+        let max_px = y0.max(y1).ceil().min(max_y);
+        if max_px > min_px {
+            span_min = span_min.min(min_px as u32);
+            span_max = span_max.max(max_px as u32);
+        }
+        for (idx, &(sy, sh)) in strip_ranges.iter().enumerate() {
+            let s0 = f64::from(sy);
+            let s1 = f64::from(sy + sh);
+            if max_px >= s0 && min_px < s1 {
+                mask[idx] = true;
+            }
+        }
+    }
+    let span = (span_max > span_min).then_some((span_min, span_max));
+    let mini = span.and_then(|(py0, py1)| {
+        extract_mini_patch(&new_stmts, base_transform, f64::from(py0), f64::from(py1))
+    });
+    DirtyStrips::Mask(mask, span, mini)
+}
+
+#[derive(Clone, Copy)]
+struct MiniExtras<'a> {
+    font_raw: Option<&'a [u8]>,
+    color_raw: Option<&'a [u8]>,
+    tw_raw: Option<&'a [u8]>,
+    tc_raw: Option<&'a [u8]>,
+    tz_raw: Option<&'a [u8]>,
+    tr_raw: Option<&'a [u8]>,
+    ts_raw: Option<&'a [u8]>,
+}
+
+/// Build a tiny self-contained content stream containing only the text
+/// operations overlapping pixel band `[py0, py1)`. Returns `None` if any
+/// image, path, shading, clipping op, or unsupported operator overlaps the
+/// band so the caller falls back cleanly to the full-page render.
+fn extract_mini_patch(
+    stmts: &[Stmt<'_>],
+    base_transform: Affine,
+    py0: f64,
+    py1: f64,
+) -> Option<MiniPatch> {
+    let mut state = GState::default();
+    let mut extras = MiniExtras {
+        font_raw: None,
+        color_raw: None,
+        tw_raw: None,
+        tc_raw: None,
+        tz_raw: None,
+        tr_raw: None,
+        ts_raw: None,
+    };
+    let mut stack: Vec<(GState, MiniExtras<'_>)> = Vec::new();
+    let mut stream = Vec::with_capacity(128);
+    stream.extend_from_slice(b"BT\n");
+    let mut fonts: Vec<Vec<u8>> = Vec::new();
+    let mut emitted = 0usize;
+
+    for stmt in stmts {
+        match stmt.op {
+            b"q" => stack.push((state, extras)),
+            b"Q" => {
+                if let Some((prev_state, prev_extras)) = stack.pop() {
+                    let in_text = state.in_text;
+                    state = prev_state;
+                    state.in_text = in_text;
+                    extras = prev_extras;
+                }
+            }
+            b"cm" => {
+                let nums = parse_trailing_nums::<6>(stmt.raw, stmt.op)?;
+                state.ctm = mat_mul(nums, state.ctm);
+            }
+            b"Do" => {
+                // Unit square [0,1]x[0,1] transformed by CTM bounds any image XObject.
+                let ys = [
+                    transform_y(state.ctm, base_transform, 0.0, 0.0),
+                    transform_y(state.ctm, base_transform, 1.0, 0.0),
+                    transform_y(state.ctm, base_transform, 0.0, 1.0),
+                    transform_y(state.ctm, base_transform, 1.0, 1.0),
+                ];
+                let y_min = ys.into_iter().fold(f64::INFINITY, f64::min);
+                let y_max = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                if y_max > py0 && y_min < py1 {
+                    return None;
+                }
+            }
+            b"BT" => {
+                state.in_text = true;
+                state.tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                state.tlm = state.tm;
+            }
+            b"ET" => state.in_text = false,
+            b"Tm" => {
+                let nums = parse_trailing_nums::<6>(stmt.raw, stmt.op)?;
+                state.tm = nums;
+                state.tlm = nums;
+            }
+            b"Td" => {
+                let [tx, ty] = parse_trailing_nums::<2>(stmt.raw, stmt.op)?;
+                state.tlm = mat_mul([1.0, 0.0, 0.0, 1.0, tx, ty], state.tlm);
+                state.tm = state.tlm;
+            }
+            b"TD" => {
+                let [tx, ty] = parse_trailing_nums::<2>(stmt.raw, stmt.op)?;
+                state.leading = -ty;
+                state.tlm = mat_mul([1.0, 0.0, 0.0, 1.0, tx, ty], state.tlm);
+                state.tm = state.tlm;
+            }
+            b"T*" => {
+                state.tlm = mat_mul([1.0, 0.0, 0.0, 1.0, 0.0, -state.leading], state.tlm);
+                state.tm = state.tlm;
+            }
+            b"TL" => {
+                let [tl] = parse_trailing_nums::<1>(stmt.raw, stmt.op)?;
+                state.leading = tl;
+            }
+            b"Tf" => {
+                let [fs] = parse_trailing_nums::<1>(stmt.raw, stmt.op)?;
+                state.font_size = fs;
+                extras.font_raw = Some(stmt.raw);
+            }
+            b"Ts" => {
+                let [ts] = parse_trailing_nums::<1>(stmt.raw, stmt.op)?;
+                state.rise = ts;
+                extras.ts_raw = Some(stmt.raw);
+            }
+            b"Tw" => extras.tw_raw = Some(stmt.raw),
+            b"Tc" => extras.tc_raw = Some(stmt.raw),
+            b"Tz" => extras.tz_raw = Some(stmt.raw),
+            b"Tr" => extras.tr_raw = Some(stmt.raw),
+            b"rg" | b"g" | b"k" => extras.color_raw = Some(stmt.raw),
+            b"Tj" | b"TJ" | b"'" | b"\"" => {
+                if matches!(stmt.op, b"'" | b"\"") {
+                    state.tlm = mat_mul([1.0, 0.0, 0.0, 1.0, 0.0, -state.leading], state.tlm);
+                    state.tm = state.tlm;
+                }
+                let trm = mat_mul(state.tm, state.ctm);
+                let fs = state.font_size.abs().max(8.0);
+                let a = transform_y(trm, base_transform, 0.0, state.rise - fs * 0.22);
+                let b = transform_y(trm, base_transform, 0.0, state.rise + fs * 0.85);
+                let y_min = a.min(b) - 0.5;
+                let y_max = a.max(b) + 0.5;
+                if y_max >= py0 && y_min <= py1 {
+                    if !state.in_text || matches!(stmt.op, b"'" | b"\"") {
+                        return None;
+                    }
+                    let fraw = extras.font_raw?;
+                    let fname = parse_font_name(fraw)?;
+                    if !fonts.iter().any(|f| f == &fname) {
+                        fonts.push(fname);
+                    }
+                    if let Some(c) = extras.color_raw {
+                        stream.extend_from_slice(c);
+                        stream.push(b'\n');
+                    }
+                    for opt in [
+                        extras.tw_raw,
+                        extras.tc_raw,
+                        extras.tz_raw,
+                        extras.tr_raw,
+                        extras.ts_raw,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        stream.extend_from_slice(opt);
+                        stream.push(b'\n');
+                    }
+                    stream.extend_from_slice(fraw);
+                    stream.push(b'\n');
+                    stream.extend_from_slice(
+                        format!(
+                            "{:.6} {:.6} {:.6} {:.6} {:.6} {:.6} Tm\n",
+                            trm[0], trm[1], trm[2], trm[3], trm[4], trm[5]
+                        )
+                        .as_bytes(),
+                    );
+                    stream.extend_from_slice(stmt.raw);
+                    stream.push(b'\n');
+                    emitted += 1;
+                }
+            }
+            b"RG" | b"G" | b"K" => {}
+            _ => return None,
+        }
+    }
+    if emitted == 0 || fonts.is_empty() || !stack.is_empty() {
+        return None;
+    }
+    stream.extend_from_slice(b"ET\n");
+    Some(MiniPatch { stream, fonts })
+}
+
+fn parse_font_name(raw: &[u8]) -> Option<Vec<u8>> {
+    let start = raw.iter().position(|&b| b == b'/')? + 1;
+    let end = start
+        + raw[start..]
+            .iter()
+            .position(|&b| is_pdf_ws(b) || is_pdf_delim(b))
+            .unwrap_or(raw.len() - start);
+    (end > start).then(|| raw[start..end].to_vec())
+}
+
+/// Assemble a minimal single-page PDF containing only the fonts referenced by
+/// `patch` (with their indirect object closures) and `patch.stream`.
+fn build_mini_pdf(pdf: &Pdf, page: &Page<'_>, patch: &MiniPatch) -> Option<Arc<Vec<u8>>> {
+    let page_dict = page.raw();
+    let media_box = page_dict
+        .get_raw::<Object<'_>>(b"MediaBox")
+        .or_else(|| inherited_dict_raw(pdf, page_dict, b"MediaBox"))?;
+    let crop_box = page_dict
+        .get_raw::<Object<'_>>(b"CropBox")
+        .or_else(|| inherited_dict_raw(pdf, page_dict, b"CropBox"));
+    let resources = page_dict
+        .get::<Dict<'_>>(b"Resources")
+        .or_else(|| inherited_dict(pdf, page_dict, b"Resources"))?;
+    let font_dict = resources.get::<Dict<'_>>(b"Font")?;
+
+    let mut id_map: std::collections::HashMap<ObjRef, u32> = std::collections::HashMap::new();
+    let mut serialized: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut next_id = 5u32;
+
+    fn copy_obj_closure(
+        pdf: &Pdf,
+        obj_ref: ObjRef,
+        id_map: &mut std::collections::HashMap<ObjRef, u32>,
+        serialized: &mut Vec<(u32, Vec<u8>)>,
+        next_id: &mut u32,
+        depth: usize,
+    ) -> Option<u32> {
+        if let Some(&mapped) = id_map.get(&obj_ref) {
+            return Some(mapped);
+        }
+        if depth > 12 || serialized.len() >= 32 {
+            return None;
+        }
+        let new_id = *next_id;
+        *next_id += 1;
+        id_map.insert(obj_ref, new_id);
+        let obj = pdf.xref().get::<Object<'_>>(obj_ref.into())?;
+        let bytes = match obj {
+            Object::Dict(d) => {
+                rewrite_raw_refs(pdf, d.data(), id_map, serialized, next_id, depth + 1)?
+            }
+            Object::Array(a) => {
+                rewrite_raw_refs(pdf, a.data(), id_map, serialized, next_id, depth + 1)?
+            }
+            Object::Stream(s) => {
+                let d_bytes =
+                    rewrite_raw_refs(pdf, s.dict().data(), id_map, serialized, next_id, depth + 1)?;
+                let raw = s.raw_data();
+                let mut buf = Vec::with_capacity(d_bytes.len() + raw.len() + 24);
+                buf.extend_from_slice(&d_bytes);
+                buf.extend_from_slice(b"\nstream\n");
+                buf.extend_from_slice(&raw);
+                buf.extend_from_slice(b"\nendstream");
+                buf
+            }
+            _ => return None,
+        };
+        serialized.push((new_id, bytes));
+        Some(new_id)
+    }
+
+    // Rewrite indirect `N G R` references in raw PDF dict/array bytes while
+    // copying all primitives, strings, names, and numbers verbatim.
+    fn rewrite_raw_refs(
+        pdf: &Pdf,
+        data: &[u8],
+        id_map: &mut std::collections::HashMap<ObjRef, u32>,
+        serialized: &mut Vec<(u32, Vec<u8>)>,
+        next_id: &mut u32,
+        depth: usize,
+    ) -> Option<Vec<u8>> {
+        if !data.contains(&b'R') {
+            return Some(data.to_vec());
+        }
+        let mut out = Vec::with_capacity(data.len() + 16);
+        let mut i = 0usize;
+        while i < data.len() {
+            let b = data[i];
+            if is_pdf_ws(b) {
+                out.push(b);
+                i += 1;
+            } else if b == b'%' {
+                let start = i;
+                while i < data.len() && data[i] != b'\n' && data[i] != b'\r' {
+                    i += 1;
+                }
+                out.extend_from_slice(&data[start..i]);
+            } else if b == b'(' {
+                let end = skip_literal_string(data, i)?;
+                out.extend_from_slice(&data[i..end]);
+                i = end;
+            } else if b == b'<' && data.get(i + 1) != Some(&b'<') {
+                let end = skip_hex_string(data, i)?;
+                out.extend_from_slice(&data[i..end]);
+                i = end;
+            } else if b == b'/' {
+                let end = skip_name(data, i);
+                out.extend_from_slice(&data[i..end]);
+                i = end;
+            } else if b.is_ascii_digit() {
+                let n_end = skip_word(data, i);
+                let g_start = skip_ws_and_comments(data, n_end);
+                if g_start < data.len() && data[g_start].is_ascii_digit() {
+                    let g_end = skip_word(data, g_start);
+                    let r_start = skip_ws_and_comments(data, g_end);
+                    if data.get(r_start) == Some(&b'R')
+                        && data
+                            .get(r_start + 1)
+                            .is_none_or(|&c| is_pdf_ws(c) || is_pdf_delim(c))
+                    {
+                        let obj_num = std::str::from_utf8(&data[i..n_end])
+                            .ok()?
+                            .parse::<u32>()
+                            .ok()?;
+                        let gen_num = std::str::from_utf8(&data[g_start..g_end])
+                            .ok()?
+                            .parse::<i32>()
+                            .ok()?;
+                        let mapped = copy_obj_closure(
+                            pdf,
+                            ObjRef::new(obj_num, gen_num),
+                            id_map,
+                            serialized,
+                            next_id,
+                            depth,
+                        )?;
+                        out.extend_from_slice(format!("{mapped} 0 R").as_bytes());
+                        i = r_start + 1;
+                        continue;
+                    }
+                }
+                out.extend_from_slice(&data[i..n_end]);
+                i = n_end;
+            } else {
+                out.push(b);
+                i += 1;
+            }
+        }
+        Some(out)
+    }
+
+    let mut font_res = Vec::with_capacity(64);
+    font_res.extend_from_slice(b"<< ");
+    for fname in &patch.fonts {
+        let entry = font_dict.get_raw::<Object<'_>>(fname)?;
+        match entry {
+            MaybeRef::Ref(r) => {
+                let mapped =
+                    copy_obj_closure(pdf, r, &mut id_map, &mut serialized, &mut next_id, 0)?;
+                font_res.push(b'/');
+                font_res.extend_from_slice(fname);
+                font_res.extend_from_slice(format!(" {mapped} 0 R ").as_bytes());
+            }
+            MaybeRef::NotRef(Object::Dict(fd)) => {
+                let rewritten = rewrite_raw_refs(
+                    pdf,
+                    fd.data(),
+                    &mut id_map,
+                    &mut serialized,
+                    &mut next_id,
+                    0,
+                )?;
+                font_res.push(b'/');
+                font_res.extend_from_slice(fname);
+                font_res.push(b' ');
+                font_res.extend_from_slice(&rewritten);
+                font_res.push(b' ');
+            }
+            _ => return None,
+        }
+    }
+    font_res.extend_from_slice(b">>");
+
+    let MaybeRef::NotRef(Object::Array(mb)) = media_box else {
+        return None;
+    };
+    let mut page_body = Vec::with_capacity(256);
+    page_body.extend_from_slice(b"<< /Type /Page /Parent 2 0 R /MediaBox ");
+    page_body.extend_from_slice(mb.data());
+    if let Some(MaybeRef::NotRef(Object::Array(cb))) = crop_box {
+        page_body.extend_from_slice(b" /CropBox ");
+        page_body.extend_from_slice(cb.data());
+    }
+    if let Some(MaybeRef::NotRef(Object::Number(rot))) = page_dict.get_raw::<Object<'_>>(b"Rotate")
+    {
+        page_body.extend_from_slice(format!(" /Rotate {}", rot.as_i64()).as_bytes());
+    }
+    page_body.extend_from_slice(b" /Resources << /Font ");
+    page_body.extend_from_slice(&font_res);
+    page_body.extend_from_slice(b" >> /Contents 4 0 R >>");
+
+    serialized.sort_by_key(|(id, _)| *id);
+    let total_objs = next_id as usize;
+    let mut offsets = vec![0usize; total_objs];
+    let mut out = Vec::with_capacity(patch.stream.len() + 1024);
+    out.extend_from_slice(b"%PDF-1.4\n");
+
+    let write_obj = |out: &mut Vec<u8>, offsets: &mut [usize], id: u32, body: &[u8]| {
+        offsets[id as usize] = out.len();
+        out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    };
+    write_obj(
+        &mut out,
+        &mut offsets,
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+    );
+    write_obj(
+        &mut out,
+        &mut offsets,
+        2,
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    );
+    write_obj(&mut out, &mut offsets, 3, &page_body);
+    let mut content_obj = Vec::with_capacity(patch.stream.len() + 48);
+    content_obj
+        .extend_from_slice(format!("<< /Length {} >>\nstream\n", patch.stream.len()).as_bytes());
+    content_obj.extend_from_slice(&patch.stream);
+    content_obj.extend_from_slice(b"endstream");
+    write_obj(&mut out, &mut offsets, 4, &content_obj);
+    for (id, body) in &serialized {
+        write_obj(&mut out, &mut offsets, *id, body);
+    }
+    let xref_pos = out.len();
+    out.extend_from_slice(format!("xref\n0 {total_objs}\n0000000000 65535 f \n").as_bytes());
+    for &off in &offsets[1..] {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n")
+            .as_bytes(),
+    );
+    Some(Arc::new(out))
+}
+
+fn inherited_dict_raw<'a>(
+    pdf: &'a Pdf,
+    dict: &Dict<'a>,
+    key: &[u8],
+) -> Option<MaybeRef<Object<'a>>> {
+    let mut cur = dict.get_raw::<Object<'_>>(b"Parent");
+    for _ in 0..16 {
+        let Some(MaybeRef::Ref(r)) = cur else {
+            break;
+        };
+        let parent = pdf.xref().get::<Dict<'_>>(r.into())?;
+        if let Some(val) = parent.get_raw::<Object<'_>>(key) {
+            return Some(val);
+        }
+        cur = parent.get_raw::<Object<'_>>(b"Parent");
+    }
+    None
+}
+
+fn inherited_dict<'a>(pdf: &'a Pdf, dict: &Dict<'a>, key: &[u8]) -> Option<Dict<'a>> {
+    let mut cur = dict.get_raw::<Object<'_>>(b"Parent");
+    for _ in 0..16 {
+        let Some(MaybeRef::Ref(r)) = cur else {
+            break;
+        };
+        let parent = pdf.xref().get::<Dict<'_>>(r.into())?;
+        if let Some(val) = parent.get::<Dict<'_>>(key) {
+            return Some(val);
+        }
+        cur = parent.get_raw::<Object<'_>>(b"Parent");
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+struct Stmt<'a> {
+    raw: &'a [u8],
+    op: &'a [u8],
+}
+
+/// Split a decoded PDF content stream into complete `(operands..., operator)`
+/// slices, respecting PDF strings, hex strings, arrays, dicts, and comments.
+fn split_content_statements(data: &[u8]) -> Option<Vec<Stmt<'_>>> {
+    let mut stmts = Vec::new();
+    let mut i = 0usize;
+    let mut stmt_start: Option<usize> = None;
+    while i < data.len() {
+        i = skip_ws_and_comments(data, i);
+        if i >= data.len() {
+            break;
+        }
+        let b = data[i];
+        let tok_start = i;
+        if stmt_start.is_none() {
+            stmt_start = Some(tok_start);
+        }
+        let tok_end = match b {
+            b'/' => skip_name(data, i),
+            b'(' => skip_literal_string(data, i)?,
+            b'<' if data.get(i + 1) == Some(&b'<') => skip_dict(data, i)?,
+            b'<' => skip_hex_string(data, i)?,
+            b'[' => skip_array(data, i)?,
+            b')' | b'>' | b']' => return None,
+            _ => skip_word(data, i),
+        };
+        let token = &data[tok_start..tok_end];
+        let is_operator = !matches!(b, b'/' | b'(' | b'<' | b'[' | b'-' | b'+' | b'.')
+            && !b.is_ascii_digit()
+            && !matches!(token, b"true" | b"false" | b"null");
+        if is_operator {
+            // Inline images (`BI ... ID ... EI`) cannot be tokenized safely.
+            if matches!(token, b"BI" | b"ID" | b"EI") {
+                return None;
+            }
+            let start = stmt_start.take().unwrap_or(tok_start);
+            stmts.push(Stmt {
+                raw: data[start..tok_end].trim_ascii(),
+                op: token,
+            });
+        }
+        i = tok_end;
+    }
+    if stmt_start.is_some() {
+        return None;
+    }
+    Some(stmts)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct GState {
+    ctm: [f64; 6],
+    tm: [f64; 6],
+    tlm: [f64; 6],
+    leading: f64,
+    font_size: f64,
+    rise: f64,
+    in_text: bool,
+}
+
+impl Default for GState {
+    fn default() -> Self {
+        Self {
+            ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            tm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            tlm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            leading: 0.0,
+            font_size: 12.0,
+            rise: 0.0,
+            in_text: false,
+        }
+    }
+}
+
+fn mat_mul(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+    // PDF row-vector convention: [x y 1] * M_a * M_b
+    [
+        a[0] * b[0] + a[1] * b[2],
+        a[0] * b[1] + a[1] * b[3],
+        a[2] * b[0] + a[3] * b[2],
+        a[2] * b[1] + a[3] * b[3],
+        a[4] * b[0] + a[5] * b[2] + b[4],
+        a[4] * b[1] + a[5] * b[3] + b[5],
+    ]
+}
+
+fn transform_y(m: [f64; 6], base: Affine, x: f64, y: f64) -> f64 {
+    let px = m[0] * x + m[2] * y + m[4];
+    let py = m[1] * x + m[3] * y + m[5];
+    (base * kurbo_point(px, py)).y
+}
+
+#[inline]
+fn kurbo_point(x: f64, y: f64) -> hayro::kurbo::Point {
+    hayro::kurbo::Point::new(x, y)
+}
+
+fn trace_dirty_range(
+    stmts: &[Stmt<'_>],
+    mid_start: usize,
+    mid_end: usize,
+    base_transform: Affine,
+    dirty_ranges: &mut Vec<(f64, f64)>,
+) -> Option<(GState, Vec<GState>)> {
+    let mut state = GState::default();
+    let mut stack: Vec<GState> = Vec::new();
+    if mid_end == 0 {
+        return Some((state, stack));
+    }
+    let mark_text = |st: &GState, out: &mut Vec<(f64, f64)>| {
+        let trm = mat_mul(st.tm, st.ctm);
+        let fs = st.font_size.abs().max(8.0);
+        // Tight vertical envelope covering standard Latin descenders, ascenders,
+        // and antialiasing fringes without spilling into adjacent image blocks.
+        let y_lo = st.rise - fs * 0.22;
+        let y_hi = st.rise + fs * 0.85;
+        let a = transform_y(trm, base_transform, 0.0, y_lo);
+        let b = transform_y(trm, base_transform, 0.0, y_hi);
+        out.push((a.min(b) - 0.5, a.max(b) + 0.5));
+    };
+    for (idx, stmt) in stmts.iter().enumerate() {
+        let in_mid = idx >= mid_start && idx < mid_end;
+        if in_mid {
+            match stmt.op {
+                b"Tj" | b"TJ" | b"'" | b"\"" => {
+                    if !state.in_text {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        match stmt.op {
+            b"q" => {
+                stack.push(state);
+            }
+            b"Q" => {
+                if let Some(prev) = stack.pop() {
+                    let in_text = state.in_text;
+                    state = prev;
+                    state.in_text = in_text;
+                }
+            }
+            b"cm" => {
+                let nums = parse_trailing_nums::<6>(stmt.raw, stmt.op)?;
+                state.ctm = mat_mul(nums, state.ctm);
+            }
+            b"BT" => {
+                state.in_text = true;
+                state.tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                state.tlm = state.tm;
+            }
+            b"ET" => {
+                state.in_text = false;
+            }
+            b"Tm" => {
+                let nums = parse_trailing_nums::<6>(stmt.raw, stmt.op)?;
+                state.tm = nums;
+                state.tlm = nums;
+            }
+            b"Td" => {
+                let [tx, ty] = parse_trailing_nums::<2>(stmt.raw, stmt.op)?;
+                state.tlm = mat_mul([1.0, 0.0, 0.0, 1.0, tx, ty], state.tlm);
+                state.tm = state.tlm;
+            }
+            b"TD" => {
+                let [tx, ty] = parse_trailing_nums::<2>(stmt.raw, stmt.op)?;
+                state.leading = -ty;
+                state.tlm = mat_mul([1.0, 0.0, 0.0, 1.0, tx, ty], state.tlm);
+                state.tm = state.tlm;
+            }
+            b"T*" => {
+                state.tlm = mat_mul([1.0, 0.0, 0.0, 1.0, 0.0, -state.leading], state.tlm);
+                state.tm = state.tlm;
+            }
+            b"TL" => {
+                let [tl] = parse_trailing_nums::<1>(stmt.raw, stmt.op)?;
+                state.leading = tl;
+            }
+            b"Ts" => {
+                let [ts] = parse_trailing_nums::<1>(stmt.raw, stmt.op)?;
+                state.rise = ts;
+            }
+            b"Tf" => {
+                let [fs] = parse_trailing_nums::<1>(stmt.raw, stmt.op)?;
+                state.font_size = fs;
+            }
+            b"'" | b"\"" => {
+                state.tlm = mat_mul([1.0, 0.0, 0.0, 1.0, 0.0, -state.leading], state.tlm);
+                state.tm = state.tlm;
+                if in_mid {
+                    mark_text(&state, dirty_ranges);
+                }
+            }
+            b"Tj" | b"TJ" if in_mid => {
+                mark_text(&state, dirty_ranges);
+            }
+            _ => {}
+        }
+        // Once we finish scanning the changed middle, return the state so the
+        // caller can confirm the unchanged suffix begins identically.
+        if idx + 1 >= mid_end {
+            return Some((state, stack));
+        }
+    }
+    Some((state, stack))
+}
+
+fn parse_trailing_nums<const N: usize>(raw: &[u8], op: &[u8]) -> Option<[f64; N]> {
+    let args = raw.strip_suffix(op)?.trim_ascii();
+    let mut out = [0.0f64; N];
+    let mut found = 0usize;
+    for tok in args.split(|b| is_pdf_ws(*b)).rev() {
+        if tok.is_empty() {
+            continue;
+        }
+        let s = std::str::from_utf8(tok).ok()?;
+        let val = s.parse::<f64>().ok()?;
+        out[N - 1 - found] = val;
+        found += 1;
+        if found == N {
+            return Some(out);
+        }
+    }
+    None
+}
+
+#[inline]
+fn is_pdf_ws(b: u8) -> bool {
+    matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
+}
+
+#[inline]
+fn is_pdf_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+fn skip_ws_and_comments(data: &[u8], mut i: usize) -> usize {
+    while i < data.len() {
+        if is_pdf_ws(data[i]) {
+            i += 1;
+        } else if data[i] == b'%' {
+            while i < data.len() && data[i] != b'\n' && data[i] != b'\r' {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_name(data: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < data.len() && !is_pdf_ws(data[i]) && !is_pdf_delim(data[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn skip_word(data: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < data.len() && !is_pdf_ws(data[i]) && !is_pdf_delim(data[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn skip_literal_string(data: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    while i < data.len() {
+        match data[i] {
+            b'\\' => i += 2,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_hex_string(data: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    while i < data.len() {
+        if data[i] == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_array(data: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    while i < data.len() {
+        i = skip_ws_and_comments(data, i);
+        let &b = data.get(i)?;
+        match b {
+            b']' => return Some(i + 1),
+            b'[' => i = skip_array(data, i)?,
+            b'(' => i = skip_literal_string(data, i)?,
+            b'<' if data.get(i + 1) == Some(&b'<') => i = skip_dict(data, i)?,
+            b'<' => i = skip_hex_string(data, i)?,
+            b'/' => i = skip_name(data, i),
+            b')' | b'>' => return None,
+            _ => i = skip_word(data, i),
+        }
+    }
+    None
+}
+
+fn skip_dict(data: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 2;
+    while i < data.len() {
+        i = skip_ws_and_comments(data, i);
+        if data.get(i) == Some(&b'>') && data.get(i + 1) == Some(&b'>') {
+            return Some(i + 2);
+        }
+        let &b = data.get(i)?;
+        match b {
+            b'(' => i = skip_literal_string(data, i)?,
+            b'<' if data.get(i + 1) == Some(&b'<') => i = skip_dict(data, i)?,
+            b'<' => i = skip_hex_string(data, i)?,
+            b'[' => i = skip_array(data, i)?,
+            b'/' => i = skip_name(data, i),
+            b')' | b'>' | b']' => return None,
+            _ => i = skip_word(data, i),
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdf_test_fixture;
+
+    fn make_pdf(page0_stream: &str, page1_stream: &str, font_name: &str) -> Arc<Vec<u8>> {
+        let rect = "q 0.2 0.4 0.7 rg 40 200 120 80 re f Q\n";
+        let s0 = format!("{rect}{page0_stream}");
+        let objects: [String; 7] = [
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 7 0 R >> >> /Contents 5 0 R >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{s0}endstream", s0.len()),
+            format!(
+                "<< /Length {} >>\nstream\n{page1_stream}endstream",
+                page1_stream.len()
+            ),
+            format!("<< /Type /Font /Subtype /Type1 /BaseFont /{font_name} >>"),
+        ];
+        Arc::new(pdf_test_fixture::document(&objects))
+    }
+
+    fn stitch_strips(page: &IncrementalPage) -> Vec<u8> {
+        let ranges = compute_strip_ranges(page.pixel_height);
+        let mut out = vec![0u8; (page.pixel_width * page.pixel_height * 4) as usize];
+        let row_bytes = page.pixel_width as usize * 4;
+        for (strip, (y_px, h_px)) in page.strips.iter().zip(ranges) {
+            let src = strip.image.as_bytes(0).expect("strip bytes");
+            let dst_start = y_px as usize * row_bytes;
+            let dst_end = dst_start + h_px as usize * row_bytes;
+            out[dst_start..dst_end].copy_from_slice(src);
+        }
+        out
+    }
+
+    fn assert_matches_full(bytes: Arc<Vec<u8>>, page: &IncrementalPage, req: PageRequest) {
+        let full = render_full_page_for_test(bytes, req).expect("full render");
+        let stitched = stitch_strips(page);
+        let full_bytes = full.image.as_bytes(0).expect("full bytes");
+        assert_eq!(stitched.len(), full_bytes.len());
+        assert_eq!(
+            stitched, full_bytes,
+            "incremental strips differ from full render"
+        );
+    }
+
+    fn req(index: u32) -> PageRequest {
+        PageRequest {
+            index,
+            width: Some(300.),
+            height: None,
+            display_scale: 1.,
+            pixel_budget: refract_native::pdf_raster::MAX_RASTER_PIXELS,
+        }
+    }
+
+    #[test]
+    fn single_line_edit_reuses_unchanged_strips_and_matches_full_render() {
+        let pdf_a = make_pdf(
+            "BT\n/F1 12 Tf\n1 0 0 1 30 390 Tm\n(Header line) Tj\n1 0 0 1 30 220 Tm\n(Typing a) Tj\n1 0 0 1 30 80 Tm\n(Footer line) Tj\nET\n",
+            "BT /F1 12 Tf 30 390 Td (Page two) Tj ET\n",
+            "Helvetica",
+        );
+        let pdf_b = make_pdf(
+            "BT\n/F1 12 Tf\n1 0 0 1 30 390 Tm\n(Header line) Tj\n1 0 0 1 30 220 Tm\n(Typing ab) Tj\n1 0 0 1 30 80 Tm\n(Footer line) Tj\nET\n",
+            "BT /F1 12 Tf 30 390 Td (Page two) Tj ET\n",
+            "Helvetica",
+        );
+        let r = req(0);
+        let first = update_live_document(
+            Arc::new(RetainedPdf::Bytes(pdf_a.clone())),
+            LiveSnapshot {
+                page_index: 0,
+                request: r,
+                previous: None,
+            },
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_matches_full(pdf_a, &first.page, r);
+
+        let second = update_live_document(
+            Arc::new(RetainedPdf::Bytes(pdf_b.clone())),
+            LiveSnapshot {
+                page_index: 0,
+                request: r,
+                previous: Some(first.page.clone()),
+            },
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            second.dirty_strips >= 1 && second.dirty_strips <= 2,
+            "expected 1-2 dirty strips, got {} (reused {})",
+            second.dirty_strips,
+            second.reused_strips
+        );
+        assert!(second.reused_strips > 0);
+        assert_matches_full(pdf_b, &second.page, r);
+    }
+
+    #[test]
+    fn unchanged_page_reuses_all_strips_when_other_page_changes() {
+        let pdf_a = make_pdf(
+            "BT /F1 12 Tf 1 0 0 1 30 390 Tm (Stable page) Tj ET\n",
+            "BT /F1 12 Tf 30 390 Td (Edit one) Tj ET\n",
+            "Helvetica",
+        );
+        let pdf_b = make_pdf(
+            "BT /F1 12 Tf 1 0 0 1 30 390 Tm (Stable page) Tj ET\n",
+            "BT /F1 12 Tf 30 390 Td (Edit two) Tj ET\n",
+            "Helvetica",
+        );
+        let r = req(0);
+        let first = update_live_document(
+            Arc::new(RetainedPdf::Bytes(pdf_a)),
+            LiveSnapshot {
+                page_index: 0,
+                request: r,
+                previous: None,
+            },
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        let second = update_live_document(
+            Arc::new(RetainedPdf::Bytes(pdf_b.clone())),
+            LiveSnapshot {
+                page_index: 0,
+                request: r,
+                previous: Some(first.page),
+            },
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(second.dirty_strips, 0);
+        assert_eq!(second.reused_strips, second.page.strips.len());
+        assert_matches_full(pdf_b, &second.page, r);
+    }
+
+    #[test]
+    fn resource_or_position_change_falls_back_cleanly_and_matches_full_render() {
+        let pdf_a = make_pdf(
+            "BT\n/F1 12 Tf\n1 0 0 1 30 390 Tm\n(Line one) Tj\n0 -20 Td\n(Line two) Tj\nET\n",
+            "BT /F1 12 Tf 30 390 Td (Two) Tj ET\n",
+            "Helvetica",
+        );
+        let pdf_shifted = make_pdf(
+            "BT\n/F1 12 Tf\n1 0 0 1 30 390 Tm\n(Line one) Tj\n0 -40 Td\n(Line two) Tj\nET\n",
+            "BT /F1 12 Tf 30 390 Td (Two) Tj ET\n",
+            "Helvetica",
+        );
+        let pdf_font = make_pdf(
+            "BT\n/F1 12 Tf\n1 0 0 1 30 390 Tm\n(Line one) Tj\n0 -40 Td\n(Line two) Tj\nET\n",
+            "BT /F1 12 Tf 30 390 Td (Two) Tj ET\n",
+            "Courier",
+        );
+        let r = req(0);
+        let first = update_live_document(
+            Arc::new(RetainedPdf::Bytes(pdf_a)),
+            LiveSnapshot {
+                page_index: 0,
+                request: r,
+                previous: None,
+            },
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        let shifted = update_live_document(
+            Arc::new(RetainedPdf::Bytes(pdf_shifted.clone())),
+            LiveSnapshot {
+                page_index: 0,
+                request: r,
+                previous: Some(first.page),
+            },
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_matches_full(pdf_shifted, &shifted.page, r);
+
+        let font_changed = update_live_document(
+            Arc::new(RetainedPdf::Bytes(pdf_font.clone())),
+            LiveSnapshot {
+                page_index: 0,
+                request: r,
+                previous: Some(shifted.page),
+            },
+            3,
+        )
+        .unwrap()
+        .unwrap();
+        assert_matches_full(pdf_font, &font_changed.page, r);
+    }
+
+    #[test]
+    fn mini_patch_skips_non_overlapping_image_xobject_and_matches_full_render() {
+        // 1x1 RGB JPEG-free raw image XObject placed far below the edited text line.
+        let img_pixels = b"\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\x00";
+        let make_img_pdf = |line: &str| {
+            let s0 = format!(
+                "q 120 0 0 80 40 60 cm /Im1 Do Q\nBT\n/F1 12 Tf\n0.1 0.2 0.6 rg\n0.25 Tw\n1 0 0 1 30 390 Tm\n(Header) Tj\n1 0 0 1 30 310 Tm\n({line}) Tj\nET\n"
+            );
+            let objects: [String; 7] = [
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> /Contents 4 0 R >>".into(),
+                format!("<< /Length {} >>\nstream\n{s0}endstream", s0.len()),
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+                format!(
+                    "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n{}endstream",
+                    img_pixels.len(),
+                    std::str::from_utf8(b"\x7f\x00\x00\x00\x7f\x00\x00\x00\x7f\x7f\x7f\x00").unwrap()
+                ),
+                "<< >>".into(),
+            ];
+            Arc::new(pdf_test_fixture::document(&objects))
+        };
+        let pdf_a = make_img_pdf("Typing a");
+        let pdf_b = make_img_pdf("Typing ab");
+        let parsed_a = Pdf::new(pdf_a.clone()).unwrap();
+        let parsed_b = Pdf::new(pdf_b.clone()).unwrap();
+        let pg_a = &parsed_a.pages()[0];
+        let pg_b = &parsed_b.pages()[0];
+        let tf = pg_b.initial_transform(true).to_kurbo();
+        let ranges = compute_strip_ranges(450);
+        let DirtyStrips::Mask(_, Some(_), Some(mini)) =
+            compute_dirty_strips(pg_a, pg_b, tf, &ranges, 450)
+        else {
+            panic!("expected mini-PDF patch for text line far from image");
+        };
+        assert!(!mini.fonts.is_empty());
+
+        let r = req(0);
+        let first = update_live_document(
+            Arc::new(RetainedPdf::Bytes(pdf_a)),
+            LiveSnapshot {
+                page_index: 0,
+                request: r,
+                previous: None,
+            },
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        let second = update_live_document(
+            Arc::new(RetainedPdf::Bytes(pdf_b.clone())),
+            LiveSnapshot {
+                page_index: 0,
+                request: r,
+                previous: Some(first.page),
+            },
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_matches_full(pdf_b, &second.page, r);
+    }
+}
