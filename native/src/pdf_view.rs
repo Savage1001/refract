@@ -781,7 +781,6 @@ impl PdfViewport {
                     if cancel.load(Ordering::Relaxed) {
                         return interrupted();
                     }
-                    let fallback_req = snapshot.request;
                     if let Ok(Some(update)) = incremental::update_live_document(
                         document.clone(),
                         snapshot,
@@ -795,7 +794,6 @@ impl PdfViewport {
                     if cancel.load(Ordering::Relaxed) {
                         return interrupted();
                     }
-                    let _ = fallback_req;
                     let sizes = read_page_sizes_at_generation(&document, cache_generation);
                     PdfUpdate::Document(document, sizes, Vec::new(), Default::default())
                 }
@@ -976,7 +974,11 @@ impl PdfViewport {
                         {
                             let toolbar_before = (preview.sizes.len(), preview.page);
                             let document = inc.document.clone();
+                            let committed_page = inc.page.current;
+                            let elapsed = scheduled.elapsed();
                             if preview.commit_incremental_document(inc, window) {
+                                preview.document_latency = Some(elapsed);
+                                preview.page_latency = Some((committed_page, elapsed));
                                 preview.committed_document_generation = document_generation;
                                 if preview.pending_document.is_none() {
                                     let timer = cx
@@ -1644,6 +1646,9 @@ impl PdfViewport {
         }
         self.fit_zoom_motion = None;
         self.generation = self.generation.wrapping_add(1);
+        self.links.clear();
+        self.links_load_id = self.links_load_id.wrapping_add(1);
+        self.links_task = None;
         self.text_pages.clear();
         self.text_requests.clear();
         self.pending_drag = None;
@@ -2178,7 +2183,12 @@ impl PdfViewport {
     }
 
     fn stats(&self, palette: Palette, cx: &Context<Self>) -> Option<impl IntoElement> {
-        if self.frames.is_empty() && self.early_page.is_none() {
+        #[cfg(all(windows, feature = "portable-pdf"))]
+        let has_visual =
+            !self.frames.is_empty() || !self.live_strips.is_empty() || self.early_page.is_some();
+        #[cfg(not(all(windows, feature = "portable-pdf")))]
+        let has_visual = !self.frames.is_empty() || self.early_page.is_some();
+        if !has_visual {
             return None;
         }
         let bloodtex = self
@@ -2194,12 +2204,22 @@ impl PdfViewport {
             })
             .ok()??;
         let bytes = |page: &CachedPage| page.raster.image.as_bytes(0).map_or(0, <[u8]>::len);
-        let bitmap_bytes: usize = self
+        let frame_bytes: usize = self
             .frames
             .values()
             .chain(self.early_page.iter())
             .map(bytes)
             .sum();
+        #[cfg(all(windows, feature = "portable-pdf"))]
+        let strip_bytes: usize = self
+            .live_strips
+            .values()
+            .flat_map(|page| page.strips.iter())
+            .map(|strip| strip.image.as_bytes(0).map_or(0, <[u8]>::len))
+            .sum();
+        #[cfg(not(all(windows, feature = "portable-pdf")))]
+        let strip_bytes: usize = 0;
+        let bitmap_bytes = frame_bytes + strip_bytes;
         let source = match self.document.as_deref() {
             Some(RetainedPdf::Bytes(data)) => format!("{:.2} MiB", data.len() as f64 / 1048576.),
             Some(RetainedPdf::File(_)) => "File-backed".into(),
@@ -2207,16 +2227,44 @@ impl PdfViewport {
         };
         let ms =
             |duration: std::time::Duration| format!("{:.1} ms", duration.as_secs_f64() * 1000.);
-        let resolution = self
-            .early_page
-            .as_ref()
-            .filter(|p| p.raster.current == self.page)
-            .or_else(|| self.frames.get(&self.page))
-            .map(|frame| {
-                let size = frame.raster.image.size(0);
-                format!("{} \u{d7} {} px", size.width.0, size.height.0)
+        #[cfg(all(windows, feature = "portable-pdf"))]
+        let live_resolution = self
+            .live_strips
+            .get(&self.page)
+            .filter(|live_page| {
+                !self
+                    .early_page
+                    .as_ref()
+                    .is_some_and(|p| p.raster.current == self.page)
+                    && self
+                        .frames
+                        .get(&self.page)
+                        .is_none_or(|frame| live_page.generation >= frame.generation)
+            })
+            .map(|page| format!("{} \u{d7} {} px", page.pixel_width, page.pixel_height));
+        #[cfg(not(all(windows, feature = "portable-pdf")))]
+        let live_resolution: Option<String> = None;
+        let resolution = live_resolution
+            .or_else(|| {
+                self.early_page
+                    .as_ref()
+                    .filter(|p| p.raster.current == self.page)
+                    .or_else(|| self.frames.get(&self.page))
+                    .map(|frame| {
+                        let size = frame.raster.image.size(0);
+                        format!("{} \u{d7} {} px", size.width.0, size.height.0)
+                    })
             })
             .unwrap_or_else(|| "Pending".into());
+        #[cfg(all(windows, feature = "portable-pdf"))]
+        let cached_image_pages = self.frames.len()
+            + self
+                .live_strips
+                .keys()
+                .filter(|index| !self.frames.contains_key(index))
+                .count();
+        #[cfg(not(all(windows, feature = "portable-pdf")))]
+        let cached_image_pages = self.frames.len();
         let rows = [
             (
                 "Page",
@@ -2249,7 +2297,7 @@ impl PdfViewport {
                 "Cached pages",
                 format!(
                     "{} image   \u{b7}   {} text",
-                    self.frames.len(),
+                    cached_image_pages,
                     self.text_pages.len()
                 ),
             ),
@@ -4041,6 +4089,48 @@ mod tests {
         assert!(!view.links_load_is_current(2, 6, 4, 4));
         // The project was reopened under a new sequence.
         assert!(!view.links_load_is_current(2, 7, 4, 5));
+    }
+
+    #[cfg(all(windows, feature = "portable-pdf"))]
+    #[gpui::test]
+    fn commit_incremental_document_clears_stale_links(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let mut view = PdfViewport {
+                viewport: size(px(320. + 2. * INSET), px(480.)),
+                links: vec![vec![PdfLink {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 10.0,
+                    bottom: 10.0,
+                    target: LinkTarget::Page(0),
+                }]],
+                links_load_id: 3,
+                ..PdfViewport::default()
+            };
+            let pdf = Arc::new(crate::pdf_test_fixture::document(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+                "<< /Length 42 >>\nstream\nBT /F1 12 Tf 1 0 0 1 30 390 Tm (Hi) Tj ET\nendstream",
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            ]));
+            let inc = incremental::update_live_document(
+                Arc::new(RetainedPdf::Bytes(pdf)),
+                incremental::LiveSnapshot {
+                    page_index: 0,
+                    request: view.request(0, 1.),
+                    previous: None,
+                },
+                1,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(view.commit_incremental_document(inc, window));
+            assert!(view.links.is_empty());
+            assert_eq!(view.links_load_id, 4);
+            assert!(view.live_strips.contains_key(&0));
+        });
     }
 
     #[gpui::test]

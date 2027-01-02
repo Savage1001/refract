@@ -162,6 +162,7 @@ pub(super) fn update_live_document(
                 let transform = Affine::scale(f64::from(layout.pixel_width) / f64::from(pw))
                     * new_page.initial_transform(true).to_kurbo();
                 match compute_dirty_strips(
+                    &new_pdf,
                     old_page,
                     new_page,
                     transform,
@@ -748,6 +749,7 @@ enum DirtyStrips {
 /// unsupported operator, state mismatch after the edited span, or stream
 /// exceeding `MAX_CONTENT_STREAM_BYTES` returns `DirtyStrips::All`.
 fn compute_dirty_strips(
+    new_pdf: &Pdf,
     old_page: &Page<'_>,
     new_page: &Page<'_>,
     base_transform: Affine,
@@ -832,7 +834,20 @@ fn compute_dirty_strips(
     }
     let span = (span_max > span_min).then_some((span_min, span_max));
     let mini = span.and_then(|(py0, py1)| {
-        extract_mini_patch(&new_stmts, base_transform, f64::from(py0), f64::from(py1))
+        let resources = new_page
+            .raw()
+            .get::<Dict<'_>>(b"Resources")
+            .or_else(|| inherited_dict(new_pdf, new_page.raw(), b"Resources"));
+        let xobjects = resources
+            .as_ref()
+            .and_then(|r| r.get::<Dict<'_>>(b"XObject"));
+        extract_mini_patch(
+            &new_stmts,
+            xobjects.as_ref(),
+            base_transform,
+            f64::from(py0),
+            f64::from(py1),
+        )
     });
     DirtyStrips::Mask(mask, span, mini)
 }
@@ -845,15 +860,18 @@ struct MiniExtras<'a> {
     tc_raw: Option<&'a [u8]>,
     tz_raw: Option<&'a [u8]>,
     tr_raw: Option<&'a [u8]>,
+    tr_strokes: bool,
     ts_raw: Option<&'a [u8]>,
 }
 
 /// Build a tiny self-contained content stream containing only the text
 /// operations overlapping pixel band `[py0, py1)`. Returns `None` if any
-/// image, path, shading, clipping op, or unsupported operator overlaps the
-/// band so the caller falls back cleanly to the full-page render.
+/// Form XObject, overlapping image, path, shading, clipping op, stroked text
+/// mode, or unsupported operator is present so the caller falls back cleanly
+/// to the full-page render.
 fn extract_mini_patch(
     stmts: &[Stmt<'_>],
+    xobjects: Option<&Dict<'_>>,
     base_transform: Affine,
     py0: f64,
     py1: f64,
@@ -866,6 +884,7 @@ fn extract_mini_patch(
         tc_raw: None,
         tz_raw: None,
         tr_raw: None,
+        tr_strokes: false,
         ts_raw: None,
     };
     let mut stack: Vec<(GState, MiniExtras<'_>)> = Vec::new();
@@ -890,7 +909,16 @@ fn extract_mini_patch(
                 state.ctm = mat_mul(nums, state.ctm);
             }
             b"Do" => {
-                // Unit square [0,1]x[0,1] transformed by CTM bounds any image XObject.
+                // Only Image XObjects are bounded by the unit square [0,1]x[0,1].
+                // Form XObjects (or missing/ambiguous entries) can draw anywhere.
+                let name = parse_do_xobject_name(stmt.raw)?;
+                let xobj = xobjects?.get::<Stream<'_>>(&name)?;
+                let subtype = xobj
+                    .dict()
+                    .get::<hayro_syntax::object::Name<'_>>(b"Subtype")?;
+                if subtype.as_ref() != b"Image" {
+                    return None;
+                }
                 let ys = [
                     transform_y(state.ctm, base_transform, 0.0, 0.0),
                     transform_y(state.ctm, base_transform, 1.0, 0.0),
@@ -946,7 +974,13 @@ fn extract_mini_patch(
             b"Tw" => extras.tw_raw = Some(stmt.raw),
             b"Tc" => extras.tc_raw = Some(stmt.raw),
             b"Tz" => extras.tz_raw = Some(stmt.raw),
-            b"Tr" => extras.tr_raw = Some(stmt.raw),
+            b"Tr" => {
+                let [mode] = parse_trailing_nums::<1>(stmt.raw, stmt.op)?;
+                let mode_i = mode.round() as i64;
+                extras.tr_strokes =
+                    (mode - mode_i as f64).abs() > 1e-9 || matches!(mode_i, 1 | 2 | 5 | 6);
+                extras.tr_raw = Some(stmt.raw);
+            }
             b"rg" | b"g" | b"k" => extras.color_raw = Some(stmt.raw),
             b"Tj" | b"TJ" | b"'" | b"\"" => {
                 if matches!(stmt.op, b"'" | b"\"") {
@@ -960,7 +994,7 @@ fn extract_mini_patch(
                 let y_min = a.min(b) - 0.5;
                 let y_max = a.max(b) + 0.5;
                 if y_max >= py0 && y_min <= py1 {
-                    if !state.in_text || matches!(stmt.op, b"'" | b"\"") {
+                    if !state.in_text || matches!(stmt.op, b"'" | b"\"") || extras.tr_strokes {
                         return None;
                     }
                     let fraw = extras.font_raw?;
@@ -1018,6 +1052,15 @@ fn parse_font_name(raw: &[u8]) -> Option<Vec<u8>> {
             .position(|&b| is_pdf_ws(b) || is_pdf_delim(b))
             .unwrap_or(raw.len() - start);
     (end > start).then(|| raw[start..end].to_vec())
+}
+
+fn parse_do_xobject_name(raw: &[u8]) -> Option<Vec<u8>> {
+    let arg = raw.strip_suffix(b"Do")?.trim_ascii();
+    let name = arg.strip_prefix(b"/")?;
+    if name.is_empty() || name.iter().any(|&b| is_pdf_ws(b) || is_pdf_delim(b)) {
+        return None;
+    }
+    Some(name.to_vec())
 }
 
 /// Assemble a minimal single-page PDF containing only the fonts referenced by
@@ -1203,9 +1246,35 @@ fn build_mini_pdf(pdf: &Pdf, page: &Page<'_>, patch: &MiniPatch) -> Option<Arc<V
         page_body.extend_from_slice(b" /CropBox ");
         page_body.extend_from_slice(cb.data());
     }
-    if let Some(MaybeRef::NotRef(Object::Number(rot))) = page_dict.get_raw::<Object<'_>>(b"Rotate")
+    if let Some(uu_obj) = page_dict
+        .get_raw::<Object<'_>>(b"UserUnit")
+        .or_else(|| inherited_dict_raw(pdf, page_dict, b"UserUnit"))
     {
-        page_body.extend_from_slice(format!(" /Rotate {}", rot.as_i64()).as_bytes());
+        let uu = match uu_obj {
+            MaybeRef::NotRef(Object::Number(n)) => n.as_f64(),
+            MaybeRef::Ref(r) => match pdf.xref().get::<Object<'_>>(r.into())? {
+                Object::Number(n) => n.as_f64(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if !uu.is_finite() || (uu - 1.0).abs() > 1e-6 {
+            return None;
+        }
+    }
+    if let Some(rot_obj) = page_dict
+        .get_raw::<Object<'_>>(b"Rotate")
+        .or_else(|| inherited_dict_raw(pdf, page_dict, b"Rotate"))
+    {
+        let rot_num = match rot_obj {
+            MaybeRef::NotRef(Object::Number(n)) => n,
+            MaybeRef::Ref(r) => match pdf.xref().get::<Object<'_>>(r.into())? {
+                Object::Number(n) => n,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        page_body.extend_from_slice(format!(" /Rotate {}", rot_num.as_i64()).as_bytes());
     }
     page_body.extend_from_slice(b" /Resources << /Font ");
     page_body.extend_from_slice(&font_res);
@@ -1316,9 +1385,9 @@ fn split_content_statements(data: &[u8]) -> Option<Vec<Stmt<'_>>> {
         let tok_end = match b {
             b'/' => skip_name(data, i),
             b'(' => skip_literal_string(data, i)?,
-            b'<' if data.get(i + 1) == Some(&b'<') => skip_dict(data, i)?,
+            b'<' if data.get(i + 1) == Some(&b'<') => skip_dict(data, i, 0)?,
             b'<' => skip_hex_string(data, i)?,
-            b'[' => skip_array(data, i)?,
+            b'[' => skip_array(data, i, 0)?,
             b')' | b'>' | b']' => return None,
             _ => skip_word(data, i),
         };
@@ -1601,16 +1670,21 @@ fn skip_hex_string(data: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn skip_array(data: &[u8], start: usize) -> Option<usize> {
+const MAX_SYNTAX_DEPTH: usize = 64;
+
+fn skip_array(data: &[u8], start: usize, depth: usize) -> Option<usize> {
+    if depth > MAX_SYNTAX_DEPTH {
+        return None;
+    }
     let mut i = start + 1;
     while i < data.len() {
         i = skip_ws_and_comments(data, i);
         let &b = data.get(i)?;
         match b {
             b']' => return Some(i + 1),
-            b'[' => i = skip_array(data, i)?,
+            b'[' => i = skip_array(data, i, depth + 1)?,
             b'(' => i = skip_literal_string(data, i)?,
-            b'<' if data.get(i + 1) == Some(&b'<') => i = skip_dict(data, i)?,
+            b'<' if data.get(i + 1) == Some(&b'<') => i = skip_dict(data, i, depth + 1)?,
             b'<' => i = skip_hex_string(data, i)?,
             b'/' => i = skip_name(data, i),
             b')' | b'>' => return None,
@@ -1620,7 +1694,10 @@ fn skip_array(data: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn skip_dict(data: &[u8], start: usize) -> Option<usize> {
+fn skip_dict(data: &[u8], start: usize, depth: usize) -> Option<usize> {
+    if depth > MAX_SYNTAX_DEPTH {
+        return None;
+    }
     let mut i = start + 2;
     while i < data.len() {
         i = skip_ws_and_comments(data, i);
@@ -1630,9 +1707,9 @@ fn skip_dict(data: &[u8], start: usize) -> Option<usize> {
         let &b = data.get(i)?;
         match b {
             b'(' => i = skip_literal_string(data, i)?,
-            b'<' if data.get(i + 1) == Some(&b'<') => i = skip_dict(data, i)?,
+            b'<' if data.get(i + 1) == Some(&b'<') => i = skip_dict(data, i, depth + 1)?,
             b'<' => i = skip_hex_string(data, i)?,
-            b'[' => i = skip_array(data, i)?,
+            b'[' => i = skip_array(data, i, depth + 1)?,
             b'/' => i = skip_name(data, i),
             b')' | b'>' | b']' => return None,
             _ => i = skip_word(data, i),
@@ -1873,7 +1950,7 @@ mod tests {
         let tf = pg_b.initial_transform(true).to_kurbo();
         let ranges = compute_strip_ranges(450);
         let DirtyStrips::Mask(_, Some(_), Some(mini)) =
-            compute_dirty_strips(pg_a, pg_b, tf, &ranges, 450)
+            compute_dirty_strips(&parsed_b, pg_a, pg_b, tf, &ranges, 450)
         else {
             panic!("expected mini-PDF patch for text line far from image");
         };
@@ -1903,5 +1980,79 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_matches_full(pdf_b, &second.page, r);
+    }
+
+    #[test]
+    fn mini_patch_rejects_form_xobject_and_deep_nesting_and_handles_rotate_userunit() {
+        let make_form_pdf = |line: &str| {
+            let s0 = format!(
+                "q 1 0 0 1 0 0 cm /Fm1 Do Q\nBT\n/F1 12 Tf\n1 0 0 1 30 390 Tm\n({line}) Tj\nET\n"
+            );
+            let form_stream = "q 0 0 0 rg 20 385 100 10 re f Q\n";
+            let objects: [String; 6] = [
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 4 0 R >>".into(),
+                format!("<< /Length {} >>\nstream\n{s0}endstream", s0.len()),
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+                format!(
+                    "<< /Type /XObject /Subtype /Form /BBox [0 0 300 450] /Length {} >>\nstream\n{form_stream}endstream",
+                    form_stream.len()
+                ),
+            ];
+            Arc::new(pdf_test_fixture::document(&objects))
+        };
+        let pdf_a = make_form_pdf("Typing a");
+        let pdf_b = make_form_pdf("Typing ab");
+        let parsed_a = Pdf::new(pdf_a).unwrap();
+        let parsed_b = Pdf::new(pdf_b).unwrap();
+        let pg_a = &parsed_a.pages()[0];
+        let pg_b = &parsed_b.pages()[0];
+        let tf = pg_b.initial_transform(true).to_kurbo();
+        let ranges = compute_strip_ranges(450);
+        let DirtyStrips::Mask(_, Some(_), None) =
+            compute_dirty_strips(&parsed_b, pg_a, pg_b, tf, &ranges, 450)
+        else {
+            panic!("expected Form XObject to disable mini-PDF patch");
+        };
+
+        // Deeply nested arrays/dicts must be rejected cleanly without overflowing.
+        let deep_arr = format!("{}{}", "[".repeat(80), "]".repeat(80));
+        assert!(skip_array(deep_arr.as_bytes(), 0, 0).is_none());
+        let deep_dict = format!("{}{}", "<< ".repeat(80), ">> ".repeat(80));
+        assert!(skip_dict(deep_dict.as_bytes(), 0, 0).is_none());
+
+        // Inherited /Rotate is preserved; UserUnit != 1.0 disables mini-PDF.
+        let make_inherited_pdf = |extra_parent: &str, line: &str| {
+            let s0 = format!("BT\n/F1 12 Tf\n1 0 0 1 30 390 Tm\n({line}) Tj\nET\n");
+            let objects: [String; 5] = [
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                format!("<< /Type /Pages /Kids [3 0 R] /Count 1 {extra_parent} >>"),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+                format!("<< /Length {} >>\nstream\n{s0}endstream", s0.len()),
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            ];
+            Arc::new(pdf_test_fixture::document(&objects))
+        };
+        let rot_pdf = make_inherited_pdf("/Rotate 90", "Hello");
+        let parsed_rot = Pdf::new(rot_pdf).unwrap();
+        let patch = MiniPatch {
+            stream: b"BT\n/F1 12 Tf\n1 0 0 1 30 390 Tm\n(Hello) Tj\nET\n".to_vec(),
+            fonts: vec![b"F1".to_vec()],
+        };
+        let mini = build_mini_pdf(&parsed_rot, &parsed_rot.pages()[0], &patch).unwrap();
+        assert!(
+            mini.windows(b"/Rotate 90".len())
+                .any(|w| w == b"/Rotate 90"),
+            "expected inherited /Rotate 90 in mini-PDF"
+        );
+        let uu_pdf = make_inherited_pdf("/UserUnit 2", "Hello");
+        let parsed_uu = Pdf::new(uu_pdf).unwrap();
+        assert!(build_mini_pdf(&parsed_uu, &parsed_uu.pages()[0], &patch).is_none());
+
+        // Stroked text rendering mode disables mini-PDF patch on overlapping text.
+        let tr_stmts =
+            split_content_statements(b"BT /F1 12 Tf 1 Tr 1 0 0 1 30 390 Tm (Hi) Tj ET").unwrap();
+        assert!(extract_mini_patch(&tr_stmts, None, tf, 0.0, 450.0).is_none());
     }
 }

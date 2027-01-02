@@ -344,8 +344,9 @@ fn parse_pdf_delta_header(s: &str) -> io::Result<PdfDelta> {
         .map_err(|_| invalid("Invalid preview delta header"))?;
     if parts.next().is_some()
         || !(5..=64 * 1024 * 1024).contains(&new_total)
+        || old_len > i64::MAX as usize
         || new_len > 1024
-        || new_len as i64 - old_len as i64 != delta
+        || new_len as i128 - old_len as i128 != delta as i128
     {
         return Err(invalid("Invalid preview delta bounds"));
     }
@@ -362,7 +363,8 @@ fn parse_pdf_delta_header(s: &str) -> io::Result<PdfDelta> {
 }
 
 fn find_bytes(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from + needle.len() > hay.len() {
+    let end = from.checked_add(needle.len())?;
+    if needle.is_empty() || end > hay.len() {
         return None;
     }
     hay[from..]
@@ -389,13 +391,21 @@ fn apply_pdf_delta(prev: &[u8], d: &PdfDelta, replacement: &[u8]) -> io::Result<
         .checked_add(10)
         .filter(|&end| end <= d.str_start)
         .ok_or_else(|| invalid("Invalid preview delta length slot"))?;
+    if d.len_pos < 11
+        || &prev[d.len_pos - 11..d.len_pos] != b"<< /Length "
+        || !prev[d.len_pos..len_end]
+            .iter()
+            .all(|b| *b == b' ' || b.is_ascii_digit())
+    {
+        return Err(invalid("Invalid preview delta length slot"));
+    }
     if replacement.len() != d.new_len || !prev.starts_with(b"%PDF-") {
         return Err(invalid("Invalid preview delta payload"));
     }
-    let out_len = (prev.len() as i64 + d.delta)
-        .try_into()
+    let out_len_i128 = prev.len() as i128 + d.delta as i128;
+    let out_len = usize::try_from(out_len_i128)
         .ok()
-        .filter(|&n: &usize| (5..=64 * 1024 * 1024).contains(&n) && n == d.new_total)
+        .filter(|&n| (5..=64 * 1024 * 1024).contains(&n) && n == d.new_total)
         .ok_or_else(|| invalid("Invalid preview delta size"))?;
     let mut out = Vec::with_capacity(out_len);
     out.extend_from_slice(&prev[..d.str_start]);
@@ -418,10 +428,11 @@ fn apply_pdf_delta(prev: &[u8], d: &PdfDelta, replacement: &[u8]) -> io::Result<
         .ok_or_else(|| invalid("Missing EOF in preview delta"))?;
     let old_xref = parse_ascii_u64(&out[sx_pos..sx_end])
         .ok_or_else(|| invalid("Invalid startxref in preview delta"))?;
-    let new_xref: u64 = (old_xref as i64 + d.delta)
-        .try_into()
+    let new_xref_i128 = old_xref as i128 + d.delta as i128;
+    let new_xref = u64::try_from(new_xref_i128)
         .map_err(|_| invalid("Negative xref offset in preview delta"))?;
-    let new_xref_usize = new_xref as usize;
+    let new_xref_usize =
+        usize::try_from(new_xref).map_err(|_| invalid("Xref offset overflow in preview delta"))?;
     if find_bytes(&out, b"xref\n0 ", new_xref_usize) != Some(new_xref_usize) {
         return Err(invalid("Missing xref table in preview delta"));
     }
@@ -429,19 +440,44 @@ fn apply_pdf_delta(prev: &[u8], d: &PdfDelta, replacement: &[u8]) -> io::Result<
     let count_end = find_bytes(&out, b"\n", count_start)
         .ok_or_else(|| invalid("Invalid xref count in preview delta"))?;
     let obj_count = parse_ascii_u64(&out[count_start..count_end])
-        .ok_or_else(|| invalid("Invalid xref count in preview delta"))?
-        as usize;
+        .ok_or_else(|| invalid("Invalid xref count in preview delta"))?;
+    let obj_count =
+        usize::try_from(obj_count).map_err(|_| invalid("Xref count overflow in preview delta"))?;
     let entries_start = count_end + 1;
-    for obj in (d.content_obj_id + 1)..obj_count {
+    let entries_len = obj_count
+        .checked_mul(20)
+        .ok_or_else(|| invalid("Xref table size overflow in preview delta"))?;
+    let entries_end = entries_start
+        .checked_add(entries_len)
+        .filter(|&end| end <= out.len())
+        .ok_or_else(|| invalid("Xref table out of bounds"))?;
+    let _ = entries_end;
+    let first_shifted = d
+        .content_obj_id
+        .checked_add(1)
+        .ok_or_else(|| invalid("Content object ID overflow in preview delta"))?;
+    for obj in first_shifted..obj_count {
         let off_pos = entries_start
-            .checked_add(obj * 20)
-            .filter(|&p| p + 10 <= out.len())
+            .checked_add(
+                obj.checked_mul(20)
+                    .ok_or_else(|| invalid("Xref entry overflow"))?,
+            )
+            .filter(|&p| p + 20 <= out.len())
             .ok_or_else(|| invalid("Xref entry out of bounds"))?;
-        let old_off = parse_ascii_u64(&out[off_pos..off_pos + 10])
-            .ok_or_else(|| invalid("Invalid xref entry offset"))?;
-        let new_off: u64 = (old_off as i64 + d.delta)
-            .try_into()
-            .map_err(|_| invalid("Negative xref entry offset"))?;
+        let entry = &out[off_pos..off_pos + 20];
+        if entry[10] != b' ' || entry[16] != b' ' || !matches!(&entry[18..20], b" \n" | b"\r\n") {
+            return Err(invalid("Malformed xref entry in preview delta"));
+        }
+        if entry[17] != b'n' {
+            continue;
+        }
+        let old_off =
+            parse_ascii_u64(&entry[..10]).ok_or_else(|| invalid("Invalid xref entry offset"))?;
+        let new_off_i128 = old_off as i128 + d.delta as i128;
+        let new_off = u64::try_from(new_off_i128)
+            .ok()
+            .filter(|&v| v <= 9_999_999_999)
+            .ok_or_else(|| invalid("Xref entry offset out of range"))?;
         let mut v = new_off;
         for p in (off_pos..off_pos + 10).rev() {
             out[p] = b'0' + (v % 10) as u8;
@@ -502,7 +538,11 @@ fn collect_live_tree(
             continue;
         }
         let src_path = entry.path();
-        let meta = match entry.metadata() {
+        #[cfg(windows)]
+        let meta_result = entry.metadata();
+        #[cfg(not(windows))]
+        let meta_result = fs::symlink_metadata(&src_path);
+        let meta = match meta_result {
             Ok(meta) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
@@ -622,9 +662,67 @@ mod tests {
     #[test]
     fn delta_patch_rejects_mismatched_delta_and_bounds() {
         assert!(parse_pdf_delta_header("100 10 5 6 2 50 5 9").is_err());
+        assert!(parse_pdf_delta_header(&format!("100 10 {} 1 2 50 5 0", usize::MAX)).is_err());
+        assert_eq!(find_bytes(b"abc", b"b", usize::MAX), None);
         let before = sample_pdf("hi");
         let delta =
             parse_pdf_delta_header(&format!("{} 9999 2 3 0 50 5 1", before.len() + 1)).unwrap();
         assert!(apply_pdf_delta(&before, &delta, b"hi!").is_err());
+    }
+
+    #[test]
+    fn delta_patch_preserves_free_xref_entries_and_validates_length_slot() {
+        let make_pdf_with_free = |line: &str| {
+            let mut pdf = Vec::new();
+            pdf.extend_from_slice(b"%PDF-1.4\n");
+            let off5 = pdf.len();
+            let stream = format!("BT\n/F1 10 Tf\n1 0 0 1 149 515 Tm\n({line}) Tj\nET");
+            let hdr = format!("5 0 obj\n<< /Length {:>10} >>\nstream\n", stream.len());
+            pdf.extend_from_slice(hdr.as_bytes());
+            pdf.extend_from_slice(stream.as_bytes());
+            pdf.extend_from_slice(b"\nendstream\nendobj\n");
+            let off7 = pdf.len();
+            pdf.extend_from_slice(b"7 0 obj\n<< /Type /Catalog >>\nendobj\n");
+            let xref = pdf.len();
+            pdf.extend_from_slice(b"xref\n0 8\n");
+            for (idx, off) in [0usize, 0, 0, 0, 0, off5, 123, off7]
+                .into_iter()
+                .enumerate()
+            {
+                let (generation, flag) = if idx == 6 { (1, 'f') } else { (0, 'n') };
+                pdf.extend_from_slice(format!("{off:010} {generation:05} {flag} \n").as_bytes());
+            }
+            pdf.extend_from_slice(
+                format!("trailer\n<< /Size 8 >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+            );
+            pdf
+        };
+        let before = make_pdf_with_free("ab");
+        let expected = make_pdf_with_free("abcde");
+        let str_start = find_bytes(&before, b"ab", 0).unwrap();
+        let len_pos = find_bytes(&before, b"<< /Length ", 0).unwrap() + 11;
+        let hdr = format!(
+            "{} {str_start} 2 5 {len_pos} {} 5 3",
+            expected.len(),
+            b"BT\n/F1 10 Tf\n1 0 0 1 149 515 Tm\n(abcde) Tj\nET".len()
+        );
+        let delta = parse_pdf_delta_header(&hdr).unwrap();
+        let got = apply_pdf_delta(&before, &delta, b"abcde").unwrap();
+        assert_eq!(got, expected);
+
+        // Invalid /Length prefix must be rejected even if bounds are otherwise valid.
+        let bad_len = parse_pdf_delta_header(&format!(
+            "{} {str_start} 2 5 {} {} 5 3",
+            expected.len(),
+            len_pos - 1,
+            b"BT\n/F1 10 Tf\n1 0 0 1 149 515 Tm\n(abcde) Tj\nET".len()
+        ))
+        .unwrap();
+        assert!(apply_pdf_delta(&before, &bad_len, b"abcde").is_err());
+
+        // Non-digit/space byte inside the /Length slot must be rejected.
+        let mut corrupt = before.clone();
+        corrupt[len_pos] = b'X';
+        assert!(apply_pdf_delta(&corrupt, &delta, b"abcde").is_err());
     }
 }
