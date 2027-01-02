@@ -35,6 +35,12 @@ use std::{cell::RefCell, collections::HashSet, io, sync::Arc};
 /// GPU upload at 900 px wide) while keeping a full-page reflow parallelizable.
 pub(super) const STRIP_HEIGHT_PX: u32 = 64;
 
+/// 1-pixel edge-clamped border added around each strip texture so GPUI's
+/// zero-padded DirectX sprite atlas with linear filtering and wrap addressing
+/// never bleeds unallocated `(0, 0, 0, 0)` atlas texels into strip seams when
+/// a strip is scaled up or snapped on screen.
+pub(super) const STRIP_PAD_PX: u32 = 1;
+
 const MAX_LIVE_PDF_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONTENT_STREAM_BYTES: usize = 1024 * 1024;
 const MAX_RESOURCE_NODES: usize = 512;
@@ -53,10 +59,13 @@ fn with_worker_resources<R>(f: impl FnOnce(&mut Resources) -> R) -> R {
 }
 
 /// One horizontal bitmap tile covering pixel rows `[y_px, y_px + height_px)`.
+///
+/// `image` stores a `(pixel_width + 2 * STRIP_PAD_PX) x (height_px + 2 * STRIP_PAD_PX)`
+/// BGRA bitmap whose outer ring duplicates the nearest inner edge pixel.
 #[derive(Clone)]
 pub(super) struct PageStrip {
-    pub(super) y_logical: f32,
-    pub(super) height_logical: f32,
+    pub(super) y_px: u32,
+    pub(super) height_px: u32,
     pub(super) image: Arc<RenderImage>,
 }
 
@@ -312,7 +321,6 @@ pub(super) fn update_live_document(
                     )
                 })
             });
-            let row_bytes = layout.pixel_width as usize * 4;
             let mut out = Vec::with_capacity(dirty_indices.len());
             for &idx in &dirty_indices {
                 let (sy, sh) = strip_ranges[idx];
@@ -323,18 +331,23 @@ pub(super) fn update_live_document(
                     continue;
                 }
                 let old_bytes = prev[idx].image.as_bytes(0)?;
-                let dst_off = (ov0 - sy) as usize * row_bytes;
-                let src_off = (ov0 - py0) as usize * row_bytes;
-                let copy_len = (ov1 - ov0) as usize * row_bytes;
-                if old_bytes[dst_off..dst_off + copy_len] == patch_bgra[src_off..src_off + copy_len]
-                {
+                let Some(updated) = patch_padded_strip(
+                    old_bytes,
+                    layout.pixel_width,
+                    sh,
+                    ov0 - sy,
+                    &patch_bgra,
+                    ov0 - py0,
+                    ov1 - ov0,
+                ) else {
                     out.push((idx, prev[idx].image.clone(), false));
                     continue;
-                }
-                let mut updated = old_bytes.to_vec();
-                updated[dst_off..dst_off + copy_len]
-                    .copy_from_slice(&patch_bgra[src_off..src_off + copy_len]);
-                let buffer = RgbaImage::from_raw(layout.pixel_width, sh, updated)?;
+                };
+                let buffer = RgbaImage::from_raw(
+                    layout.pixel_width + 2 * STRIP_PAD_PX,
+                    sh + 2 * STRIP_PAD_PX,
+                    updated,
+                )?;
                 out.push((idx, asset_image::frame_image_bgra(buffer), true));
             }
             out
@@ -376,13 +389,18 @@ pub(super) fn update_live_document(
                         h_px as u16,
                     );
                     if let Some(prev) = prev_strips.and_then(|s| s.get(idx))
-                        && prev.image.as_bytes(0) == Some(bgra.as_slice())
+                        && prev.image.as_bytes(0).is_some_and(|bytes| {
+                            strip_inner_eq(bytes, layout.pixel_width, h_px, &bgra)
+                        })
                     {
                         out.push((idx, prev.image.clone(), false));
                         continue;
                     }
-                    let buffer = RgbaImage::from_raw(layout.pixel_width, h_px, bgra)?;
-                    out.push((idx, asset_image::frame_image_bgra(buffer), true));
+                    out.push((
+                        idx,
+                        frame_padded_strip(&bgra, layout.pixel_width, h_px)?,
+                        true,
+                    ));
                 }
                 Some(out)
             })?
@@ -393,9 +411,6 @@ pub(super) fn update_live_document(
         let mut dirty_count = 0usize;
         let mut reused_count = 0usize;
         for (idx, &(y_px, h_px)) in strip_ranges.iter().enumerate() {
-            let top_logical = y_px as f32 / layout.pixel_height as f32 * layout.height;
-            let bottom_logical = (y_px + h_px) as f32 / layout.pixel_height as f32 * layout.height;
-            let height_logical = bottom_logical - top_logical;
             if let Some((_, image, changed)) = rendered_iter.next_if(|(r_idx, _, _)| *r_idx == idx)
             {
                 if !changed && let Some(prev) = prev_strips.and_then(|s| s.get(idx)) {
@@ -406,8 +421,8 @@ pub(super) fn update_live_document(
                         replaced_images.push(prev.image.clone());
                     }
                     strips.push(PageStrip {
-                        y_logical: top_logical,
-                        height_logical,
+                        y_px,
+                        height_px: h_px,
                         image,
                     });
                     dirty_count += 1;
@@ -533,7 +548,6 @@ pub(super) fn apply_delta_sync(
         blend_premul_over_opaque_bgra(&mut composited, &patch_bgra);
         patch_bgra = composited;
     }
-    let row_bytes = prev.pixel_width as usize * 4;
     let mut strips = prev.strips.clone();
     let mut replaced_images = Vec::new();
     let mut dirty_count = 0usize;
@@ -546,21 +560,27 @@ pub(super) fn apply_delta_sync(
             continue;
         }
         let old_bytes = prev.strips[idx].image.as_bytes(0)?;
-        let dst_off = (ov0 - sy) as usize * row_bytes;
-        let src_off = (ov0 - tpl.py0) as usize * row_bytes;
-        let copy_len = (ov1 - ov0) as usize * row_bytes;
-        if old_bytes[dst_off..dst_off + copy_len] == patch_bgra[src_off..src_off + copy_len] {
+        let Some(updated) = patch_padded_strip(
+            old_bytes,
+            prev.pixel_width,
+            sh,
+            ov0 - sy,
+            &patch_bgra,
+            ov0 - tpl.py0,
+            ov1 - ov0,
+        ) else {
             reused_count += 1;
             continue;
-        }
-        let mut updated = old_bytes.to_vec();
-        updated[dst_off..dst_off + copy_len]
-            .copy_from_slice(&patch_bgra[src_off..src_off + copy_len]);
-        let buffer = RgbaImage::from_raw(prev.pixel_width, sh, updated)?;
+        };
+        let buffer = RgbaImage::from_raw(
+            prev.pixel_width + 2 * STRIP_PAD_PX,
+            sh + 2 * STRIP_PAD_PX,
+            updated,
+        )?;
         replaced_images.push(prev.strips[idx].image.clone());
         strips[idx] = PageStrip {
-            y_logical: prev.strips[idx].y_logical,
-            height_logical: prev.strips[idx].height_logical,
+            y_px: prev.strips[idx].y_px,
+            height_px: prev.strips[idx].height_px,
             image: asset_image::frame_image_bgra(buffer),
         };
         dirty_count += 1;
@@ -1009,8 +1029,7 @@ fn render_strips_parallel(
                                 y_px,
                                 h_px as u16,
                             );
-                            let buffer = RgbaImage::from_raw(pixel_width, h_px, bgra)?;
-                            out.push((idx, asset_image::frame_image_bgra(buffer)));
+                            out.push((idx, frame_padded_strip(&bgra, pixel_width, h_px)?));
                         }
                         Some(out)
                     })
@@ -1034,6 +1053,200 @@ fn render_strips_parallel(
 fn rgba_to_bgra_inplace(bytes: &mut [u8]) {
     for px in bytes.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
+    }
+}
+
+fn fill_strip_side_pads(row: &mut [u8], inner_bytes: usize) {
+    let pad_bytes = STRIP_PAD_PX as usize * 4;
+    let first = [
+        row[pad_bytes],
+        row[pad_bytes + 1],
+        row[pad_bytes + 2],
+        row[pad_bytes + 3],
+    ];
+    row[..pad_bytes].copy_from_slice(&first);
+    let last_start = pad_bytes + inner_bytes - 4;
+    let last = [
+        row[last_start],
+        row[last_start + 1],
+        row[last_start + 2],
+        row[last_start + 3],
+    ];
+    row[pad_bytes + inner_bytes..pad_bytes + inner_bytes + pad_bytes].copy_from_slice(&last);
+}
+
+fn pad_strip_bgra(src: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let pad = STRIP_PAD_PX as usize;
+    let src_row_bytes = (width as usize).checked_mul(4)?;
+    let dst_row_bytes = (width as usize).checked_add(2 * pad)?.checked_mul(4)?;
+    let dst_h = (height as usize).checked_add(2 * pad)?;
+    if src.len() != src_row_bytes.checked_mul(height as usize)? {
+        return None;
+    }
+    if height == 0 || width == 0 {
+        return None;
+    }
+    let mut out = vec![0u8; dst_row_bytes.checked_mul(dst_h)?];
+    let pad_bytes = pad * 4;
+    for r in 0..height as usize {
+        let src_start = r * src_row_bytes;
+        let dst_row_start = (r + pad) * dst_row_bytes;
+        let dst_row = &mut out[dst_row_start..dst_row_start + dst_row_bytes];
+        dst_row[pad_bytes..pad_bytes + src_row_bytes]
+            .copy_from_slice(&src[src_start..src_start + src_row_bytes]);
+        fill_strip_side_pads(dst_row, src_row_bytes);
+    }
+    let (top, rest) = out.split_at_mut(dst_row_bytes);
+    top.copy_from_slice(&rest[..dst_row_bytes]);
+    let last_inner_start = height as usize * dst_row_bytes;
+    let bottom_start = (height as usize + pad) * dst_row_bytes;
+    let (head, bottom) = out.split_at_mut(bottom_start);
+    bottom.copy_from_slice(&head[last_inner_start..last_inner_start + dst_row_bytes]);
+    Some(out)
+}
+
+fn frame_padded_strip(bgra: &[u8], width: u32, height: u32) -> Option<Arc<RenderImage>> {
+    let padded = pad_strip_bgra(bgra, width, height)?;
+    let buffer = RgbaImage::from_raw(width + 2 * STRIP_PAD_PX, height + 2 * STRIP_PAD_PX, padded)?;
+    Some(asset_image::frame_image_bgra(buffer))
+}
+
+fn strip_inner_eq(padded: &[u8], width: u32, height: u32, unpadded: &[u8]) -> bool {
+    let pad = STRIP_PAD_PX as usize;
+    let pad_bytes = pad * 4;
+    let Some(src_row_bytes) = (width as usize).checked_mul(4) else {
+        return false;
+    };
+    let Some(padded_row_bytes) = (width as usize)
+        .checked_add(2 * pad)
+        .and_then(|w| w.checked_mul(4))
+    else {
+        return false;
+    };
+    if padded.len() != padded_row_bytes * (height as usize + 2 * pad)
+        || unpadded.len() != src_row_bytes * height as usize
+    {
+        return false;
+    }
+    for r in 0..height as usize {
+        let p_start = (r + pad) * padded_row_bytes + pad_bytes;
+        let u_start = r * src_row_bytes;
+        if padded[p_start..p_start + src_row_bytes] != unpadded[u_start..u_start + src_row_bytes] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Patch inner rows `[dst_row, dst_row + copy_rows)` of a padded strip from
+/// `patch_bgra` rows `[src_row, src_row + copy_rows)`. Returns `None` if all
+/// overlapping inner pixels are already identical.
+fn patch_padded_strip(
+    old_padded: &[u8],
+    width: u32,
+    strip_h: u32,
+    dst_row: u32,
+    patch_bgra: &[u8],
+    src_row: u32,
+    copy_rows: u32,
+) -> Option<Vec<u8>> {
+    let pad = STRIP_PAD_PX as usize;
+    let pad_bytes = pad * 4;
+    let inner_row_bytes = width as usize * 4;
+    let padded_row_bytes = (width as usize + 2 * pad) * 4;
+    let expected_old = padded_row_bytes * (strip_h as usize + 2 * pad);
+    if old_padded.len() != expected_old || copy_rows == 0 {
+        return None;
+    }
+    let mut changed = false;
+    for r in 0..copy_rows as usize {
+        let p_start = (dst_row as usize + r + pad) * padded_row_bytes + pad_bytes;
+        let s_start = (src_row as usize + r) * inner_row_bytes;
+        if old_padded[p_start..p_start + inner_row_bytes]
+            != patch_bgra[s_start..s_start + inner_row_bytes]
+        {
+            changed = true;
+            break;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut updated = old_padded.to_vec();
+    for r in 0..copy_rows as usize {
+        let dst_row_start = (dst_row as usize + r + pad) * padded_row_bytes;
+        let s_start = (src_row as usize + r) * inner_row_bytes;
+        let dst_slice = &mut updated[dst_row_start..dst_row_start + padded_row_bytes];
+        dst_slice[pad_bytes..pad_bytes + inner_row_bytes]
+            .copy_from_slice(&patch_bgra[s_start..s_start + inner_row_bytes]);
+        fill_strip_side_pads(dst_slice, inner_row_bytes);
+    }
+    if dst_row == 0 {
+        let (top, rest) = updated.split_at_mut(padded_row_bytes);
+        top.copy_from_slice(&rest[..padded_row_bytes]);
+    }
+    if dst_row + copy_rows >= strip_h {
+        let last_inner_start = strip_h as usize * padded_row_bytes;
+        let bottom_start = (strip_h as usize + pad) * padded_row_bytes;
+        let (head, bottom) = updated.split_at_mut(bottom_start);
+        bottom.copy_from_slice(&head[last_inner_start..last_inner_start + padded_row_bytes]);
+    }
+    Some(updated)
+}
+
+/// Compute the visible strip rectangle and the 1-texel-expanded image bounds
+/// so `Window::paint_image` crops back to the exact inner texels while keeping
+/// the duplicated edge pixels available to linear sampling.
+pub(super) fn strip_paint_bounds(
+    page_bounds: gpui::Bounds<gpui::Pixels>,
+    strip: &PageStrip,
+    pixel_width: u32,
+    pixel_height: u32,
+) -> Option<(gpui::Bounds<gpui::Pixels>, gpui::Bounds<gpui::Pixels>)> {
+    if pixel_width == 0 || pixel_height == 0 || strip.height_px == 0 {
+        return None;
+    }
+    let page_h = f32::from(page_bounds.size.height);
+    let page_h_px = pixel_height as f32;
+    let top = page_bounds.origin.y + gpui::px(strip.y_px as f32 / page_h_px * page_h);
+    let bottom =
+        page_bounds.origin.y + gpui::px((strip.y_px + strip.height_px) as f32 / page_h_px * page_h);
+    let visible = gpui::Bounds::from_corners(
+        gpui::point(page_bounds.origin.x, top),
+        gpui::point(page_bounds.origin.x + page_bounds.size.width, bottom),
+    );
+    let pad_x = visible.size.width / pixel_width as f32 * STRIP_PAD_PX as f32;
+    let pad_y = visible.size.height / strip.height_px as f32 * STRIP_PAD_PX as f32;
+    let image_bounds = gpui::Bounds::new(
+        gpui::point(visible.origin.x - pad_x, visible.origin.y - pad_y),
+        gpui::size(
+            visible.size.width + pad_x * 2.,
+            visible.size.height + pad_y * 2.,
+        ),
+    );
+    Some((visible, image_bounds))
+}
+
+pub(super) fn paint_strips(
+    page_bounds: gpui::Bounds<gpui::Pixels>,
+    strips: &[PageStrip],
+    pixel_width: u32,
+    pixel_height: u32,
+    window: &mut gpui::Window,
+) {
+    for strip in strips {
+        if let Some((visible, image_bounds)) =
+            strip_paint_bounds(page_bounds, strip, pixel_width, pixel_height)
+        {
+            let _ = window.paint_image(
+                visible,
+                image_bounds,
+                Default::default(),
+                strip.image.clone(),
+                0,
+                false,
+            );
+        }
     }
 }
 
@@ -2299,15 +2512,61 @@ mod tests {
         Arc::new(pdf_test_fixture::document(&objects))
     }
 
+    fn strip_inner_bytes(strip: &PageStrip, pixel_width: u32) -> Vec<u8> {
+        let pad = STRIP_PAD_PX as usize;
+        let pad_bytes = pad * 4;
+        let inner_row_bytes = pixel_width as usize * 4;
+        let padded_row_bytes = (pixel_width as usize + 2 * pad) * 4;
+        let src = strip.image.as_bytes(0).expect("strip bytes");
+        assert_eq!(
+            src.len(),
+            padded_row_bytes * (strip.height_px as usize + 2 * pad),
+            "strip image must include 1px edge-clamp padding"
+        );
+        // Verify duplicated edge pixels on all four sides and corners.
+        assert_eq!(
+            &src[..padded_row_bytes],
+            &src[pad * padded_row_bytes..(pad + 1) * padded_row_bytes],
+            "top pad row must duplicate row 0"
+        );
+        let last_inner = (strip.height_px as usize + pad - 1) * padded_row_bytes;
+        let bottom_pad = (strip.height_px as usize + pad) * padded_row_bytes;
+        assert_eq!(
+            &src[bottom_pad..bottom_pad + padded_row_bytes],
+            &src[last_inner..last_inner + padded_row_bytes],
+            "bottom pad row must duplicate final inner row"
+        );
+        let mut inner = Vec::with_capacity(inner_row_bytes * strip.height_px as usize);
+        for r in 0..strip.height_px as usize {
+            let row_start = (r + pad) * padded_row_bytes;
+            let row = &src[row_start..row_start + padded_row_bytes];
+            assert_eq!(
+                &row[..4],
+                &row[pad_bytes..pad_bytes + 4],
+                "left pad mismatch"
+            );
+            let right_inner = pad_bytes + inner_row_bytes - 4;
+            let right_pad = pad_bytes + inner_row_bytes;
+            assert_eq!(
+                &row[right_pad..right_pad + 4],
+                &row[right_inner..right_inner + 4],
+                "right pad mismatch"
+            );
+            inner.extend_from_slice(&row[pad_bytes..pad_bytes + inner_row_bytes]);
+        }
+        inner
+    }
+
     fn stitch_strips(page: &IncrementalPage) -> Vec<u8> {
         let ranges = compute_strip_ranges(page.pixel_height);
         let mut out = vec![0u8; (page.pixel_width * page.pixel_height * 4) as usize];
         let row_bytes = page.pixel_width as usize * 4;
         for (strip, (y_px, h_px)) in page.strips.iter().zip(ranges) {
-            let src = strip.image.as_bytes(0).expect("strip bytes");
+            assert_eq!((strip.y_px, strip.height_px), (y_px, h_px));
+            let inner = strip_inner_bytes(strip, page.pixel_width);
             let dst_start = y_px as usize * row_bytes;
             let dst_end = dst_start + h_px as usize * row_bytes;
-            out[dst_start..dst_end].copy_from_slice(src);
+            out[dst_start..dst_end].copy_from_slice(&inner);
         }
         out
     }
@@ -2746,10 +3005,7 @@ mod tests {
             |pdf_bytes: Arc<Vec<u8>>, page: &IncrementalPage, r: PageRequest| {
                 let full = render_full_page_for_test(pdf_bytes, r).unwrap();
                 let full_bytes = full.image.as_bytes(0).unwrap();
-                let mut stitched = Vec::with_capacity(full_bytes.len());
-                for strip in &page.strips {
-                    stitched.extend_from_slice(strip.image.as_bytes(0).unwrap());
-                }
+                let stitched = stitch_strips(page);
                 assert_eq!(stitched.len(), full_bytes.len());
                 let mut max_diff = 0u8;
                 let mut diff_count = 0usize;
@@ -2807,5 +3063,89 @@ mod tests {
             &third.page.mini_template.as_ref().unwrap().suffix,
         ));
         assert_close_to_full(pdf_c, &third.page, r);
+    }
+
+    #[test]
+    fn strip_padding_prevents_atlas_bleed_and_preserves_exact_subtile_crop() {
+        // Simulate a 4x2 pure-white strip stretched vertically by 1.22x (the
+        // exact ratio where D3D11 linear sampling into a zero-initialized
+        // neighbor row blends white (255) over white via non-premultiplied
+        // SRC_ALPHA to rgb(234, 234, 234)).
+        let unpadded = vec![255u8; 4 * 2 * 4];
+        let padded = pad_strip_bgra(&unpadded, 4, 2).expect("pad strip");
+        let w_pad = 4 + 2 * STRIP_PAD_PX as usize;
+        let sample_over_white = |neighbor_rgba: [f32; 4], d: f32| -> f32 {
+            let sr = (1.0 - d) * 255.0 + d * neighbor_rgba[0];
+            let sa = (1.0 - d) * 1.0 + d * neighbor_rgba[3];
+            sa * sr + (1.0 - sa) * 255.0
+        };
+        let d = 0.5 - 0.5 / 1.22_f32;
+        assert_eq!(
+            sample_over_white([0.0, 0.0, 0.0, 0.0], d).round() as u8,
+            234
+        );
+        let top_pad_px = &padded[0..4];
+        assert_eq!(
+            sample_over_white(
+                [
+                    top_pad_px[2] as f32,
+                    top_pad_px[1] as f32,
+                    top_pad_px[0] as f32,
+                    top_pad_px[3] as f32 / 255.0,
+                ],
+                d,
+            )
+            .round() as u8,
+            255
+        );
+
+        // Patching inner edge row 0 must update top pad and corner pixels, and
+        // patching with identical pixels must return None for cache reuse.
+        let mut new_row = vec![255u8; 4 * 4];
+        new_row[0..4].copy_from_slice(&[10, 20, 30, 255]);
+        let patched = patch_padded_strip(&padded, 4, 2, 0, &new_row, 0, 1).expect("changed");
+        let row_bytes = w_pad * 4;
+        assert_eq!(&patched[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&patched[4..8], &[10, 20, 30, 255]);
+        assert_eq!(&patched[row_bytes..row_bytes + 4], &[10, 20, 30, 255]);
+        assert!(patch_padded_strip(&patched, 4, 2, 0, &new_row, 0, 1).is_none());
+
+        // Verify adjacent strips share bit-identical edges and that GPUI's
+        // paint_image sub_tile crop always selects (1, 1, pixel_width, h_px).
+        let img = frame_padded_strip(&unpadded, 4, 2).expect("frame strip");
+        let page_bounds = gpui::Bounds::new(
+            gpui::point(gpui::px(45.), gpui::px(24.)),
+            gpui::size(gpui::px(1425.), gpui::px(1844.)),
+        );
+        for (pixel_width, pixel_height) in [(400u32, 518u32), (1168, 1517), (1781, 2305)] {
+            let ranges = compute_strip_ranges(pixel_height);
+            let mut prev_bottom = None;
+            for (y_px, height_px) in ranges {
+                let strip = PageStrip {
+                    y_px,
+                    height_px,
+                    image: img.clone(),
+                };
+                let (visible, image_bounds) =
+                    strip_paint_bounds(page_bounds, &strip, pixel_width, pixel_height).unwrap();
+                if let Some(pb) = prev_bottom {
+                    assert_eq!(visible.origin.y, pb, "adjacent strips must touch exactly");
+                }
+                prev_bottom = Some(visible.origin.y + visible.size.height);
+                let x_off = ((visible.origin.x - image_bounds.origin.x) / image_bounds.size.width
+                    * (pixel_width + 2 * STRIP_PAD_PX) as f32)
+                    .round() as u32;
+                let y_off = ((visible.origin.y - image_bounds.origin.y) / image_bounds.size.height
+                    * (height_px + 2 * STRIP_PAD_PX) as f32)
+                    .round() as u32;
+                let sub_w = (visible.size.width / image_bounds.size.width
+                    * (pixel_width + 2 * STRIP_PAD_PX) as f32)
+                    .round() as u32;
+                let sub_h = (visible.size.height / image_bounds.size.height
+                    * (height_px + 2 * STRIP_PAD_PX) as f32)
+                    .round() as u32;
+                assert_eq!((x_off, y_off, sub_w, sub_h), (1, 1, pixel_width, height_px));
+            }
+        }
     }
 }
