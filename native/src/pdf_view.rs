@@ -2832,23 +2832,29 @@ fn render_page_slot(
                 } else {
                     (slot.width, slot.height / live_page.height.max(1.))
                 };
-                div()
-                    .absolute()
-                    .top(px(0.))
-                    .left(px(0.))
-                    .w(px(w))
-                    .h(px(live_page.height * scale_y))
-                    .children(live_page.strips.iter().map(|strip| {
-                        img(strip.image.clone())
-                            .absolute()
-                            .top(px(strip.y_logical * scale_y))
-                            .left(px(0.))
-                            .w(px(w))
-                            .h(px(strip.height_logical * scale_y))
-                    }))
+                let strips = live_page.strips.clone();
+                let pixel_width = live_page.pixel_width;
+                let pixel_height = live_page.pixel_height;
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        incremental::paint_strips(
+                            bounds,
+                            &strips,
+                            pixel_width,
+                            pixel_height,
+                            window,
+                        );
+                    },
+                )
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .w(px(w))
+                .h(px(live_page.height * scale_y))
             });
             #[cfg(not(all(windows, feature = "portable-pdf")))]
-            let live_strips_el: Option<gpui::Div> = None;
+            let live_strips_el: Option<gpui::Canvas<()>> = None;
             live_strips_el
         })
         .children({
