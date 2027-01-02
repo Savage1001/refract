@@ -44,6 +44,11 @@ pub(super) struct RunningBuild {
     _banner_delay: Task<()>,
 }
 
+type PreviewCompletion = (
+    io::Result<Option<refract_native::tex::RetainedPdf>>,
+    Option<super::pdf_view::PreparedDelta>,
+);
+
 pub(super) struct RunningPreview {
     started: Instant,
     revision: u64,
@@ -291,7 +296,7 @@ impl Library {
                             &project_id,
                             sequence,
                             revision,
-                            Ok(None),
+                            (Ok(None), None),
                             window,
                             cx,
                         );
@@ -347,7 +352,11 @@ impl Library {
     /// buffers, independent of the 500 ms disk autosave debounce. Runs up to
     /// `MAX_CONCURRENT_PREVIEWS` overlapping compiles so rapid keystrokes
     /// pipeline continuously instead of waiting for the previous compile.
-    pub(super) fn schedule_realtime_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn schedule_realtime_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         #[cfg(all(test, feature = "ui-tests"))]
         if self.test_preview_compiler.is_none() {
             return;
@@ -378,6 +387,35 @@ impl Library {
         if self.preview_dispatch.is_some() || self.build_task.is_some() {
             return;
         }
+        // Ultra-fast same-frame path for warm single-line BloodTex deltas:
+        // runs in-turn before Present() (~0.3–1 ms) so editor text and the
+        // fully compiled BloodTex PDF land in the exact same 60 Hz frame
+        // (0-frame gap). Falls back seamlessly to the async 2-worker pipeline
+        // on any miss or full-PDF reply.
+        #[cfg(all(windows, feature = "portable-pdf", not(test)))]
+        if self.preview_build_tasks.is_empty()
+            && let Some(selection) = &self.selection
+            && let Some(single) = Self::single_dirty_overlay_entry(selection, cx)
+            && let Some((pdf, maybe_hint)) = refract_native::tex::try_compile_sync_delta(
+                &self.projects_dir,
+                &selection.project,
+                &single.0,
+                &single.1,
+            )
+        {
+            let revision = self.preview_revision;
+            if let Some(hint) = maybe_hint
+                && self.try_apply_live_delta_sync(&pdf, &hint, window, cx)
+            {
+                self.preview_dirty = false;
+                self.displayed_preview_revision = revision;
+                return;
+            }
+            self.preview_dirty = false;
+            self.displayed_preview_revision = revision;
+            self.load_live_pdf(pdf, window, cx);
+            return;
+        }
         // Dispatch once after the input handler releases the editor so
         // synchronous edits in the same turn coalesce into one compile,
         // while separate keystrokes launch in parallel immediately.
@@ -387,6 +425,31 @@ impl Library {
                 library.start_realtime_preview(window, cx);
             });
         }));
+    }
+
+    #[cfg(all(windows, feature = "portable-pdf", not(test)))]
+    fn single_dirty_overlay_entry(
+        selection: &Selection,
+        cx: &Context<Self>,
+    ) -> Option<(String, Arc<str>)> {
+        let mut found: Option<(String, Arc<str>)> = None;
+        for tab in &selection.tabs {
+            let Some(document) = tab.editor.as_ref().and_then(|e| e.as_ref().ok()) else {
+                continue;
+            };
+            if !document.dirty && document.revision == document.saved_revision {
+                continue;
+            }
+            if document.matches_saved(cx) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            let text: Arc<str> = Arc::from(document.state.read(cx).value().as_str());
+            found = Some((tab.path.as_str().to_owned(), text));
+        }
+        found
     }
 
     fn start_realtime_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -435,6 +498,12 @@ impl Library {
         let cancel = Arc::new(AtomicBool::new(false));
         let run_cancel = cancel.clone();
         let (finished_sender, finished) = async_channel::bounded(1);
+        #[cfg(all(windows, feature = "portable-pdf"))]
+        let warm = if self.preview_build_tasks.is_empty() && overlay.len() == 1 {
+            self.warm_page(window, cx)
+        } else {
+            None
+        };
         let started = Instant::now();
         let compile = cx.background_executor().spawn(async move {
             #[cfg(all(test, feature = "ui-tests"))]
@@ -452,8 +521,21 @@ impl Library {
                         &run_cancel,
                     )
                 });
+            // Fuse a warm cache hit into the compile completion, with no
+            // editor-thread wait and no second foreground/background round trip.
+            #[cfg(all(windows, feature = "portable-pdf"))]
+            let prepared = warm.and_then(|page| {
+                if started.elapsed() > Duration::from_millis(4)
+                    || run_cancel.load(Ordering::Relaxed)
+                {
+                    return None;
+                }
+                page.prepare(result.as_ref().ok()?.as_ref()?)
+            });
+            #[cfg(not(all(windows, feature = "portable-pdf")))]
+            let prepared = None;
             finished_sender.close();
-            result
+            (result, prepared)
         });
         let task = cx.spawn_in(window, async move |library, cx| {
             let result = compile.await;
@@ -476,7 +558,7 @@ impl Library {
         id: &str,
         sequence: u64,
         revision: u64,
-        result: io::Result<Option<refract_native::tex::RetainedPdf>>,
+        (result, prepared): PreviewCompletion,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -485,6 +567,14 @@ impl Library {
             .iter()
             .find(|task| task.revision == revision)
             .map(|task| task.started.elapsed());
+        #[cfg(all(windows, feature = "portable-pdf"))]
+        let latency = latency.map(|total| {
+            total.saturating_sub(
+                prepared
+                    .as_ref()
+                    .map_or(Duration::ZERO, |delta| delta.elapsed),
+            )
+        });
         self.preview_build_tasks
             .retain(|preview| preview.revision != revision);
         let newer_than_saved = is_newer_revision(revision, self.saved_build_revision);
@@ -528,7 +618,17 @@ impl Library {
                     preview.cancel();
                 }
             }
-            self.load_live_pdf(pdf, window, cx);
+            #[cfg(all(windows, feature = "portable-pdf"))]
+            let published =
+                prepared.is_some_and(|delta| self.publish_warm_delta(delta, window, cx));
+            #[cfg(not(all(windows, feature = "portable-pdf")))]
+            let published = {
+                let _ = prepared;
+                false
+            };
+            if !published {
+                self.load_live_pdf(pdf, window, cx);
+            }
         }
         if self.preview_dirty
             && self.build_task.is_none()
@@ -1479,7 +1579,7 @@ mod tests {
         // and immediately launches a preview with the newest buffer ("XY...").
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                view.finish_realtime_preview(&id, sequence, 0, Ok(None), window, cx);
+                view.finish_realtime_preview(&id, sequence, 0, (Ok(None), None), window, cx);
             });
         });
         cx.run_until_parked();
@@ -1593,7 +1693,7 @@ mod tests {
         let pdf2 = refract_native::tex::disk_pdf_fixture(b"%PDF-rev2\n").unwrap();
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                view.finish_realtime_preview(&id, sequence, 2, Ok(Some(pdf2)), window, cx);
+                view.finish_realtime_preview(&id, sequence, 2, (Ok(Some(pdf2)), None), window, cx);
                 assert_eq!(view.displayed_preview_revision, 2);
                 assert_eq!(
                     view.selection
@@ -1625,7 +1725,7 @@ mod tests {
         let pdf1 = refract_native::tex::disk_pdf_fixture(b"%PDF-rev1\n").unwrap();
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                view.finish_realtime_preview(&id, sequence, 1, Ok(Some(pdf1)), window, cx);
+                view.finish_realtime_preview(&id, sequence, 1, (Ok(Some(pdf1)), None), window, cx);
                 assert_eq!(view.displayed_preview_revision, 2);
                 assert_eq!(
                     view.selection

@@ -24,6 +24,7 @@ mod build_cache;
 mod chapters;
 pub mod diagnostics;
 mod live_preview;
+pub use live_preview::{PdfDeltaHint, preview_delta};
 pub(crate) mod process;
 pub mod synctex;
 #[cfg(test)]
@@ -164,6 +165,18 @@ fn preview_directory(dir: &Path) -> io::Result<PathBuf> {
         return Err(invalid("Invalid preview staging directory"));
     }
     Ok(previews_root)
+}
+
+/// Non-blocking ultra-fast synchronous delta compile for warm single-file
+/// edits when the OS directory watcher confirms no other files changed.
+#[cfg(feature = "desktop")]
+pub fn try_compile_sync_delta(
+    projects_dir: &Path,
+    project: &Project,
+    relative: &str,
+    text: &str,
+) -> Option<(RetainedPdf, Option<PdfDeltaHint>)> {
+    live_preview::try_compile_delta_sync(projects_dir, project, relative, text)
 }
 
 /// Best-effort warmup. Never publish its PDF or fall back to a saved build.

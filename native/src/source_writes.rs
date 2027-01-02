@@ -14,7 +14,7 @@ impl Library {
         cx.notify();
     }
 
-    pub(super) fn save_active_file(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn save_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(file) = self
             .selection
             .as_ref()
@@ -28,7 +28,7 @@ impl Library {
         &mut self,
         file: &ProjectFilePath,
         explicit: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // The typing path checks the dirty flag only. Explicit saves also
