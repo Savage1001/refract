@@ -15,8 +15,8 @@ mod download;
 pub use download::{PreparedBloodTex, check};
 
 pub const SUPPORTED: bool = cfg!(all(windows, target_arch = "x86_64"));
-pub const BUNDLED_VERSION: &str = "0.0.15";
-const BUNDLED_SHA256: &str = "99ade6539881513bdd37b9085bf28bdda615ada3ce04ec94b09b900eef14e8c8";
+pub const BUNDLED_VERSION: &str = "0.0.16";
+const BUNDLED_SHA256: &str = "e7af5e1b1b36965ba600ab208cba7fdf7d619289693fea99f8b2f4f930f94dbf";
 const EXE: &str = "bloodtex-refract.exe";
 const CACHE: &str = "bloodtex";
 const ACTIVE: &str = "bloodtex-active.json";
