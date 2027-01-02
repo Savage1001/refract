@@ -250,7 +250,7 @@ pub(super) fn compile(
         .take()
         .filter(|w| w.dir == dir && w.root == root && w.exe == exe.path);
     let canonical_dir = dir.canonicalize()?;
-    let root_dir_id =
+    let initial_root_dir_id =
         dir_identity(dir).ok_or_else(|| invalid("Preview directory unavailable or is a link"))?;
     // Arm the watcher before collecting the snapshot so events arriving during
     // verification are never missed. Consume (swap) the dirty flag *before*
@@ -261,7 +261,7 @@ pub(super) fn compile(
     let (was_watcher_dirty, pending_watcher) = if let Some(w) = worker.as_ref()
         && w._watcher.is_some()
         && w.canonical_dir == canonical_dir
-        && w.root_dir_id == root_dir_id
+        && w.root_dir_id == initial_root_dir_id
     {
         (w.watcher_dirty.swap(false, Ordering::AcqRel), None)
     } else {
@@ -273,31 +273,40 @@ pub(super) fn compile(
     let mut stamps = Vec::new();
     let mut dirs = Vec::new();
     let mut dir_ids = Vec::new();
+    #[cfg(windows)]
+    let mut scan_buf = Vec::new();
     let key = if cfg!(any(windows, target_os = "macos")) {
         root.to_lowercase()
     } else {
         root.to_owned()
     };
     let prefix = key.rsplit_once('/').map_or("", |(p, _)| p);
-    // Collect relative paths, directory identities, and WIN32_FIND_DATA stamps
-    // in one directory walk so unchanged private-snapshot inputs skip
-    // canonicalize/open/read/hash without trusting async watcher delivery.
-    collect_live_tree(
+    // Collect relative paths, directory identities, and FileIdBothDirectoryInfo
+    // stamps in one directory walk (reusing one buffer and opening each dir
+    // once) without trusting async watcher delivery.
+    let scanned_root_id = collect_live_tree(
         dir,
         Path::new(""),
         Some(""),
         0,
-        &[key.clone()].into(),
-        &[prefix].into(),
+        &key,
+        prefix,
         &mut files,
         &mut stamps,
         &mut dirs,
         &mut dir_ids,
+        #[cfg(windows)]
+        &mut scan_buf,
         None,
         cancel,
     )?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
+    }
+    let root_dir_id =
+        scanned_root_id.ok_or_else(|| invalid("Preview directory unavailable or is a link"))?;
+    if root_dir_id != initial_root_dir_id {
+        return Err(invalid("Preview directory changed during scan"));
     }
     let warm_same_tree = worker.as_ref().is_some_and(|w| {
         w.canonical_dir == canonical_dir
@@ -579,7 +588,6 @@ fn run_fast_delta_bg(req: &FastDeltaRequest) -> Option<(RetainedPdf, Option<PdfD
     }
     let tools = TexToolchain::for_engine(LatexEngine::BloodTex).ok()?;
     let exe = tools.bloodtex().ok()?;
-    let root_dir_id = dir_identity(&dir)?;
     let canonical_dir = dir.canonicalize().ok()?;
     let mut guard = POOL.iter().find_map(|s| {
         s.try_lock().ok().filter(|g| {
@@ -587,7 +595,6 @@ fn run_fast_delta_bg(req: &FastDeltaRequest) -> Option<(RetainedPdf, Option<PdfD
                 !w.in_flight
                     && w.dir == dir
                     && w.canonical_dir == canonical_dir
-                    && w.root_dir_id == root_dir_id
                     && w.root == req.relative
                     && w.exe == exe.path
                     && w._watcher.is_some()
@@ -606,23 +613,28 @@ fn run_fast_delta_bg(req: &FastDeltaRequest) -> Option<(RetainedPdf, Option<PdfD
     let mut stamps = Vec::with_capacity(w.stamps.len());
     let mut dirs = Vec::with_capacity(w.dirs.len());
     let mut dir_ids = Vec::with_capacity(w.dir_ids.len());
+    #[cfg(windows)]
+    let mut scan_buf = Vec::new();
     let cancel = AtomicBool::new(false);
-    collect_live_tree(
+    let scanned_root_id = collect_live_tree(
         &dir,
         Path::new(""),
         Some(""),
         0,
-        &[key.clone()].into(),
-        &[prefix].into(),
+        &key,
+        prefix,
         &mut files,
         &mut stamps,
         &mut dirs,
         &mut dir_ids,
+        #[cfg(windows)]
+        &mut scan_buf,
         Some((req.deadline, 512, 32)),
         &cancel,
     )
-    .ok()?;
-    if w.files != files
+    .ok()??;
+    if scanned_root_id != w.root_dir_id
+        || w.files != files
         || w.dirs != dirs
         || w.dir_ids != dir_ids
         || w.stamps != stamps
@@ -951,7 +963,10 @@ fn apply_pdf_delta(prev: &[u8], d: &PdfDelta, replacement: &[u8]) -> io::Result<
 type DirEntryList = Vec<(std::ffi::OsString, bool, Option<FileStamp>)>;
 
 #[cfg(windows)]
-fn read_dir_entries_with_ids(dir_path: &Path) -> io::Result<Option<DirEntryList>> {
+fn read_dir_entries_with_ids(
+    dir_path: &Path,
+    buf: &mut Vec<u64>,
+) -> io::Result<Option<(DirId, DirEntryList)>> {
     use std::{
         ffi::OsString,
         mem::{MaybeUninit, align_of, offset_of, size_of},
@@ -986,7 +1001,13 @@ fn read_dir_entries_with_ids(dir_path: &Path) -> io::Result<Option<DirEntryList>
         return Ok(None);
     }
     let volume = u64::from(handle_info.dwVolumeSerialNumber);
-    let mut buf = vec![0u64; 8192];
+    let dir_id = (
+        volume,
+        (u64::from(handle_info.nFileIndexHigh) << 32) | u64::from(handle_info.nFileIndexLow),
+    );
+    if buf.is_empty() {
+        buf.resize(8192, 0);
+    }
     let mut out = Vec::new();
     let name_offset = offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
     loop {
@@ -1037,6 +1058,7 @@ fn read_dir_entries_with_ids(dir_path: &Path) -> io::Result<Option<DirEntryList>
                 if attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
                     let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
                     let stamp = if !is_dir
+                        && info.FileId != 0
                         && info.EndOfFile >= 0
                         && info.LastWriteTime != 0
                         && info.ChangeTime != 0
@@ -1064,7 +1086,7 @@ fn read_dir_entries_with_ids(dir_path: &Path) -> io::Result<Option<DirEntryList>
                 .ok_or_else(|| invalid("Malformed directory entry offset"))?;
         }
     }
-    Ok(Some(out))
+    Ok(Some((dir_id, out)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1073,17 +1095,18 @@ fn collect_live_tree(
     stage_root: &Path,
     prefix: Option<&str>,
     depth: usize,
-    overlaid: &std::collections::HashSet<String>,
-    overlaid_dirs: &std::collections::HashSet<&str>,
+    overlaid: &str,
+    overlaid_dir: &str,
     files: &mut Vec<(PathBuf, PathBuf)>,
     stamps: &mut Vec<Option<FileStamp>>,
     directories: &mut Vec<PathBuf>,
     dir_ids: &mut Vec<DirId>,
+    #[cfg(windows)] scan_buf: &mut Vec<u64>,
     limits: Option<(Instant, usize, usize)>,
     cancel: &AtomicBool,
-) -> io::Result<()> {
+) -> io::Result<Option<DirId>> {
     if depth >= crate::MAX_PROJECT_FILE_DEPTH {
-        return Ok(());
+        return Ok(None);
     }
     if let Some((deadline, _, _)) = limits
         && Instant::now() >= deadline
@@ -1092,24 +1115,39 @@ fn collect_live_tree(
     }
     let fold_case = cfg!(any(windows, target_os = "macos"));
     let dir_has_overlay = prefix.is_some_and(|p| {
-        let prefix_key = if fold_case {
-            p.to_lowercase()
+        if fold_case {
+            p.eq_ignore_ascii_case(overlaid_dir) || p.to_lowercase() == overlaid_dir
         } else {
-            p.to_owned()
-        };
-        overlaid_dirs.contains(prefix_key.as_str())
+            p == overlaid_dir
+        }
     });
     #[cfg(windows)]
-    let entries = match read_dir_entries_with_ids(source_root)? {
-        Some(entries) => entries,
-        None => return Ok(()),
+    let (this_dir_id, entries) = match read_dir_entries_with_ids(source_root, scan_buf)? {
+        Some(pair) => pair,
+        None => {
+            if limits.is_some() {
+                return Err(invalid("Preview directory unavailable or changed"));
+            }
+            return Ok(None);
+        }
     };
     #[cfg(not(windows))]
-    let entries = {
+    let (this_dir_id, entries) = {
         use std::os::unix::fs::MetadataExt;
+        let Some(id) = dir_identity(source_root) else {
+            if limits.is_some() {
+                return Err(invalid("Preview directory unavailable or changed"));
+            }
+            return Ok(None);
+        };
         let iter = match fs::read_dir(source_root) {
             Ok(iter) => iter,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if limits.is_some() {
+                    return Err(invalid("Preview directory unavailable or changed"));
+                }
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         let mut out = Vec::new();
@@ -1145,11 +1183,11 @@ fn collect_live_tree(
                 ));
             }
         }
-        out
+        (id, out)
     };
     for (name, is_dir, stamp) in entries {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(None);
         }
         if let Some((deadline, _, _)) = limits
             && Instant::now() >= deadline
@@ -1168,33 +1206,36 @@ fn collect_live_tree(
             {
                 return Err(invalid("Preview fast check directory limit"));
             }
-            let Some(id) = dir_identity(&src_path) else {
-                if limits.is_some() {
-                    return Err(invalid("Preview directory changed during check"));
-                }
-                continue;
-            };
+            let dir_idx = directories.len();
+            directories.push(dst_path.clone());
+            dir_ids.push((0, 0));
             let next_prefix = match (prefix, name_str) {
                 (Some(""), Some(s)) => Some(s.to_owned()),
                 (Some(p), Some(s)) => Some(format!("{p}/{s}")),
                 _ => None,
             };
-            directories.push(dst_path.clone());
-            dir_ids.push(id);
-            collect_live_tree(
+            let child_id = collect_live_tree(
                 &src_path,
                 &dst_path,
                 next_prefix.as_deref(),
                 depth + 1,
                 overlaid,
-                overlaid_dirs,
+                overlaid_dir,
                 files,
                 stamps,
                 directories,
                 dir_ids,
+                #[cfg(windows)]
+                scan_buf,
                 limits,
                 cancel,
             )?;
+            if let Some(id) = child_id {
+                dir_ids[dir_idx] = id;
+            } else {
+                directories.pop();
+                dir_ids.pop();
+            }
         } else {
             let is_overlaid = dir_has_overlay
                 && match (prefix, name_str) {
@@ -1204,8 +1245,11 @@ fn collect_live_tree(
                         } else {
                             format!("{p}/{s}")
                         };
-                        let key = if fold_case { rel.to_lowercase() } else { rel };
-                        overlaid.contains(&key)
+                        if fold_case {
+                            rel.to_lowercase() == overlaid
+                        } else {
+                            rel == overlaid
+                        }
                     }
                     _ => false,
                 };
@@ -1220,7 +1264,7 @@ fn collect_live_tree(
             }
         }
     }
-    Ok(())
+    Ok(Some(this_dir_id))
 }
 
 pub(super) fn stopping() -> bool {
@@ -1367,18 +1411,22 @@ mod tests {
             let mut stamps = Vec::new();
             let mut dirs = Vec::new();
             let mut dir_ids = Vec::new();
+            #[cfg(windows)]
+            let mut scan_buf = Vec::new();
             let cancel = AtomicBool::new(false);
             collect_live_tree(
                 dir,
                 Path::new(""),
                 Some(""),
                 0,
-                &Default::default(),
-                &Default::default(),
+                "",
+                "",
                 &mut files,
                 &mut stamps,
                 &mut dirs,
                 &mut dir_ids,
+                #[cfg(windows)]
+                &mut scan_buf,
                 None,
                 &cancel,
             )
