@@ -13,13 +13,21 @@ use crate::asset_image;
 use gpui::RenderImage;
 use hayro::{
     RenderCache, RenderSettings,
-    hayro_interpret::{InterpreterSettings, util::TransformExt},
-    kurbo::Affine,
+    hayro_interpret::{
+        BlendMode as HayroBlendMode, ClipPath as HayroClipPath, Context as HayroContext,
+        Device as HayroDevice, DrawMode, DrawProps, Image as HayroImage, ImageDrawProps,
+        InterpreterCache, InterpreterSettings, Paint as HayroPaint, SoftMask,
+        font::{Glyph, GlyphRun, HintingCache},
+        hayro_cmap::WritingMode,
+        interpret,
+        util::{RectExt, TransformExt},
+    },
+    hayro_syntax::content::TypedIter,
+    kurbo::{Affine, BezPath, Rect, Shape},
     render_into,
     vello_cpu::{
         Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit,
         color::palette::css::{TRANSPARENT, WHITE},
-        peniko::ImageAlphaType,
     },
 };
 use hayro_syntax::{
@@ -28,7 +36,7 @@ use hayro_syntax::{
     page::Page,
 };
 use image::RgbaImage;
-use std::{cell::RefCell, collections::HashSet, io, sync::Arc};
+use std::{cell::RefCell, collections::HashSet, io, ops::Range, sync::Arc};
 
 /// Height of each horizontal strip in device pixels. 64 px covers a typical
 /// typeset line with margin in one strip (~0.6–1.1 ms to rasterize, ~230 KB
@@ -46,16 +54,76 @@ const MAX_CONTENT_STREAM_BYTES: usize = 1024 * 1024;
 const MAX_RESOURCE_NODES: usize = 512;
 const MAX_RESOURCE_DEPTH: usize = 24;
 
-thread_local! {
-    static WORKER_RESOURCES: RefCell<Option<Resources>> = const { RefCell::new(None) };
+struct WorkerScratch {
+    resources: Resources,
+    context: RenderContext,
+    pixmap: Pixmap,
+    /// Reusable BGRA scratch row buffer for zero-alloc [`CachedFastText`] blits.
+    fast_bgra: Vec<u8>,
 }
 
-fn with_worker_resources<R>(f: impl FnOnce(&mut Resources) -> R) -> R {
-    WORKER_RESOURCES.with(|slot| {
+impl WorkerScratch {
+    fn new() -> Self {
+        Self {
+            resources: Resources::new(),
+            context: RenderContext::new(1, 1),
+            pixmap: Pixmap::new(1, 1),
+            fast_bgra: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static WORKER_SCRATCH: RefCell<Option<WorkerScratch>> = const { RefCell::new(None) };
+}
+
+fn with_worker_scratch<R>(f: impl FnOnce(&mut WorkerScratch) -> R) -> R {
+    WORKER_SCRATCH.with(|slot| {
         let mut borrow = slot.borrow_mut();
-        let res = borrow.get_or_insert_with(Resources::new);
-        f(res)
+        let scratch = borrow.get_or_insert_with(WorkerScratch::new);
+        f(scratch)
     })
+}
+
+/// Tight 1-channel coverage sprite pre-rasterized through `hayro` itself
+/// (matching `glyph_caching: true` / `ab_glyph_rasterizer` bit-for-bit).
+#[derive(Clone)]
+struct GlyphSprite {
+    /// Pixel offset relative to `(ix, iy)` anchor.
+    ox: i32,
+    oy: i32,
+    w: u16,
+    h: u16,
+    /// Coverage alpha bytes (`len == w * h`).
+    alpha: Vec<u8>,
+}
+
+struct CachedAsciiSprite {
+    advance_x: f64,
+    local_transform: Affine,
+    /// One sprite per 1/4-pixel horizontal subpixel bucket (`0..4`).
+    subpixels: [Option<GlyphSprite>; 4],
+}
+
+/// Pre-rasterized 4-subpixel glyph atlas for a single-line [`MiniTemplate`].
+///
+/// Keystrokes on the cached line bypass `splice_mini_template`, `Pdf::new`,
+/// `RenderCache::new`, font parsing, glyph outlining, hinting, *and*
+/// `vello_cpu` rasterization—copying only cached BGRA layers and stamping
+/// tight 1-channel glyph coverage masks directly into the patch buffer.
+struct CachedFastText {
+    /// Pre-rendered BGRA background layer (`width * patch_h * 4`) when
+    /// `static_before` is non-empty and `bg_band` is `None`.
+    static_before_bgra: Option<Vec<u8>>,
+    /// Pre-rendered premultiplied BGRA foreground layer (`width * patch_h * 4`)
+    /// when `static_after` is non-empty.
+    static_after_bgra: Option<Vec<u8>>,
+    /// Opaque RGB color `[r, g, b]` of the edited text run.
+    color_rgb: [u8; 3],
+    edited_transform: Affine,
+    /// Indexed by `(byte - 0x20)` for printable ASCII `0x20..=0x7E`
+    /// (excluding `(`, `)`, `\`, which `is_safe_pdf_literal` rejects).
+    glyphs: Box<[Option<CachedAsciiSprite>; 95]>,
 }
 
 /// One horizontal bitmap tile covering pixel rows `[y_px, y_px + height_px)`.
@@ -95,6 +163,8 @@ pub(super) struct MiniTemplate {
     /// sits strictly *behind* the edited text op (e.g. `/Im1` at y=513.00).
     /// `None` means the band has pure-text/white background.
     bg_band: Option<Arc<Vec<u8>>>,
+    /// Optional pre-parsed glyph outline cache for zero-PDF-parse delta renders.
+    fast_text: Option<Arc<CachedFastText>>,
 }
 
 /// Cached tiled representation of a single live-preview PDF page.
@@ -291,13 +361,13 @@ pub(super) fn update_live_document(
                 let mini_pdf = Pdf::new(mini_bytes).ok()?;
                 let mini_page = mini_pdf.pages().first()?;
                 let mini_cache = RenderCache::new();
-                Some(with_worker_resources(|resources| {
+                Some(with_worker_scratch(|scratch| {
                     render_strip_bgra(
                         mini_page,
                         &mini_cache,
                         &interp,
                         &settings,
-                        resources,
+                        scratch,
                         base_transform,
                         layout.pixel_width as u16,
                         py0,
@@ -307,13 +377,13 @@ pub(super) fn update_live_document(
             });
             let patch_bgra = mini_bgra.unwrap_or_else(|| {
                 let cache = RenderCache::new();
-                with_worker_resources(|resources| {
+                with_worker_scratch(|scratch| {
                     render_strip_bgra(
                         new_page,
                         &cache,
                         &interp,
                         &settings,
-                        resources,
+                        scratch,
                         base_transform,
                         layout.pixel_width as u16,
                         py0,
@@ -374,7 +444,7 @@ pub(super) fn update_live_document(
             let base_transform = Affine::scale(f64::from(layout.pixel_width) / f64::from(pw))
                 * new_page.initial_transform(true).to_kurbo();
             let mut out = Vec::with_capacity(dirty_indices.len());
-            with_worker_resources(|resources| {
+            with_worker_scratch(|scratch| {
                 for &idx in &dirty_indices {
                     let (y_px, h_px) = strip_ranges[idx];
                     let bgra = render_strip_bgra(
@@ -382,7 +452,7 @@ pub(super) fn update_live_document(
                         &cache,
                         &interp,
                         &settings,
-                        resources,
+                        scratch,
                         base_transform,
                         layout.pixel_width as u16,
                         y_px,
@@ -506,85 +576,111 @@ pub(super) fn apply_delta_sync(
     if patch_h == 0 || patch_h > 256 {
         return None;
     }
-    let mini_bytes = splice_mini_template(&tpl, &hint.new_bytes)?;
-    let mini_pdf = Pdf::new(mini_bytes).ok()?;
-    let mini_page = mini_pdf.pages().first()?;
-    let interp = InterpreterSettings::default();
-    let settings = RenderSettings::default();
-    let mini_cache = RenderCache::new();
-    let mut patch_bgra = with_worker_resources(|resources| {
-        if tpl.bg_band.is_some() {
-            render_strip_bgra_with_bg(
-                mini_page,
-                &mini_cache,
-                &interp,
-                &settings,
-                resources,
-                tpl.base_transform,
-                prev.pixel_width as u16,
+    let width = prev.pixel_width;
+    let opaque_white = tpl.bg_band.is_none();
+    let patch_result = with_worker_scratch(|scratch| {
+        let bg = tpl.bg_band.as_deref();
+        let used_fast = tpl.fast_text.as_deref().is_some_and(|ft| {
+            render_fast_sprites_into_scratch(
+                ft,
+                &hint.new_bytes,
+                bg.map(Vec::as_slice),
+                &mut scratch.fast_bgra,
+                width,
                 tpl.py0,
-                patch_h as u16,
-                false,
+                patch_h,
             )
+        });
+        let (rgba_fallback, direct_bgra) = if used_fast {
+            (None, Some(scratch.fast_bgra.as_slice()))
         } else {
-            render_strip_bgra(
+            let mini_bytes = splice_mini_template(&tpl, &hint.new_bytes)?;
+            let mini_pdf = Pdf::new(mini_bytes).ok()?;
+            let mini_page = mini_pdf.pages().first()?;
+            let interp = InterpreterSettings::default();
+            let settings = RenderSettings::default();
+            let mini_cache = RenderCache::new();
+            render_strip_into_scratch(
                 mini_page,
                 &mini_cache,
                 &interp,
                 &settings,
-                resources,
+                scratch,
                 tpl.base_transform,
-                prev.pixel_width as u16,
+                width as u16,
                 tpl.py0,
                 patch_h as u16,
-            )
-        }
-    });
-    if let Some(bg) = tpl.bg_band.as_deref() {
-        if bg.len() != patch_bgra.len() {
-            return None;
-        }
-        let mut composited = bg.clone();
-        blend_premul_over_opaque_bgra(&mut composited, &patch_bgra);
-        patch_bgra = composited;
-    }
-    let mut strips = prev.strips.clone();
-    let mut replaced_images = Vec::new();
-    let mut dirty_count = 0usize;
-    let mut reused_count = 0usize;
-    for (idx, &(sy, sh)) in strip_ranges.iter().enumerate() {
-        let ov0 = sy.max(tpl.py0);
-        let ov1 = (sy + sh).min(tpl.py1);
-        if ov1 <= ov0 {
-            reused_count += 1;
-            continue;
-        }
-        let old_bytes = prev.strips[idx].image.as_bytes(0)?;
-        let Some(updated) = patch_padded_strip(
-            old_bytes,
-            prev.pixel_width,
-            sh,
-            ov0 - sy,
-            &patch_bgra,
-            ov0 - tpl.py0,
-            ov1 - ov0,
-        ) else {
-            reused_count += 1;
-            continue;
+                opaque_white,
+            );
+            let rgba = scratch.pixmap.data_as_u8_slice();
+            if let Some(bg) = bg
+                && bg.len() != rgba.len()
+            {
+                return None;
+            }
+            (Some(rgba), None)
         };
-        let buffer = RgbaImage::from_raw(
-            prev.pixel_width + 2 * STRIP_PAD_PX,
-            sh + 2 * STRIP_PAD_PX,
-            updated,
-        )?;
-        replaced_images.push(prev.strips[idx].image.clone());
-        strips[idx] = PageStrip {
-            y_px: prev.strips[idx].y_px,
-            height_px: prev.strips[idx].height_px,
-            image: asset_image::frame_image_bgra(buffer),
-        };
-        dirty_count += 1;
-    }
+        let mut strips = prev.strips.clone();
+        let mut replaced_images = Vec::new();
+        let mut dirty_count = 0usize;
+        let mut reused_count = 0usize;
+        for (idx, &(sy, sh)) in strip_ranges.iter().enumerate() {
+            let ov0 = sy.max(tpl.py0);
+            let ov1 = (sy + sh).min(tpl.py1);
+            if ov1 <= ov0 {
+                reused_count += 1;
+                continue;
+            }
+            let old_bytes = prev.strips[idx].image.as_bytes(0)?;
+            let updated = if let Some(bgra) = direct_bgra {
+                patch_padded_strip(
+                    old_bytes,
+                    width,
+                    sh,
+                    ov0 - sy,
+                    bgra,
+                    ov0 - tpl.py0,
+                    ov1 - ov0,
+                )
+            } else if let (Some(rgba), Some(bg)) = (rgba_fallback, bg) {
+                patch_padded_strip_rgba_over_bg(
+                    old_bytes,
+                    width,
+                    sh,
+                    ov0 - sy,
+                    rgba,
+                    bg,
+                    ov0 - tpl.py0,
+                    ov1 - ov0,
+                )
+            } else {
+                patch_padded_strip_from_rgba(
+                    old_bytes,
+                    width,
+                    sh,
+                    ov0 - sy,
+                    rgba_fallback?,
+                    ov0 - tpl.py0,
+                    ov1 - ov0,
+                )
+            };
+            let Some(updated) = updated else {
+                reused_count += 1;
+                continue;
+            };
+            let buffer =
+                RgbaImage::from_raw(width + 2 * STRIP_PAD_PX, sh + 2 * STRIP_PAD_PX, updated)?;
+            replaced_images.push(prev.strips[idx].image.clone());
+            strips[idx] = PageStrip {
+                y_px: prev.strips[idx].y_px,
+                height_px: prev.strips[idx].height_px,
+                image: asset_image::frame_image_bgra(buffer),
+            };
+            dirty_count += 1;
+        }
+        Some((strips, replaced_images, dirty_count, reused_count))
+    })?;
+    let (strips, replaced_images, dirty_count, reused_count) = patch_result;
     let _ = (dirty_count, reused_count);
     let mut next_tpl = (*tpl).clone();
     next_tpl.old_str_len = hint.new_bytes.len();
@@ -617,30 +713,6 @@ fn is_safe_pdf_literal(bytes: &[u8]) -> bool {
         && bytes
             .iter()
             .all(|&b| (b' '..=b'~').contains(&b) && !matches!(b, b'(' | b')' | b'\\'))
-}
-
-#[inline]
-fn blend_premul_over_opaque_bgra(dst: &mut [u8], src: &[u8]) {
-    for (d, s) in dst
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(src.as_chunks::<4>().0)
-    {
-        let sa = s[3];
-        if sa == 0 {
-            continue;
-        }
-        if sa == 255 {
-            *d = *s;
-            continue;
-        }
-        let inv = 255 - sa as u16;
-        d[0] = s[0].saturating_add(((d[0] as u16 * inv + 127) / 255) as u8);
-        d[1] = s[1].saturating_add(((d[1] as u16 * inv + 127) / 255) as u8);
-        d[2] = s[2].saturating_add(((d[2] as u16 * inv + 127) / 255) as u8);
-        d[3] = 255;
-    }
 }
 
 fn splice_mini_template(tpl: &MiniTemplate, new_bytes: &[u8]) -> Option<Arc<Vec<u8>>> {
@@ -808,13 +880,13 @@ fn build_delta_mini_template(
         let cache = RenderCache::new();
         let interp = InterpreterSettings::default();
         let settings = RenderSettings::default();
-        Some(Arc::new(with_worker_resources(|resources| {
+        Some(Arc::new(with_worker_scratch(|scratch| {
             render_strip_bgra(
                 blank_page,
                 &cache,
                 &interp,
                 &settings,
-                resources,
+                scratch,
                 base_transform,
                 prev.pixel_width as u16,
                 py0,
@@ -840,6 +912,19 @@ fn build_delta_mini_template(
     let lit_start = first + 1;
     let lit_end = lit_start + hint.new_bytes.len();
     let base_stream_len = patch.stream.len() - hint.new_bytes.len();
+    let fast_text = build_cached_fast_text(
+        &new_pdf,
+        new_page,
+        &mini_bytes,
+        &patch,
+        bg_band.is_some(),
+        base_transform,
+        prev.pixel_width,
+        prev.pixel_height,
+        py0,
+        py1,
+    )
+    .map(Arc::new);
     Some(Arc::new(MiniTemplate {
         content_obj_id: hint.content_obj_id,
         old_str_start: hint.str_start,
@@ -854,6 +939,7 @@ fn build_delta_mini_template(
         base_stream_len,
         mini_obj_id: 4,
         bg_band,
+        fast_text,
     }))
 }
 
@@ -889,13 +975,13 @@ pub(super) fn render_full_page_for_test(
     let cache = RenderCache::new();
     let interp = InterpreterSettings::default();
     let settings = RenderSettings::default();
-    let bgra = with_worker_resources(|resources| {
+    let bgra = with_worker_scratch(|scratch| {
         render_strip_bgra(
             page,
             &cache,
             &interp,
             &settings,
-            resources,
+            scratch,
             base_transform,
             layout.pixel_width as u16,
             0,
@@ -929,55 +1015,705 @@ fn render_strip_bgra<'a>(
     cache: &RenderCache<'a>,
     interp: &InterpreterSettings,
     settings: &RenderSettings,
-    resources: &mut Resources,
+    scratch: &mut WorkerScratch,
     base_transform: Affine,
     width: u16,
     y_px: u32,
     height: u16,
 ) -> Vec<u8> {
-    render_strip_bgra_with_bg(
+    render_strip_into_scratch(
         page,
         cache,
         interp,
         settings,
-        resources,
+        scratch,
         base_transform,
         width,
         y_px,
         height,
         true,
-    )
+    );
+    let mut bytes = scratch.pixmap.data_as_u8_slice().to_vec();
+    rgba_to_bgra_inplace(&mut bytes);
+    bytes
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_strip_bgra_with_bg<'a>(
+fn render_strip_into_scratch<'a>(
     page: &'a Page<'a>,
     cache: &RenderCache<'a>,
     interp: &InterpreterSettings,
     settings: &RenderSettings,
-    resources: &mut Resources,
+    scratch: &mut WorkerScratch,
     base_transform: Affine,
     width: u16,
     y_px: u32,
     height: u16,
     opaque_white: bool,
-) -> Vec<u8> {
+) {
     let transform = Affine::translate((0.0, -f64::from(y_px))) * base_transform;
-    let mut context = RenderContext::new(width, height);
-    render_into(page, cache, interp, settings, &mut context, transform);
-    context.flush();
-    let mut pixmap = Pixmap::new(width, height);
-    context.render_with(
-        &mut pixmap,
-        resources,
+    scratch.context.reset_and_resize(width, height);
+    render_into(
+        page,
+        cache,
+        interp,
+        settings,
+        &mut scratch.context,
+        transform,
+    );
+    scratch.context.flush();
+    scratch.pixmap.resize(width, height);
+    scratch.context.render_with(
+        &mut scratch.pixmap,
+        &mut scratch.resources,
         RasterizerSettings {
             target_init: TargetInit::Clear(if opaque_white { WHITE } else { TRANSPARENT }),
             ..Default::default()
         },
     );
-    let mut bytes = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
-    rgba_to_bgra_inplace(&mut bytes);
-    bytes
+}
+
+#[inline]
+fn blend_premul_bgra_over_opaque(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        let sa = s[3];
+        if sa == 0 {
+            continue;
+        }
+        if sa == 255 {
+            *d = *s;
+            continue;
+        }
+        let inv = 255 - sa as u16;
+        d[0] = s[0].saturating_add(((d[0] as u16 * inv + 127) / 255) as u8);
+        d[1] = s[1].saturating_add(((d[1] as u16 * inv + 127) / 255) as u8);
+        d[2] = s[2].saturating_add(((d[2] as u16 * inv + 127) / 255) as u8);
+        d[3] = 255;
+    }
+}
+
+fn render_fast_sprites_into_scratch(
+    fast: &CachedFastText,
+    new_bytes: &[u8],
+    bg_band: Option<&[u8]>,
+    out_bgra: &mut Vec<u8>,
+    width: u32,
+    py0: u32,
+    patch_h: u32,
+) -> bool {
+    let mut resolved: [Option<&CachedAsciiSprite>; 256] = [None; 256];
+    let mut len = 0usize;
+    for &b in new_bytes {
+        let Some(idx) = b.checked_sub(0x20).map(usize::from) else {
+            return false;
+        };
+        let Some(Some(glyph)) = fast.glyphs.get(idx) else {
+            return false;
+        };
+        if len >= resolved.len() {
+            return false;
+        }
+        resolved[len] = Some(glyph);
+        len += 1;
+    }
+    let expected_len = width as usize * patch_h as usize * 4;
+    if let Some(bg) = bg_band {
+        if bg.len() != expected_len {
+            return false;
+        }
+        out_bgra.clear();
+        out_bgra.extend_from_slice(bg);
+    } else if let Some(static_bg) = fast.static_before_bgra.as_deref() {
+        if static_bg.len() != expected_len {
+            return false;
+        }
+        out_bgra.clear();
+        out_bgra.extend_from_slice(static_bg);
+    } else {
+        out_bgra.clear();
+        out_bgra.resize(expected_len, 255);
+    }
+
+    let [cr, cg, cb] = fast.color_rgb;
+    let w_i = width as i32;
+    let h_i = patch_h as i32;
+    let row_bytes = width as usize * 4;
+    let shift_edited = Affine::translate((0.0, -f64::from(py0))) * fast.edited_transform;
+    let mut x = 0.0f64;
+    for glyph in resolved[..len].iter().flatten() {
+        let tf = shift_edited * Affine::translate((x, 0.0)) * glyph.local_transform;
+        let [_, _, _, _, e, f] = tf.as_coeffs();
+        let steps = (e * 4.0).round() as i64;
+        let ix = steps.div_euclid(4) as i32;
+        let subpixel = steps.rem_euclid(4) as usize;
+        let iy = f.round() as i32;
+        if let Some(sprite) = glyph.subpixels[subpixel].as_ref() {
+            let base_x = ix + sprite.ox;
+            let base_y = iy + sprite.oy;
+            let x0 = base_x.max(0);
+            let y0 = base_y.max(0);
+            let x1 = (base_x + i32::from(sprite.w)).min(w_i);
+            let y1 = (base_y + i32::from(sprite.h)).min(h_i);
+            let sw = usize::from(sprite.w);
+            for dy in y0..y1 {
+                let sy = (dy - base_y) as usize;
+                let dst_row_off = dy as usize * row_bytes;
+                let src_row_off = sy * sw;
+                for dx in x0..x1 {
+                    let cov = sprite.alpha[src_row_off + (dx - base_x) as usize];
+                    if cov == 0 {
+                        continue;
+                    }
+                    let di = dst_row_off + dx as usize * 4;
+                    if cov == 255 {
+                        out_bgra[di] = cb;
+                        out_bgra[di + 1] = cg;
+                        out_bgra[di + 2] = cr;
+                        out_bgra[di + 3] = 255;
+                    } else {
+                        let a = u16::from(cov);
+                        let inv = 255 - a;
+                        out_bgra[di] =
+                            ((u16::from(cb) * a + u16::from(out_bgra[di]) * inv + 127) / 255) as u8;
+                        out_bgra[di + 1] =
+                            ((u16::from(cg) * a + u16::from(out_bgra[di + 1]) * inv + 127) / 255)
+                                as u8;
+                        out_bgra[di + 2] =
+                            ((u16::from(cr) * a + u16::from(out_bgra[di + 2]) * inv + 127) / 255)
+                                as u8;
+                        out_bgra[di + 3] = 255;
+                    }
+                }
+            }
+        }
+        x += glyph.advance_x;
+    }
+
+    if let Some(after) = fast.static_after_bgra.as_deref() {
+        if after.len() != expected_len {
+            return false;
+        }
+        blend_premul_bgra_over_opaque(out_bgra, after);
+    }
+    true
+}
+
+struct CollectedGlyph {
+    char_code: u32,
+    local_transform: Affine,
+    color_rgba: [u8; 4],
+    bbox: Rect,
+    hinted: bool,
+}
+
+struct OutlineCollector<'h> {
+    hinting: bool,
+    hinting_cache: &'h HintingCache,
+    hint_transform: Affine,
+    glyphs: Vec<CollectedGlyph>,
+    unsupported: bool,
+}
+
+impl OutlineCollector<'_> {
+    fn reset(&mut self) {
+        self.glyphs.clear();
+        self.unsupported = false;
+    }
+}
+
+impl HayroDevice<'_> for OutlineCollector<'_> {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'_>, _: &DrawMode) {
+        self.unsupported = true;
+    }
+
+    fn push_clip_path(&mut self, _: &HayroClipPath) {
+        self.unsupported = true;
+    }
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'_>>,
+        _: HayroBlendMode,
+        _: bool,
+        _: bool,
+    ) {
+        self.unsupported = true;
+    }
+
+    fn draw_glyph_run(
+        &mut self,
+        glyph_run: &GlyphRun<'_, '_>,
+        props: DrawProps<'_>,
+        draw_mode: &DrawMode,
+    ) {
+        if self.unsupported {
+            return;
+        }
+        if props.soft_mask.is_some()
+            || !matches!(props.blend_mode, HayroBlendMode::Normal)
+            || !matches!(draw_mode, DrawMode::Fill(_))
+            || glyph_run.writing_mode() != WritingMode::Horizontal
+        {
+            self.unsupported = true;
+            return;
+        }
+        let HayroPaint::Color(color) = &props.paint else {
+            self.unsupported = true;
+            return;
+        };
+        let color_rgba = color.to_rgba().to_rgba8();
+        for glyph in glyph_run.glyphs() {
+            let Glyph::Outline(outline) = &**glyph else {
+                self.unsupported = true;
+                return;
+            };
+            let local_transform = glyph.transform();
+            let world_transform = self.hint_transform * props.transform * local_transform;
+            let [a, b, cc, d, e, f] = world_transform.as_coeffs();
+            let ppem = d.abs() * 1000.0;
+            let (path, final_world, hinted) =
+                if self.hinting && b == 0.0 && (4.0..=128.0).contains(&ppem) {
+                    if let Some(h) = outline.hinted_outline(ppem as f32, self.hinting_cache) {
+                        (h, Affine::new([a, b, cc, d, e, f.round()]), true)
+                    } else {
+                        (outline.outline(), world_transform, false)
+                    }
+                } else {
+                    (outline.outline(), world_transform, false)
+                };
+            let bbox = if path.elements().is_empty() {
+                Rect::ZERO
+            } else {
+                (final_world * path).bounding_box()
+            };
+            self.glyphs.push(CollectedGlyph {
+                char_code: outline.char_code(),
+                local_transform,
+                color_rgba,
+                bbox,
+                hinted,
+            });
+        }
+    }
+
+    fn draw_image(&mut self, _: HayroImage<'_, '_>, _: ImageDrawProps<'_>) {
+        self.unsupported = true;
+    }
+
+    fn pop_clip(&mut self) {
+        self.unsupported = true;
+    }
+
+    fn pop_transparency_group(&mut self) {
+        self.unsupported = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mini_layer_bgra(
+    source_pdf: &Pdf,
+    source_page: &Page<'_>,
+    fonts: &[Vec<u8>],
+    stream: &[u8],
+    base_transform: Affine,
+    width: u32,
+    y_px: u32,
+    height: u32,
+    opaque_white: bool,
+) -> Option<Vec<u8>> {
+    let layer_patch = MiniPatch {
+        stream: stream.to_vec(),
+        fonts: fonts.to_vec(),
+        edited_block: None,
+        edited_setup: None,
+        edited_trm: None,
+    };
+    let (bytes, _) = build_mini_pdf(source_pdf, source_page, &layer_patch)?;
+    let pdf = Pdf::new(bytes).ok()?;
+    let page = pdf.pages().first()?;
+    let cache = RenderCache::new();
+    let interp = InterpreterSettings::default();
+    let settings = RenderSettings::default();
+    Some(with_worker_scratch(|scratch| {
+        render_strip_into_scratch(
+            page,
+            &cache,
+            &interp,
+            &settings,
+            scratch,
+            base_transform,
+            width as u16,
+            y_px,
+            height as u16,
+            opaque_white,
+        );
+        let mut out = scratch.pixmap.data_as_u8_slice().to_vec();
+        rgba_to_bgra_inplace(&mut out);
+        out
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cached_fast_text(
+    source_pdf: &Pdf,
+    source_page: &Page<'_>,
+    mini_bytes: &Arc<Vec<u8>>,
+    patch: &MiniPatch,
+    has_bg_band: bool,
+    base_transform: Affine,
+    pixel_width: u32,
+    pixel_height: u32,
+    py0: u32,
+    py1: u32,
+) -> Option<CachedFastText> {
+    let edited_block = patch.edited_block.as_ref()?;
+    let edited_setup = patch.edited_setup.as_ref()?;
+    let edited_trm = Affine::new(patch.edited_trm?);
+    let patch_h = py1.checked_sub(py0)?;
+    if patch_h == 0 || patch_h > 256 || pixel_width == 0 || pixel_height == 0 {
+        return None;
+    }
+    let pdf = Pdf::new(mini_bytes.clone()).ok()?;
+    let page = pdf.pages().first()?;
+    let resources = page.resources();
+    let interp_cache = InterpreterCache::new();
+    let interp_settings = InterpreterSettings::default();
+    let hinting = RenderSettings::default().hinting;
+    let hinting_cache = HintingCache::new();
+
+    // Ensure the patch band lies strictly inside the page crop box so we never
+    // need per-sprite crop clipping during blits.
+    let target = Rect::new(0.0, 0.0, f64::from(pixel_width), f64::from(patch_h));
+    let shifted_base = Affine::translate((0.0, -f64::from(py0))) * base_transform;
+    let crop_box = page.intersected_crop_box().to_kurbo();
+    let [ba, bb, bc, bd, _, _] = shifted_base.as_coeffs();
+    let axis_aligned = (bb == 0.0 && bc == 0.0) || (ba == 0.0 && bd == 0.0);
+    let mapped_crop_box = shifted_base
+        .transform_rect_bbox(crop_box)
+        .inflate(1.0 / 256.0, 1.0 / 256.0);
+    if !axis_aligned || !mapped_crop_box.contains_rect(target) {
+        return None;
+    }
+
+    let setup_bytes = &patch.stream[edited_setup.clone()];
+    let edited_transform = base_transform * edited_trm;
+    let shifted_edited = Affine::translate((0.0, -f64::from(py0))) * edited_transform;
+    let [_, _, _, _, e0, f0] = shifted_edited.as_coeffs();
+    let base_inv = base_transform.inverse();
+    if !base_inv.as_coeffs().iter().all(|v| v.is_finite()) {
+        return None;
+    }
+
+    let mut ctx = HayroContext::new(
+        Affine::IDENTITY,
+        target,
+        &interp_cache,
+        page.xref(),
+        interp_settings.clone(),
+    );
+    let mut collector = OutlineCollector {
+        hinting,
+        hinting_cache: &hinting_cache,
+        hint_transform: shifted_edited,
+        glyphs: Vec::new(),
+        unsupported: false,
+    };
+
+    // Pick a single-byte probe glyph that renders to one opaque outline glyph.
+    let mut probe_stream = Vec::with_capacity(setup_bytes.len() + 64);
+    let mut probe_char = None;
+    let mut color_rgba = None;
+    for candidate in *b"IAa0x.-" {
+        probe_stream.clear();
+        probe_stream.extend_from_slice(setup_bytes);
+        probe_stream.extend_from_slice(b"1 0 0 1 0 0 Tm\n(");
+        probe_stream.push(candidate);
+        probe_stream.extend_from_slice(b") Tj\nET\nQ\n");
+        collector.reset();
+        interpret(
+            TypedIter::new(&probe_stream),
+            resources,
+            &mut ctx,
+            &mut collector,
+        );
+        if collector.unsupported {
+            return None;
+        }
+        if collector.glyphs.len() == 1
+            && collector.glyphs[0].char_code == u32::from(candidate)
+            && collector.glyphs[0].color_rgba[3] == 255
+        {
+            probe_char = Some(candidate);
+            color_rgba = Some(collector.glyphs[0].color_rgba);
+            break;
+        }
+    }
+    let probe = probe_char?;
+    let color_rgba = color_rgba?;
+    let color_rgb = [color_rgba[0], color_rgba[1], color_rgba[2]];
+
+    struct MeasuredGlyph {
+        byte: u8,
+        advance_x: f64,
+        local_transform: Affine,
+        y_offset: f64,
+        has_ink: bool,
+    }
+    let mut measured: Vec<MeasuredGlyph> = Vec::with_capacity(92);
+    let mut rel_x0 = f64::INFINITY;
+    let mut rel_y0 = f64::INFINITY;
+    let mut rel_x1 = f64::NEG_INFINITY;
+    let mut rel_y1 = f64::NEG_INFINITY;
+    for byte in 0x20u8..=0x7E {
+        if matches!(byte, b'(' | b')' | b'\\') {
+            continue;
+        }
+        probe_stream.clear();
+        probe_stream.extend_from_slice(setup_bytes);
+        probe_stream.extend_from_slice(b"1 0 0 1 0 0 Tm\n(");
+        probe_stream.push(byte);
+        probe_stream.push(probe);
+        probe_stream.extend_from_slice(b") Tj\nET\nQ\n");
+        collector.reset();
+        interpret(
+            TypedIter::new(&probe_stream),
+            resources,
+            &mut ctx,
+            &mut collector,
+        );
+        if collector.unsupported {
+            return None;
+        }
+        match collector.glyphs.as_slice() {
+            [g0, g1]
+                if g0.char_code == u32::from(byte)
+                    && g1.char_code == u32::from(probe)
+                    && g0.color_rgba == color_rgba =>
+            {
+                let advance_x = g1.local_transform.as_coeffs()[4];
+                if !advance_x.is_finite() {
+                    return None;
+                }
+                let local_f = (shifted_edited * g0.local_transform).as_coeffs()[5];
+                if !g0.hinted && (local_f - local_f.round()).abs() > 1e-6 {
+                    return None;
+                }
+                let has_ink = !g0.bbox.is_zero_area();
+                if has_ink {
+                    if g0.bbox.width() > 128.0 || g0.bbox.height() > 128.0 {
+                        return None;
+                    }
+                    let ax = e0.floor();
+                    let ay = local_f.round();
+                    rel_x0 = rel_x0.min(g0.bbox.x0 - ax);
+                    rel_y0 = rel_y0.min(g0.bbox.y0 - ay);
+                    rel_x1 = rel_x1.max(g0.bbox.x1 - ax);
+                    rel_y1 = rel_y1.max(g0.bbox.y1 - ay);
+                }
+                measured.push(MeasuredGlyph {
+                    byte,
+                    advance_x,
+                    local_transform: g0.local_transform,
+                    y_offset: local_f - f0,
+                    has_ink,
+                });
+            }
+            [g1] if g1.char_code == u32::from(probe) => {
+                let advance_x = g1.local_transform.as_coeffs()[4];
+                if !advance_x.is_finite() {
+                    return None;
+                }
+                measured.push(MeasuredGlyph {
+                    byte,
+                    advance_x,
+                    local_transform: Affine::IDENTITY,
+                    y_offset: 0.0,
+                    has_ink: false,
+                });
+            }
+            _ => continue,
+        }
+    }
+
+    let mut glyphs: Box<[Option<CachedAsciiSprite>; 95]> = Box::new(std::array::from_fn(|_| None));
+    for m in &measured {
+        glyphs[usize::from(m.byte - 0x20)] = Some(CachedAsciiSprite {
+            advance_x: m.advance_x,
+            local_transform: m.local_transform,
+            subpixels: [None, None, None, None],
+        });
+    }
+
+    // Pre-rasterize all inked (byte, subpixel) pairs using `hayro` itself so
+    // glyph sprites match `glyph_caching: true` / `ab_glyph_rasterizer` exactly.
+    if rel_x0.is_finite() {
+        let pad_left = (-rel_x0.floor()).max(0.0) as i32 + 2;
+        let pad_top = (-rel_y0.floor()).max(0.0) as i32 + 2;
+        let cell_w = ((rel_x1.ceil() - rel_x0.floor()) as i32 + 6).max(8) as u32;
+        let cell_h = ((rel_y1.ceil() - rel_y0.floor()) as i32 + 6).max(8) as u32;
+        let cols = pixel_width / cell_w;
+        let max_rows = pixel_height / cell_h;
+        if cols == 0 || max_rows == 0 {
+            return None;
+        }
+        let max_cells = (cols * max_rows) as usize;
+        let mut jobs: Vec<(u8, usize, f64)> = Vec::with_capacity(measured.len() * 4);
+        for m in &measured {
+            if m.has_ink {
+                for sp in 0..4usize {
+                    jobs.push((m.byte, sp, m.y_offset));
+                }
+            }
+        }
+        for batch in jobs.chunks(max_cells) {
+            let rows_used = (batch.len() as u32).div_ceil(cols);
+            let atlas_h = rows_used * cell_h;
+            let mut atlas_stream = Vec::with_capacity(batch.len() * (setup_bytes.len() + 64));
+            let mut slots: Vec<(u8, usize, i32, i32, i32, i32)> = Vec::with_capacity(batch.len());
+            for (i, &(byte, sp, y_offset)) in batch.iter().enumerate() {
+                let col = i as u32 % cols;
+                let row = i as u32 / cols;
+                let origin_x = (col * cell_w) as i32 + pad_left;
+                let origin_y = (row * cell_h) as i32 + pad_top;
+                let target_e = f64::from(origin_x) + sp as f64 / 4.0;
+                let target_f = f64::from(origin_y);
+                let cm = base_inv
+                    * Affine::translate((target_e - e0, target_f - (f0 + y_offset)))
+                    * shifted_edited;
+                let mc = cm.as_coeffs();
+                atlas_stream.extend_from_slice(
+                    format!(
+                        "q\n{:.9} {:.9} {:.9} {:.9} {:.9} {:.9} cm\n",
+                        mc[0], mc[1], mc[2], mc[3], mc[4], mc[5]
+                    )
+                    .as_bytes(),
+                );
+                atlas_stream.extend_from_slice(&setup_bytes[2..]); // skip duplicate `q\n`
+                atlas_stream.extend_from_slice(b"1 0 0 1 0 0 Tm\n(");
+                atlas_stream.push(byte);
+                atlas_stream.extend_from_slice(b") Tj\nET\nQ\nQ\n");
+                slots.push((
+                    byte,
+                    sp,
+                    origin_x,
+                    origin_y,
+                    (col * cell_w) as i32,
+                    (row * cell_h) as i32,
+                ));
+            }
+            let atlas_patch = MiniPatch {
+                stream: atlas_stream,
+                fonts: patch.fonts.clone(),
+                edited_block: None,
+                edited_setup: None,
+                edited_trm: None,
+            };
+            let (atlas_bytes, _) = build_mini_pdf(source_pdf, source_page, &atlas_patch)?;
+            let atlas_pdf = Pdf::new(atlas_bytes).ok()?;
+            let atlas_page = atlas_pdf.pages().first()?;
+            let atlas_cache = RenderCache::new();
+            let atlas_settings = RenderSettings::default();
+            let atlas_rgba = with_worker_scratch(|scratch| {
+                render_strip_into_scratch(
+                    atlas_page,
+                    &atlas_cache,
+                    &interp_settings,
+                    &atlas_settings,
+                    scratch,
+                    base_transform,
+                    pixel_width as u16,
+                    0,
+                    atlas_h as u16,
+                    false,
+                );
+                scratch.pixmap.data_as_u8_slice().to_vec()
+            });
+            let stride = pixel_width as usize * 4;
+            for (byte, sp, origin_x, origin_y, cx, cy) in slots {
+                let mut min_x = cell_w as i32;
+                let mut min_y = cell_h as i32;
+                let mut max_x = -1i32;
+                let mut max_y = -1i32;
+                for y in 0..cell_h as i32 {
+                    let row_off = (cy + y) as usize * stride;
+                    for x in 0..cell_w as i32 {
+                        let a = atlas_rgba[row_off + (cx + x) as usize * 4 + 3];
+                        if a != 0 {
+                            min_x = min_x.min(x);
+                            min_y = min_y.min(y);
+                            max_x = max_x.max(x);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+                if max_x >= min_x {
+                    let w = (max_x - min_x + 1) as u16;
+                    let h = (max_y - min_y + 1) as u16;
+                    let mut alpha = Vec::with_capacity(usize::from(w) * usize::from(h));
+                    for y in min_y..=max_y {
+                        let row_off = (cy + y) as usize * stride;
+                        for x in min_x..=max_x {
+                            alpha.push(atlas_rgba[row_off + (cx + x) as usize * 4 + 3]);
+                        }
+                    }
+                    if let Some(entry) = glyphs[usize::from(byte - 0x20)].as_mut() {
+                        entry.subpixels[sp] = Some(GlyphSprite {
+                            ox: (cx + min_x) - origin_x,
+                            oy: (cy + min_y) - origin_y,
+                            w,
+                            h,
+                            alpha,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let static_before_bgra = if !has_bg_band && edited_block.start > 0 {
+        Some(render_mini_layer_bgra(
+            source_pdf,
+            source_page,
+            &patch.fonts,
+            &patch.stream[..edited_block.start],
+            base_transform,
+            pixel_width,
+            py0,
+            patch_h,
+            true,
+        )?)
+    } else {
+        None
+    };
+    let static_after_bgra = if edited_block.end < patch.stream.len() {
+        Some(render_mini_layer_bgra(
+            source_pdf,
+            source_page,
+            &patch.fonts,
+            &patch.stream[edited_block.end..],
+            base_transform,
+            pixel_width,
+            py0,
+            patch_h,
+            false,
+        )?)
+    } else {
+        None
+    };
+
+    Some(CachedFastText {
+        static_before_bgra,
+        static_after_bgra,
+        color_rgb,
+        edited_transform,
+        glyphs,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1014,7 +1750,7 @@ fn render_strips_parallel(
                     let cache = RenderCache::new();
                     let base_transform =
                         Affine::scale(scale) * page.initial_transform(true).to_kurbo();
-                    with_worker_resources(|resources| {
+                    with_worker_scratch(|scratch| {
                         let mut out = Vec::with_capacity(chunk.len());
                         for &idx in chunk {
                             let (y_px, h_px) = strip_ranges[idx];
@@ -1023,7 +1759,7 @@ fn render_strips_parallel(
                                 &cache,
                                 interp,
                                 settings,
-                                resources,
+                                scratch,
                                 base_transform,
                                 pixel_width as u16,
                                 y_px,
@@ -1138,6 +1874,180 @@ fn strip_inner_eq(padded: &[u8], width: u32, height: u32, unpadded: &[u8]) -> bo
     true
 }
 
+#[inline]
+fn rgba_to_bgra_u32(p: u32) -> u32 {
+    (p & 0xFF00_FF00) | ((p & 0x00FF_0000) >> 16) | ((p & 0x0000_00FF) << 16)
+}
+
+#[inline]
+fn rgba_row_matches_bgra(bgra: &[u8], rgba: &[u8]) -> bool {
+    bgra.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks::<4>().0)
+        .all(|(b, r)| u32::from_ne_bytes(*b) == rgba_to_bgra_u32(u32::from_ne_bytes(*r)))
+}
+
+#[inline]
+fn finish_patched_strip_edges(
+    updated: &mut [u8],
+    padded_row_bytes: usize,
+    dst_row: u32,
+    copy_rows: u32,
+    strip_h: u32,
+) {
+    if dst_row == 0 {
+        let (top, rest) = updated.split_at_mut(padded_row_bytes);
+        top.copy_from_slice(&rest[..padded_row_bytes]);
+    }
+    if dst_row + copy_rows >= strip_h {
+        let last_inner_start = strip_h as usize * padded_row_bytes;
+        let bottom_start = (strip_h as usize + STRIP_PAD_PX as usize) * padded_row_bytes;
+        let (head, bottom) = updated.split_at_mut(bottom_start);
+        bottom.copy_from_slice(&head[last_inner_start..last_inner_start + padded_row_bytes]);
+    }
+}
+
+/// Patch inner rows `[dst_row, dst_row + copy_rows)` of a padded BGRA strip
+/// directly from an unpadded RGBA patch buffer, avoiding any intermediate
+/// full-strip clone or separate swizzle pass.
+#[allow(clippy::too_many_arguments)]
+fn patch_padded_strip_from_rgba(
+    old_padded: &[u8],
+    width: u32,
+    strip_h: u32,
+    dst_row: u32,
+    patch_rgba: &[u8],
+    src_row: u32,
+    copy_rows: u32,
+) -> Option<Vec<u8>> {
+    let pad = STRIP_PAD_PX as usize;
+    let pad_bytes = pad * 4;
+    let inner_row_bytes = width as usize * 4;
+    let padded_row_bytes = (width as usize + 2 * pad) * 4;
+    let expected_old = padded_row_bytes * (strip_h as usize + 2 * pad);
+    if old_padded.len() != expected_old || copy_rows == 0 {
+        return None;
+    }
+    let mut first_diff = None;
+    for r in 0..copy_rows as usize {
+        let p_start = (dst_row as usize + r + pad) * padded_row_bytes + pad_bytes;
+        let s_start = (src_row as usize + r) * inner_row_bytes;
+        if !rgba_row_matches_bgra(
+            &old_padded[p_start..p_start + inner_row_bytes],
+            &patch_rgba[s_start..s_start + inner_row_bytes],
+        ) {
+            first_diff = Some(r);
+            break;
+        }
+    }
+    let first_diff = first_diff?;
+    let mut updated = old_padded.to_vec();
+    for r in first_diff..copy_rows as usize {
+        let dst_row_start = (dst_row as usize + r + pad) * padded_row_bytes;
+        let s_start = (src_row as usize + r) * inner_row_bytes;
+        let dst_slice = &mut updated[dst_row_start..dst_row_start + padded_row_bytes];
+        let src_slice = &patch_rgba[s_start..s_start + inner_row_bytes];
+        for (d, s) in dst_slice[pad_bytes..pad_bytes + inner_row_bytes]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_slice.as_chunks::<4>().0)
+        {
+            *d = [s[2], s[1], s[0], s[3]];
+        }
+        fill_strip_side_pads(dst_slice, inner_row_bytes);
+    }
+    finish_patched_strip_edges(&mut updated, padded_row_bytes, dst_row, copy_rows, strip_h);
+    Some(updated)
+}
+
+/// Composite premultiplied RGBA foreground rows over an opaque BGRA background
+/// band directly into a copy of the padded strip, skipping allocation when all
+/// overlapping pixels match.
+#[allow(clippy::too_many_arguments)]
+fn patch_padded_strip_rgba_over_bg(
+    old_padded: &[u8],
+    width: u32,
+    strip_h: u32,
+    dst_row: u32,
+    fg_rgba: &[u8],
+    bg_bgra: &[u8],
+    src_row: u32,
+    copy_rows: u32,
+) -> Option<Vec<u8>> {
+    let pad = STRIP_PAD_PX as usize;
+    let pad_bytes = pad * 4;
+    let inner_row_bytes = width as usize * 4;
+    let padded_row_bytes = (width as usize + 2 * pad) * 4;
+    let expected_old = padded_row_bytes * (strip_h as usize + 2 * pad);
+    if old_padded.len() != expected_old || copy_rows == 0 {
+        return None;
+    }
+    #[inline]
+    fn blend_px(bg: [u8; 4], fg: [u8; 4]) -> [u8; 4] {
+        let sa = fg[3];
+        if sa == 0 {
+            return bg;
+        }
+        if sa == 255 {
+            return [fg[2], fg[1], fg[0], 255];
+        }
+        let inv = 255 - sa as u16;
+        [
+            fg[2].saturating_add(((bg[0] as u16 * inv + 127) / 255) as u8),
+            fg[1].saturating_add(((bg[1] as u16 * inv + 127) / 255) as u8),
+            fg[0].saturating_add(((bg[2] as u16 * inv + 127) / 255) as u8),
+            255,
+        ]
+    }
+    let mut first_diff = None;
+    'search: for r in 0..copy_rows as usize {
+        let p_start = (dst_row as usize + r + pad) * padded_row_bytes + pad_bytes;
+        let s_start = (src_row as usize + r) * inner_row_bytes;
+        let old_row = old_padded[p_start..p_start + inner_row_bytes]
+            .as_chunks::<4>()
+            .0;
+        let fg_row = fg_rgba[s_start..s_start + inner_row_bytes]
+            .as_chunks::<4>()
+            .0;
+        let bg_row = bg_bgra[s_start..s_start + inner_row_bytes]
+            .as_chunks::<4>()
+            .0;
+        for ((&o, &f), &b) in old_row.iter().zip(fg_row).zip(bg_row) {
+            if o != blend_px(b, f) {
+                first_diff = Some(r);
+                break 'search;
+            }
+        }
+    }
+    let first_diff = first_diff?;
+    let mut updated = old_padded.to_vec();
+    for r in first_diff..copy_rows as usize {
+        let dst_row_start = (dst_row as usize + r + pad) * padded_row_bytes;
+        let s_start = (src_row as usize + r) * inner_row_bytes;
+        let dst_slice = &mut updated[dst_row_start..dst_row_start + padded_row_bytes];
+        let fg_row = fg_rgba[s_start..s_start + inner_row_bytes]
+            .as_chunks::<4>()
+            .0;
+        let bg_row = bg_bgra[s_start..s_start + inner_row_bytes]
+            .as_chunks::<4>()
+            .0;
+        for ((d, &f), &b) in dst_slice[pad_bytes..pad_bytes + inner_row_bytes]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(fg_row)
+            .zip(bg_row)
+        {
+            *d = blend_px(b, f);
+        }
+        fill_strip_side_pads(dst_slice, inner_row_bytes);
+    }
+    finish_patched_strip_edges(&mut updated, padded_row_bytes, dst_row, copy_rows, strip_h);
+    Some(updated)
+}
+
 /// Patch inner rows `[dst_row, dst_row + copy_rows)` of a padded strip from
 /// `patch_bgra` rows `[src_row, src_row + copy_rows)`. Returns `None` if all
 /// overlapping inner pixels are already identical.
@@ -1181,16 +2091,7 @@ fn patch_padded_strip(
             .copy_from_slice(&patch_bgra[s_start..s_start + inner_row_bytes]);
         fill_strip_side_pads(dst_slice, inner_row_bytes);
     }
-    if dst_row == 0 {
-        let (top, rest) = updated.split_at_mut(padded_row_bytes);
-        top.copy_from_slice(&rest[..padded_row_bytes]);
-    }
-    if dst_row + copy_rows >= strip_h {
-        let last_inner_start = strip_h as usize * padded_row_bytes;
-        let bottom_start = (strip_h as usize + pad) * padded_row_bytes;
-        let (head, bottom) = updated.split_at_mut(bottom_start);
-        bottom.copy_from_slice(&head[last_inner_start..last_inner_start + padded_row_bytes]);
-    }
+    finish_patched_strip_edges(&mut updated, padded_row_bytes, dst_row, copy_rows, strip_h);
     Some(updated)
 }
 
@@ -1461,6 +2362,9 @@ impl ObjectChecker<'_> {
 struct MiniPatch {
     stream: Vec<u8>,
     fonts: Vec<Vec<u8>>,
+    edited_block: Option<Range<usize>>,
+    edited_setup: Option<Range<usize>>,
+    edited_trm: Option<[f64; 6]>,
 }
 
 enum DirtyStrips {
@@ -1628,6 +2532,9 @@ fn extract_patch_layers(
     let mut emitted = 0usize;
     let mut layered = false;
     let mut saw_edit = false;
+    let mut edited_block: Option<Range<usize>> = None;
+    let mut edited_setup: Option<Range<usize>> = None;
+    let mut edited_trm: Option<[f64; 6]> = None;
 
     let mut advanced = false;
     for (idx, stmt) in stmts.iter().enumerate() {
@@ -1762,6 +2669,7 @@ fn extract_patch_layers(
                         fonts.push(fname);
                     }
                     // Restore default graphics and text state between reconstructed runs.
+                    let block_start = stream.len();
                     stream.extend_from_slice(b"q\nBT\n");
                     if let Some(c) = extras.color_raw {
                         stream.extend_from_slice(c);
@@ -1782,6 +2690,7 @@ fn extract_patch_layers(
                     }
                     stream.extend_from_slice(fraw);
                     stream.push(b'\n');
+                    let setup_end = stream.len();
                     stream.extend_from_slice(
                         format!(
                             "{:.6} {:.6} {:.6} {:.6} {:.6} {:.6} Tm\n",
@@ -1791,6 +2700,12 @@ fn extract_patch_layers(
                     );
                     stream.extend_from_slice(stmt.raw);
                     stream.extend_from_slice(b"\nET\nQ\n");
+                    let block_end = stream.len();
+                    if edited == Some(idx) {
+                        edited_block = Some(block_start..block_end);
+                        edited_setup = Some(block_start..setup_end);
+                        edited_trm = Some(trm);
+                    }
                     emitted += 1;
                 }
             }
@@ -1801,7 +2716,16 @@ fn extract_patch_layers(
     if (edited.is_some() && !saw_edit) || emitted == 0 || fonts.is_empty() || !stack.is_empty() {
         return None;
     }
-    Some((MiniPatch { stream, fonts }, layered))
+    Some((
+        MiniPatch {
+            stream,
+            fonts,
+            edited_block,
+            edited_setup,
+            edited_trm,
+        },
+        layered,
+    ))
 }
 
 fn parse_font_name(raw: &[u8]) -> Option<Vec<u8>> {
@@ -2576,10 +3500,18 @@ mod tests {
         let stitched = stitch_strips(page);
         let full_bytes = full.image.as_bytes(0).expect("full bytes");
         assert_eq!(stitched.len(), full_bytes.len());
-        assert_eq!(
-            stitched, full_bytes,
-            "incremental strips differ from full render"
-        );
+        if stitched != full_bytes {
+            let mut max_diff = 0u8;
+            let mut diffs = 0usize;
+            for (&a, &b) in stitched.iter().zip(full_bytes.iter()) {
+                let d = a.abs_diff(b);
+                if d > 0 {
+                    max_diff = max_diff.max(d);
+                    diffs += 1;
+                }
+            }
+            panic!("incremental strips differ from full render: diffs={diffs} max_diff={max_diff}");
+        }
     }
 
     fn req(index: u32) -> PageRequest {
@@ -2866,6 +3798,9 @@ mod tests {
         let patch = MiniPatch {
             stream: b"BT\n/F1 12 Tf\n1 0 0 1 30 390 Tm\n(Hello) Tj\nET\n".to_vec(),
             fonts: vec![b"F1".to_vec()],
+            edited_block: None,
+            edited_setup: None,
+            edited_trm: None,
         };
         let (mini, _) = build_mini_pdf(&parsed_rot, &parsed_rot.pages()[0], &patch).unwrap();
         assert!(
@@ -2930,6 +3865,14 @@ mod tests {
                 2,
             )
             .unwrap();
+            assert!(
+                second
+                    .page
+                    .mini_template
+                    .as_ref()
+                    .is_some_and(|t| t.fast_text.is_some()),
+                "expected CachedFastText sprite atlas on mini template"
+            );
             assert_matches_full(b.clone(), &second.page, r);
             let third = second
                 .page
@@ -2937,6 +3880,80 @@ mod tests {
                 .unwrap();
             assert_matches_full(c, &third.page, r);
         }
+    }
+
+    #[test]
+    fn fast_sprite_atlas_matches_styled_text_with_spacing_and_rise() {
+        let make = |line: &str| {
+            let body = format!(
+                "BT /F1 12 Tf 0.2 0.4 0.8 rg 1.5 Tw 0.5 Tc 90 Tz 2 Ts 1 0 0 1 30 310 Tm ({line}) Tj ET\n"
+            );
+            Arc::new(pdf_test_fixture::document(&[
+                "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+                format!("<< /Length {:>10} >>\nstream\n{body}endstream", body.len()),
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            ]))
+        };
+        let a = make("Hi a");
+        let b = make("Hi ab");
+        let c = make("Hi ab cd!");
+        let r = req(0);
+        let first = update_live_document(
+            Arc::new(RetainedPdf::Bytes(a.clone())),
+            LiveSnapshot {
+                page_index: 0,
+                request: r,
+                previous: None,
+            },
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        let start = a.windows(4).position(|w| w == b"Hi a").unwrap();
+        let hint = |prev_pdf, old_len, replacement: &str| refract_native::tex::PdfDeltaHint {
+            prev_pdf,
+            content_obj_id: 4,
+            str_start: start,
+            old_len,
+            new_bytes: replacement.as_bytes().to_vec(),
+        };
+        let second = apply_delta_sync(
+            &first.page,
+            &first.sizes,
+            b.clone(),
+            &hint(a, 4, "Hi ab"),
+            2,
+        )
+        .unwrap();
+        assert!(
+            second
+                .page
+                .mini_template
+                .as_ref()
+                .is_some_and(|t| t.fast_text.is_some()),
+            "expected CachedFastText for styled text with Tw/Tc/Tz/Ts"
+        );
+        let assert_close_to_full = |pdf_bytes: Arc<Vec<u8>>, page: &IncrementalPage| {
+            let full = render_full_page_for_test(pdf_bytes, r).unwrap();
+            let full_bytes = full.image.as_bytes(0).unwrap();
+            let stitched = stitch_strips(page);
+            assert_eq!(stitched.len(), full_bytes.len());
+            let max_diff = stitched
+                .iter()
+                .zip(full_bytes.iter())
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(max_diff <= 1, "styled sprite max channel diff={max_diff}");
+        };
+        assert_close_to_full(b.clone(), &second.page);
+        let third = second
+            .page
+            .try_cached_delta(c.clone(), &hint(b, 5, "Hi ab cd!"))
+            .unwrap();
+        assert_close_to_full(c, &third.page);
     }
 
     #[test]
@@ -2998,8 +4015,8 @@ mod tests {
                 .page
                 .mini_template
                 .as_ref()
-                .is_some_and(|t| t.bg_band.is_some()),
-            "expected cached background band when image overlaps edited line"
+                .is_some_and(|t| t.bg_band.is_some() && t.fast_text.is_some()),
+            "expected cached background band and sprite atlas when image overlaps edited line"
         );
         let assert_close_to_full =
             |pdf_bytes: Arc<Vec<u8>>, page: &IncrementalPage, r: PageRequest| {
