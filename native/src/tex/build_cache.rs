@@ -81,16 +81,26 @@ pub(super) fn open_preview(path: &Path, hash: [u8; 32]) -> Option<RetainedPdf> {
     }
 }
 
+// The pixel estimate only affects scheduling. Keep the existing preview
+// fingerprint and the full content hash for every source.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+struct SourceHash {
+    digest: [u8; 32],
+    #[serde(skip)]
+    converted_pixels: u32,
+}
+
 // Leave room for the compiler and bibliography tool for each build. A
 // cyclic scan larger than the memo would evict every hit before use.
-static HASH_MEMO: LazyLock<Mutex<HashMemo>> =
+static HASH_MEMO: LazyLock<Mutex<HashMemo<SourceHash>>> =
     LazyLock::new(|| Mutex::new(HashMemo::with_capacity(MAX_FILES + 2 * MAX_ENTRIES)));
 
-fn memoized_hash(path: &Path, stamp: &FileStamp) -> Option<[u8; 32]> {
+fn memoized_hash(path: &Path, stamp: &FileStamp) -> Option<SourceHash> {
     HASH_MEMO.lock().ok()?.get(path, stamp)
 }
 
-fn remember_hash(path: PathBuf, stamp: FileStamp, hash: [u8; 32], recorded_at: SystemTime) {
+fn remember_hash(path: PathBuf, stamp: FileStamp, hash: SourceHash, recorded_at: SystemTime) {
     if let Ok(mut memo) = HASH_MEMO.lock() {
         memo.insert(path, stamp, hash, recorded_at);
     }
@@ -126,25 +136,34 @@ impl BuildKey {
         let mut hash = blake3::Hasher::new();
         for (name, (_, contents)) in &self.files {
             if !super::bibliography::database(Path::new(name)) {
-                hash.update(name.as_bytes()).update(&[0]).update(contents);
+                hash.update(name.as_bytes())
+                    .update(&[0])
+                    .update(&contents.digest);
             }
         }
         hash.finalize()
     }
 
     fn has_large_figures(&self) -> bool {
-        self.files
-            .iter()
-            .filter(|(name, _)| {
-                Path::new(name).extension().is_some_and(|ext| {
-                    ["jpg", "jpeg", "png", "pdf"]
-                        .iter()
-                        .any(|kind| ext.eq_ignore_ascii_case(kind))
-                })
-            })
-            .map(|(_, (stamp, _))| stamp.size)
-            .sum::<u64>()
-            >= 8 * 1024 * 1024
+        let mut bytes = 0;
+        let mut converted_pixels = 0u64;
+        for (name, (stamp, hash)) in &self.files {
+            let Some(ext) = Path::new(name).extension() else {
+                continue;
+            };
+            if ext.eq_ignore_ascii_case("png") {
+                converted_pixels += u64::from(hash.converted_pixels);
+            } else if !["jpg", "jpeg", "pdf"]
+                .iter()
+                .any(|kind| ext.eq_ignore_ascii_case(kind))
+            {
+                continue;
+            }
+            bytes += stamp.size;
+        }
+        // Expanding a palette or separating transparency can be costly
+        // even for charts compressed to a few kilobytes.
+        bytes >= 8 * 1024 * 1024 || converted_pixels >= 4 * 1024 * 1024
     }
 
     pub(super) fn layout_hint(&self, dir: &Path, cancel: &AtomicBool) -> Option<super::LayoutHint> {
@@ -175,16 +194,29 @@ impl BuildKey {
         });
         static MULTIPLE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
             regex::bytes::Regex::new(
-                r"\\(?:tableofcontents|listoffigures|listoftables|lstlistoflistings|bibliography|addbibresource|printbibliography|label|pageref|ref|include)\b|\\documentclass(?:\[[^\]\r\n]*\])?\s*\{beamer\}",
+                r"\\(?:tableofcontents|listoffigures|listoftables|lstlistoflistings|listofalgorithms|bibliography|addbibresource|printbibliography|label|pageref|ref|include)\b|\\documentclass(?:\[[^\]\r\n]*\])?\s*\{beamer\}",
             ).unwrap()
         });
-        static OUTLINE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        // Babel records language switches and lastpage writes a label.
+        // Hyperref normally writes a bookmark file, even for external links.
+        static PACKAGES: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
             regex::bytes::Regex::new(
-                r"\\(?:newpage|clearpage|cleardoublepage|pagebreak|pause)\b|\\begin\s*\{frame\}|\\(?:[a-zA-Z]*cite[a-zA-Z]*|(?:sub){0,2}section|chapter|part|caption|label|include|bibliography|addbibresource)\b\*?(?:\[[^\]\r\n]*\])?\s*\{[^{}\r\n]*\}",
-            ).unwrap()
+                r"\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\]\s*)?\{([^{}%]+)\}",
+            )
+            .unwrap()
         });
-        let scan = |name: &str, (stamp, key): &(FileStamp, [u8; 32])| -> io::Result<Outline> {
+        static NO_BOOKMARKS: LazyLock<regex::bytes::Regex> =
+            LazyLock::new(|| regex::bytes::Regex::new(r"\bbookmarks\s*=\s*false\b").unwrap());
+        static OUTLINE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+            regex::bytes::Regex::new(concat!(
+                r"\\(?:newpage|clearpage|cleardoublepage|pagebreak|pause)\b|\\begin\s*\{frame\}|",
+                r"\\[a-zA-Z]*[cC]ite[a-zA-Z]*\b\*?(?:\s*\[[^\]\r\n]*\]){0,2}\s*(\{[^{}\r\n]*\})|",
+                r"\\(?:(?:sub){0,2}section|chapter|part|caption|label|include|bibliography|addbibresource)\b\*?(?:\s*\[[^\]\r\n]*\])?\s*\{[^{}\r\n]*\}",
+            )).unwrap()
+        });
+        let scan = |name: &str, (stamp, hash): &(FileStamp, SourceHash)| -> io::Result<Outline> {
             check_preview_cancel(cancel)?;
+            let key = &hash.digest;
             if let Ok(outlines) = OUTLINES.lock()
                 && let Some(outline) = outlines.get(key)
             {
@@ -199,10 +231,30 @@ impl BuildKey {
             }
             let mut hash = blake3::Hasher::new();
             for token in OUTLINE.find_iter(&bytes) {
-                hash.update(token.as_bytes());
+                let token = token.as_bytes();
+                // A changed citation note usually keeps the same bibliography.
+                // Only extract captures for tokens that may have such notes.
+                // TeX still checks the final layout and the actual keys.
+                if token.contains(&b'[')
+                    && let Some(keys) = OUTLINE.captures(token).and_then(|m| m.get(1))
+                {
+                    hash.update(b"\\cite").update(keys.as_bytes());
+                } else {
+                    hash.update(token);
+                }
             }
+            let bookmarks = std::cell::LazyCell::new(|| !NO_BOOKMARKS.is_match(&bytes));
             let outline = Outline {
-                multiple: MULTIPLE.is_match(&bytes),
+                multiple: MULTIPLE.is_match(&bytes)
+                    || PACKAGES.captures_iter(&bytes).any(|list| {
+                        list[1]
+                            .split(|&c| c == b',')
+                            .any(|name| match name.trim_ascii() {
+                                b"babel" | b"lastpage" => true,
+                                b"hyperref" => *bookmarks,
+                                _ => false,
+                            })
+                    }),
                 nested: INPUT.is_match(&bytes),
                 // Avoid a predictable retry. The recorder still checks the
                 // actual inputs, including packages and generated sources.
@@ -222,7 +274,7 @@ impl BuildKey {
         let root = &self.settings.root_file;
         let file = self.files.get(root)?;
         let root_size = file.0.size;
-        let budget = (AUX_SCAN_LIMIT as u64).checked_sub(root_size)?;
+        let budget = super::PROJECT_SCAN_LIMIT.checked_sub(root_size)?;
         let root_outline = scan(root, file).ok()?;
         if root_outline.needs_full_output {
             return None;
@@ -261,7 +313,7 @@ impl BuildKey {
     }
 }
 
-type Sources = BTreeMap<String, (FileStamp, [u8; 32])>;
+type Sources = BTreeMap<String, (FileStamp, SourceHash)>;
 type Dependencies = BTreeMap<PathBuf, Dependency>;
 
 #[derive(PartialEq, Serialize)]
@@ -289,7 +341,10 @@ impl Dependency {
             &AtomicU64::new(MAX_TOOL_BYTES),
             cancel,
         )?;
-        Ok(Self::Content { resolved, hash })
+        Ok(Self::Content {
+            resolved,
+            hash: hash.digest,
+        })
     }
 }
 
@@ -339,7 +394,16 @@ impl CachedBuild {
         }
         let aux = self.start.references;
         let mut backup = ReferenceBackup::default();
-        if ReferenceFiles::read_with_backup(output, aux.lists, Some(&mut backup))? != aux {
+        // Build the BibTeX request from the same bytes as the reference
+        // digest. Included books can have thousands of separate aux files.
+        let mut bibtex = self
+            .start
+            .bibliography
+            .filter(|bib| bib.backend == super::Backend::Bibtex)
+            .map(|_| String::new());
+        if ReferenceFiles::read_with_backup(output, aux.lists, Some(&mut backup), bibtex.as_mut())?
+            != aux
+        {
             return None;
         }
         let mut start = super::Start {
@@ -347,8 +411,14 @@ impl CachedBuild {
             ..Default::default()
         };
         if let Some(bib) = self.start.bibliography {
-            let (inputs, request) =
-                bib.validated_inputs(dir, output, &key.toolchain, key.settings.engine, cancel)?;
+            let (inputs, request) = bib.validated_inputs(
+                dir,
+                output,
+                &key.toolchain,
+                key.settings.engine,
+                bibtex,
+                cancel,
+            )?;
             if inputs != bib.inputs {
                 if self.other_sources != Some(key.other_sources()) {
                     return None;
@@ -644,6 +714,41 @@ fn read_sources(dir: &Path, leaves: Vec<String>, cancel: &AtomicBool) -> io::Res
     Ok(leaves.into_iter().zip(values).collect())
 }
 
+// Inspect only complete chunks from the first hash buffer. Color-key
+// transparency must be declared before the compressed image data.
+fn has_color_key(mut chunks: &[u8], key_bytes: u32) -> bool {
+    while let Some(chunk) = chunks.first_chunk::<8>() {
+        let len = u32::from_be_bytes(chunk[..4].try_into().unwrap());
+        // Include the length, four-byte chunk type and trailing CRC.
+        let Some(next) = chunks.get((len as usize).saturating_add(12)..) else {
+            return false;
+        };
+        match &chunk[4..] {
+            b"tRNS" => return len == key_bytes,
+            b"IDAT" | b"IEND" => return false,
+            _ => chunks = next,
+        }
+    }
+    false
+}
+
+// This is a scheduling estimate. Never allocate from these dimensions.
+fn png_pixels_to_convert(header: &[u8]) -> u32 {
+    if header.len() < 26 || !header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return 0;
+    }
+    match header[25] {
+        // Indexed color, grayscale with alpha or RGB with alpha.
+        3 | 4 | 6 => {}
+        0 if has_color_key(&header[8..], 2) => {}
+        2 if has_color_key(&header[8..], 6) => {}
+        _ => return 0,
+    }
+    let width = u32::from_be_bytes(header[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(header[20..24].try_into().unwrap());
+    width.saturating_mul(height)
+}
+
 /// Hash one already-open source file, reusing the memoized hash when the
 /// stamp captured from this handle matches a settled previous hash of
 /// the same path (see [`crate::file_hash::STABLE_STAMP_AGE`]). Newly hashed files keep the
@@ -657,7 +762,7 @@ fn hash_source_file(
     before: &FileStamp,
     budget: &AtomicU64,
     cancel: &AtomicBool,
-) -> io::Result<[u8; 32]> {
+) -> io::Result<SourceHash> {
     check_preview_cancel(cancel)?;
     // Reserve the whole file before reading, including memo hits.
     budget
@@ -674,6 +779,7 @@ fn hash_source_file(
     // bytes already read could still reproduce the stamp.
     let read_started_at = SystemTime::now();
     let mut hash = blake3::Hasher::new();
+    let mut converted_pixels = 0;
     let mut remaining = before.size;
     let mut chunk = [0; 64 * 1024];
     loop {
@@ -684,6 +790,9 @@ fn hash_source_file(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
+        if remaining == before.size {
+            converted_pixels = png_pixels_to_convert(&chunk[..bytes]);
+        }
         let Some(left) = remaining.checked_sub(bytes as u64) else {
             return Err(invalid("A project input changed during verification"));
         };
@@ -694,9 +803,41 @@ fn hash_source_file(
     {
         return Err(invalid("A project input changed during verification"));
     }
-    let digest = *hash.finalize().as_bytes();
-    remember_hash(path.to_owned(), before.clone(), digest, read_started_at);
-    Ok(digest)
+    let source = SourceHash {
+        digest: *hash.finalize().as_bytes(),
+        converted_pixels,
+    };
+    remember_hash(path.to_owned(), before.clone(), source, read_started_at);
+    Ok(source)
+}
+
+fn open_dependency(path: &Path) -> io::Result<(PathBuf, File)> {
+    // On Windows, canonicalize opens a handle just to query its path.
+    // Ask the handle we already checked for its final name instead.
+    #[cfg(windows)]
+    if let Ok(file) = build_file(path) {
+        use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+        let mut name = [0; 512];
+        // SAFETY: file owns the live handle. name is writable for exactly
+        // the advertised number of UTF-16 code units.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+                0,
+            )
+        } as usize;
+        if (1..name.len()).contains(&len) {
+            return Ok((OsString::from_wide(&name[..len]).into(), file));
+        }
+    }
+    // Preserve link resolution for installed packages and fonts. Long
+    // paths and filesystems without handle names take the same path.
+    let resolved = path.canonicalize()?;
+    let file = build_file(&resolved)?;
+    Ok((resolved, file))
 }
 
 fn dependencies(
@@ -751,7 +892,7 @@ fn dependencies(
     // doubt fails here and the build simply runs again.
     let mut bibliography_tool = None;
     if has_bcf || has_bbl {
-        let inputs = bibliography_inputs(dir, output, executable, has_bcf, cancel)?;
+        let inputs = bibliography_inputs(dir, output, executable, has_bcf, None, cancel)?;
         // Use the recorder's spelling of Windows paths when safe. The
         // same chapter .aux can appear in both the bibliography and .fls.
         // Count it once against the file limit and open it once below.
@@ -791,18 +932,14 @@ fn dependencies(
         }
         // System TeX distributions can use symlinks for engines and fonts.
         // Include the target path in the stamp so a retargeted link misses.
-        let resolved = path.canonicalize()?;
+        let (resolved, mut file) = open_dependency(path)?;
         if path == &sync {
             // SyncTeX's final rename can also settle after the process
             // exits. Verify all compressed bytes under the build lock.
-            let hash = content_hash(
-                &mut build_file(&resolved)?,
-                super::synctex::MAX_SYNC_BYTES,
-                cancel,
-            )?;
+            let hash = content_hash(&mut file, super::synctex::MAX_SYNC_BYTES, cancel)?;
             return Ok(Dependency::Content { resolved, hash });
         }
-        let stamp = file_stamp(&build_file(&resolved)?)?;
+        let stamp = file_stamp(&file)?;
         Ok(Dependency::File { resolved, stamp })
     })?;
     Ok(paths.into_iter().zip(values).collect())
@@ -834,6 +971,7 @@ pub(super) fn bibliography_inputs(
     output: &Path,
     executable: &Path,
     has_bcf: bool,
+    bibtex: Option<String>,
     cancel: &AtomicBool,
 ) -> io::Result<BibliographyInputs> {
     let unverifiable = || invalid("Bibliography dependencies cannot be verified");
@@ -870,10 +1008,20 @@ pub(super) fn bibliography_inputs(
             chapters: Vec::new(),
         });
     }
-    let main = read_bounded_text(&output.join("main.aux"), AUX_SCAN_LIMIT as u64)?;
-    let mut remaining = (AUX_SCAN_LIMIT - main.len()) as u64;
-    let chapters = chapters::read(output, &main, &mut remaining)?;
-    let aux = chapters::bibtex_request(&main, &chapters)?;
+    let (aux, chapters) = if let Some(request) = bibtex {
+        // Only a warm-start check supplies a request. A new dependency
+        // record always reads and stamps all of the chapter paths below.
+        (request, Vec::new())
+    } else {
+        let main = read_bounded_text(&output.join("main.aux"), AUX_SCAN_LIMIT as u64)?;
+        let mut remaining = (AUX_SCAN_LIMIT - main.len()) as u64;
+        let chapters = chapters::read(output, &main, &mut remaining)?;
+        let request = chapters::bibtex_request(&main, &chapters)?;
+        (
+            request,
+            chapters.keys().map(|name| output.join(name)).collect(),
+        )
+    };
     let mut names = Vec::new();
     for value in braced_values(&aux, "bibdata") {
         names.extend(
@@ -893,7 +1041,7 @@ pub(super) fn bibliography_inputs(
     Ok(BibliographyInputs {
         request: aux,
         files,
-        chapters: chapters.keys().map(|name| output.join(name)).collect(),
+        chapters,
     })
 }
 
@@ -1060,6 +1208,164 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn recorded_inputs_keep_their_resolved_name_and_reject_hard_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let source = dir.join("Carte été.tex");
+        fs::write(&source, "A map").unwrap();
+        let path = crate::tex::tool_path(&source);
+        let (name, file) = open_dependency(path).unwrap();
+        assert_eq!(name, path.canonicalize().unwrap());
+        assert_eq!(std::io::read_to_string(file).unwrap(), "A map");
+
+        fs::hard_link(&source, dir.join("other.tex")).unwrap();
+        assert!(open_dependency(path).is_err());
+        let sources = BTreeSet::from([path.to_owned()]);
+        assert!(uses_previous_page_count(&dir, &sources, &AtomicBool::new(false)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_dependency_paths_are_never_truncated() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut dir = temp.path().canonicalize().unwrap();
+        for _ in 0..6 {
+            dir.push("x".repeat(92));
+        }
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("map.tex");
+        fs::write(&path, "A map").unwrap();
+        let (name, file) = open_dependency(&path).unwrap();
+        assert_eq!(name, path.canonicalize().unwrap());
+        assert_eq!(std::io::read_to_string(file).unwrap(), "A map");
+    }
+
+    #[test]
+    fn recorded_packages_follow_symlinks_and_read_the_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let target = dir.join("package.sty");
+        let link = dir.join("shortcut.sty");
+        fs::write(&target, r"\PreviousTotalPages").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(1314) =>
+            {
+                return;
+            }
+            Err(error) => panic!("Could not create test link. {error}"),
+        }
+        let (name, file) = open_dependency(&link).unwrap();
+        assert_eq!(name, target.canonicalize().unwrap());
+        assert_eq!(
+            std::io::read_to_string(file).unwrap(),
+            r"\PreviousTotalPages"
+        );
+        let sources = BTreeSet::from([link]);
+        assert!(uses_previous_page_count(&dir, &sources, &AtomicBool::new(false)).unwrap());
+    }
+
+    #[test]
+    fn png_pixel_estimates_include_palettes_and_alpha_channels() {
+        let mut header = *b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x08\0\0\0\x06\0\x08\x06";
+        assert_eq!(png_pixels_to_convert(&header), 2048 * 1536);
+        assert_eq!(png_pixels_to_convert(&header[..25]), 0);
+        header[25] = 2; // opaque RGB
+        assert_eq!(png_pixels_to_convert(&header), 0);
+        header[25] = 3; // indexed color
+        assert_eq!(png_pixels_to_convert(&header), 2048 * 1536);
+        header[25] = 4; // grayscale with alpha
+        assert_eq!(png_pixels_to_convert(&header), 2048 * 1536);
+        header[16..24].fill(0xff);
+        assert_eq!(png_pixels_to_convert(&header), u32::MAX);
+        header[12] = b'X';
+        assert_eq!(png_pixels_to_convert(&header), 0);
+    }
+
+    #[test]
+    fn color_keys_must_fit_the_first_buffer_and_precede_image_data() {
+        // Complete IHDR for non-interlaced 8-bit RGB. CRCs are placeholders.
+        let rgb = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x08\0\0\0\x06\0\x08\x02\0\0\0\0\0\0\0";
+        let key = b"\0\0\0\x06tRNS\0\xff\0\xff\0\xff\0\0\0\0";
+        let image = |prefix: &[u8]| [rgb.as_slice(), prefix, key].concat();
+        let pixels = 2048 * 1536;
+        assert_eq!(png_pixels_to_convert(&image(b"")), pixels);
+        assert_eq!(
+            png_pixels_to_convert(&image(b"\0\0\0\x01sRGB\0\0\0\0\0")),
+            pixels
+        );
+        for prefix in [
+            b"\0\0\0\0IDAT\0\0\0\0".as_slice(),
+            b"\0\0\0\0IEND\0\0\0\0",
+            b"\xff\xff\xff\xfftEXt",
+            b"\0\0\0\x04tRNS\0\0\0\0\0\0\0\0",
+        ] {
+            assert_eq!(png_pixels_to_convert(&image(prefix)), 0);
+        }
+        let mut data = image(b"");
+        for length in 0..data.len() {
+            assert_eq!(png_pixels_to_convert(&data[..length]), 0);
+        }
+        data[25] = 0;
+        assert_eq!(png_pixels_to_convert(&data), 0);
+        data[36] = 2;
+        data.truncate(data.len() - 4);
+        assert_eq!(png_pixels_to_convert(&data), pixels);
+    }
+
+    #[test]
+    fn image_hints_survive_memo_hits_without_changing_the_preview_fingerprint() {
+        use std::io::Seek;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let path = dir.join("chart.PNG");
+        let header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x08\0\0\0\x06\0\x08\x06";
+        fs::write(&path, header).unwrap();
+        let cancel = AtomicBool::new(false);
+        let settings = BuildSettings {
+            root_file: "main.tex".into(),
+            engine: LatexEngine::PdfLatex,
+            draft_mode: false,
+        };
+        let toolchain = TexToolchain::from_bin(dir.clone()).unwrap();
+        let mut key = build_key(&dir, &settings, &toolchain, &cancel).unwrap();
+        let (stamp, source) = key.files["chart.PNG"].clone();
+        assert_eq!(source.converted_pixels, 2048 * 1536);
+        assert_eq!(
+            fingerprint(&source),
+            fingerprint(blake3::hash(header).as_bytes())
+        );
+        assert!(!key.has_large_figures());
+        key.files
+            .insert("another.png".into(), (stamp.clone(), source));
+        assert!(key.has_large_figures());
+        key.settings.engine = LatexEngine::LuaLatex;
+        assert!(key.has_large_figures());
+        remember_hash(
+            path.clone(),
+            stamp.clone(),
+            source,
+            stamp.latest() + STABLE_STAMP_AGE,
+        );
+        let mut file = build_file(&path).unwrap();
+        let hit = hash_source_file(
+            &path,
+            &mut file,
+            &stamp,
+            &AtomicU64::new(MAX_SOURCE_BYTES),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(hit, source);
+        assert_eq!(file.stream_position().unwrap(), 0);
+    }
+
+    #[test]
     fn project_scan_checks_nested_sources_and_excludes_internal_files() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
@@ -1083,6 +1389,9 @@ mod tests {
             sources.keys().map(String::as_str).collect::<Vec<_>>(),
             ["chapters/figures/Plot.PNG", "chapters/one.tex", "main.tex"]
         );
+        for (name, (_, source)) in sources {
+            assert_eq!(&source.digest, blake3::hash(name.as_bytes()).as_bytes());
+        }
         // A hard link may look like an ordinary file during enumeration.
         // The independent handle checks must still reject the project.
         fs::hard_link(dir.join("main.tex"), dir.join("chapters/copy.tex")).unwrap();
@@ -1160,7 +1469,8 @@ mod tests {
         request.push_str("<bcf:datasource>refs</bcf:datasource>".repeat(2).as_str());
         fs::write(output.join("main.bcf"), &request).unwrap();
         let cancel = AtomicBool::new(false);
-        let resolve = || bibliography_inputs(&dir, &output, Path::new("pdflatex"), true, &cancel);
+        let resolve =
+            || bibliography_inputs(&dir, &output, Path::new("pdflatex"), true, None, &cancel);
         let verified = resolve().unwrap();
         assert_eq!(verified.files, expected);
         assert_eq!(verified.request, request);
@@ -1245,6 +1555,7 @@ mod tests {
                 &output,
                 Path::new("pdflatex"),
                 false,
+                None,
                 &AtomicBool::new(false)
             )
             .is_err()
@@ -1279,7 +1590,7 @@ mod tests {
         let stamp = file_stamp(&file).unwrap();
         let first = hash_source_file(&path, &mut file, &stamp, &remaining, &cancel).unwrap();
         assert!(HASH_MEMO.lock().unwrap().contains(&path));
-        assert_eq!(first, *blake3::hash(b"figure-v1").as_bytes());
+        assert_eq!(first.digest, *blake3::hash(b"figure-v1").as_bytes());
         assert!(file.stream_position().unwrap() > 0, "first hash must read");
 
         // Record the hash as settled (recorded STABLE_STAMP_AGE after
@@ -1317,7 +1628,10 @@ mod tests {
         assert_ne!(changed_stamp, stamp);
         let rehashed =
             hash_source_file(&path, &mut changed, &changed_stamp, &remaining, &cancel).unwrap();
-        assert_eq!(rehashed, *blake3::hash(b"figure-v3-longer").as_bytes());
+        assert_eq!(
+            rehashed.digest,
+            *blake3::hash(b"figure-v3-longer").as_bytes()
+        );
         assert_ne!(rehashed, first);
     }
 
@@ -1330,11 +1644,15 @@ mod tests {
         let mut file = build_file(&path).unwrap();
         let stamp = file_stamp(&file).unwrap();
         let settled = stamp.latest() + STABLE_STAMP_AGE;
-        remember_hash(path.clone(), stamp.clone(), [1; 32], settled);
+        let expected = SourceHash {
+            digest: [1; 32],
+            converted_pixels: 0,
+        };
+        remember_hash(path.clone(), stamp.clone(), expected, settled);
         let cancel = AtomicBool::new(false);
         let remaining = AtomicU64::new(MAX_SOURCE_BYTES);
         let hash = hash_source_file(&path, &mut file, &stamp, &remaining, &cancel).unwrap();
-        assert_eq!(hash, [1; 32]);
+        assert_eq!(hash, expected);
         assert_eq!(remaining.load(Ordering::Relaxed), MAX_SOURCE_BYTES - length);
         let short = AtomicU64::new(length - 1);
         assert!(hash_source_file(&path, &mut file, &stamp, &short, &cancel).is_err());

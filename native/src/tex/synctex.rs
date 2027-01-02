@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, VecDeque},
     ffi::OsString,
     fs::File,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -46,6 +46,10 @@ impl QueryError {
     }
 }
 pub(super) const MAX_SYNC_BYTES: u64 = 64 * 1024 * 1024;
+// New pdfTeX output is compressed in fixed-size windows. A long book
+// can exceed the editor's in-memory index limit without needing a
+// second TeX build. Keep separate bounds for writing and indexing.
+pub(super) const MAX_PLAIN_SYNC_BYTES: u64 = 256 * 1024 * 1024;
 const UNICODE_ALIAS: &str = "refract-sync-source.tex";
 
 /// Turn pdfTeX's uncompressed output into the same single gzip stream
@@ -55,7 +59,7 @@ pub(super) fn compress_output(output: &Path, cancel: &AtomicBool) -> io::Result<
     check_preview_cancel(cancel)?;
     let mut source = build_file(&output.join("main.synctex"))?;
     let size = source.metadata()?.len();
-    if size == 0 || size > MAX_SYNC_BYTES {
+    if size == 0 || size > MAX_PLAIN_SYNC_BYTES {
         return Err(invalid("Unexpected SyncTeX output size"));
     }
     write_transfer(&output.join("main.synctex.gz"), false, |file| {
@@ -870,6 +874,17 @@ fn cached_index_in(cache: &SyncIndexCache, path: &Path) -> Option<Arc<SyncTexInd
             return Some(index);
         }
     }
+    // The gzip trailer can rule out an in-memory index before we parse
+    // millions of nodes. It can wrap or be incorrect, so the decoder's
+    // actual byte limit still applies. Larger maps use the SyncTeX CLI.
+    let mut file = file;
+    file.seek(SeekFrom::End(-4)).ok()?;
+    let mut size = [0; 4];
+    file.read_exact(&mut size).ok()?;
+    if u64::from(u32::from_le_bytes(size)) > MAX_SYNC_BYTES {
+        return None;
+    }
+    file.rewind().ok()?;
     let index = Arc::new(SyncTexIndex::parse(file).ok()?);
     {
         let mut guard = cache
