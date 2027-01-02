@@ -893,7 +893,15 @@ fn extract_mini_patch(
     let mut fonts: Vec<Vec<u8>> = Vec::new();
     let mut emitted = 0usize;
 
+    let mut advanced = false;
     for stmt in stmts {
+        // Absolute Tm cannot reproduce a cursor advanced by earlier glyphs.
+        match stmt.op {
+            b"BT" | b"Tm" | b"Td" | b"TD" | b"T*" => advanced = false,
+            b"Tj" | b"TJ" if advanced => return None,
+            b"Tj" | b"TJ" | b"'" | b"\"" => advanced = true,
+            _ => {}
+        }
         match stmt.op {
             b"q" => stack.push((state, extras)),
             b"Q" => {
@@ -988,6 +996,9 @@ fn extract_mini_patch(
                     state.tm = state.tlm;
                 }
                 let trm = mat_mul(state.tm, state.ctm);
+                if !horizontal_text(trm, base_transform) {
+                    return None;
+                }
                 let fs = state.font_size.abs().max(8.0);
                 let a = transform_y(trm, base_transform, 0.0, state.rise - fs * 0.22);
                 let b = transform_y(trm, base_transform, 0.0, state.rise + fs * 0.85);
@@ -1451,6 +1462,11 @@ fn mat_mul(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
     ]
 }
 
+fn horizontal_text(m: [f64; 6], base: Affine) -> bool {
+    let c = base.as_coeffs();
+    (c[1] * m[0] + c[3] * m[1]).abs() < 1e-12
+}
+
 fn transform_y(m: [f64; 6], base: Affine, x: f64, y: f64) -> f64 {
     let px = m[0] * x + m[2] * y + m[4];
     let py = m[1] * x + m[3] * y + m[5];
@@ -1476,6 +1492,9 @@ fn trace_dirty_range(
     }
     let mark_text = |st: &GState, out: &mut Vec<(f64, f64)>| {
         let trm = mat_mul(st.tm, st.ctm);
+        if !horizontal_text(trm, base_transform) {
+            return None;
+        }
         let fs = st.font_size.abs().max(8.0);
         // Tight vertical envelope covering standard Latin descenders, ascenders,
         // and antialiasing fringes without spilling into adjacent image blocks.
@@ -1484,6 +1503,7 @@ fn trace_dirty_range(
         let a = transform_y(trm, base_transform, 0.0, y_lo);
         let b = transform_y(trm, base_transform, 0.0, y_hi);
         out.push((a.min(b) - 0.5, a.max(b) + 0.5));
+        Some(())
     };
     for (idx, stmt) in stmts.iter().enumerate() {
         let in_mid = idx >= mid_start && idx < mid_end;
@@ -1556,11 +1576,11 @@ fn trace_dirty_range(
                 state.tlm = mat_mul([1.0, 0.0, 0.0, 1.0, 0.0, -state.leading], state.tlm);
                 state.tm = state.tlm;
                 if in_mid {
-                    mark_text(&state, dirty_ranges);
+                    mark_text(&state, dirty_ranges)?;
                 }
             }
             b"Tj" | b"TJ" if in_mid => {
-                mark_text(&state, dirty_ranges);
+                mark_text(&state, dirty_ranges)?;
             }
             _ => {}
         }
@@ -1980,6 +2000,16 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_matches_full(pdf_b, &second.page, r);
+    }
+
+    #[test]
+    fn rotated_lines_and_implicit_glyph_advances_fall_back() {
+        let stmts =
+            split_content_statements(b"BT /F1 12 Tf 30 390 Td (Hello) Tj (world) Tj ET").unwrap();
+        assert!(extract_mini_patch(&stmts, None, Affine::IDENTITY, 0.0, 450.0).is_none());
+        let rotated = Affine::rotate(std::f64::consts::FRAC_PI_2);
+        assert!(trace_dirty_range(&stmts, 3, 4, rotated, &mut Vec::new()).is_none());
+        assert!(trace_dirty_range(&stmts, 3, 4, Affine::IDENTITY, &mut Vec::new()).is_some());
     }
 
     #[test]
